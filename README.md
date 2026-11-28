@@ -20,7 +20,7 @@
 | :--- | :--- | :--- | :--- |
 | 运行模型 | Go GC + 每连接 goroutine | Tokio 单线程调度、无 GC 抖动 | 语言层事实 |
 | 转发热路径 | 每包一次日志/拷贝 | 原位异或 + 32KB 缓冲池复用（`BufferPool`） | `cns-core::transport::pump` |
-| 代理入口 | TUN 虚拟网卡（用户态拷贝） | **双模可选：eBPF 内核双栈透明代理**（无需 `ip6table_nat` 与 TUN） / **原生 REDIRECT 模式**（经典兼容） | 见「分流与防回环机制」 |
+| 代理入口 | TUN 虚拟网卡（用户态拷贝） | **eBPF 内核双栈透明代理**（cgroup/connect4+connect6，无需 `ip6table_nat` 与 TUN） | 见「eBPF 双栈透明代理」 |
 | DNS 隧道 | 每个查询新建一条 TCP 连接并完整握手 | **隧道复用 + 本地缓存**，一条连接跑并发查询 | `cns-client::outbound::mux` |
 | DNS 上游 | 由客户端随意指定 | 服务端配置为权威 + 客户端可选沿用 App 原始目标 | `dns_mode: orig\|fixed` |
 | 半关闭 | `try_join!`：单向 EOF 掐断另一向 | `join!` + 显式 `shutdown`，SSH/HTTPS banner 不丢 | `pump.rs` 有回归测试 |
@@ -103,19 +103,47 @@ Android 内核严格校验 DNS 回包源地址，非 `orig_dst` 的回包会被�
 * 隧道空闲超时后自动回收并在下一次查询时重建；驱动任务退出时立即让所有在途请求失败，不干等到超时；
 * DNS 竞速（`dns_upstream` 多上游）带硬超时并 abort 落败方，不再悬挂 fd。
 
-### 6. eBPF 双栈透明代理（Android 内核无 ip6table_nat 方案）
-Android GKI 内核默认没有编译 `ip6table_nat`（没有 IPv6 NAT 表），导致传统的 `iptables -t nat -j REDIRECT` 只能拦截 IPv4，无法拦截 IPv6（旧版本只能开启 `block_ipv6` 强制 0ms 快速促退回 IPv4）。
+### 6. eBPF 双栈透明代理（唯一劫持路径）
 
-`cns-rs` 在保持对经典 `redirect` 模式 100% 兼容的同时，引入了**原生零依赖 eBPF 双栈透明代理**：
-* **拦截点**：在内核 cgroup v2 挂载点附加 `cgroup/connect4` 与 `cgroup/connect6`，在用户空间调用 `connect()` 系统调用时捕获真实目的地址，并将连接篡改重定向至本地代理端口（`127.0.0.1:7750` / `[::1]:7750`）；
-* **原始目标提取**：通过 `sockops` 的 `BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB` 事件将客户端源端口四元组与原始目标地址关联，代理端以微秒级自旋重试从 BPF LRU Hash Map 中查出真实目的地址；
-* **防回环自连**：采用内核 `bpf_get_current_pid_tgid() >> 32` 匹配进程 TGID（PID）与 `server_port` 白名单机制，无惧 Android Bionic 多线程下 `setgid` 不跨线程广播的系统缺陷，100% 杜绝自连死锁；
-* **零外部 C 库依赖**：客户端使用纯 Rust 实现 ELF 字节码解析、重定位与系统调用加载，不依赖 `libbpf`，单二进制独立运行；
-* **优雅解挂与网络还原**：模块退出时除通过 Rust `Drop` 自动 detach 外，`cns_rules.sh stop` 关闭脚本内嵌原生 eBPF 解除挂载机制，精准清理残留 BPF 程序并保护系统自带的 netd 计数程序。
+Android GKI 内核默认没有编译 `ip6table_nat`（没有 IPv6 NAT 表），传统的
+`iptables -t nat -j REDIRECT` 只能拦 IPv4，旧版只能靠 `block_ipv6` 把 v6 流量
+0ms REJECT 掉强制回退 v4。`cns-rs` 的答案是**原生零依赖 eBPF 双栈透明代理**，
+v0.4.0 起它是**唯一**的劫持路径，iptables REDIRECT / TPROXY 两条老路已整体删除：
 
-**切换方法**：
-* 配置文件 `config.ini`：设置 `tproxy_mode='ebpf'`；
-* 模式文件 `modes/*.json`：设置 `"tproxy_mode": "ebpf"` 并将 `"block_ipv6": false`（释放原生双栈上网能力）。若内核不支持 eBPF，可随时切回 `tproxy_mode='redirect'`。
+* **拦截点**：内核 cgroup v2 挂载点上附加 `cgroup/connect4` 与 `cgroup/connect6`，
+  在 `connect()` 系统调用时捕获真实目的地址并把目标改写成
+  `127.0.0.1:proxy_port` / `[::1]:proxy_port`；
+* **原始目标还原**：`sockops` 的 `BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB` 把客户端
+  源端口四元组与原始目标关联写进 `tuple_dst_map`，代理端 accept 后用
+  `peer_addr()` 回查（5 次 × 1ms 自旋），查到即删防 LRU 堆积；
+* **防回环**：判据全在内核里 —— `server_port`（放行连服务端自己的连接）→
+  `proxy_port`（放行已改写过的）→ DNS 53 直连铁律 → 回环地址 →
+  `bpf_get_current_pid_tgid() >> 32` 匹配自身 PID → `bpf_get_current_uid_gid() >> 32`
+  匹配自身 GID。PID 判据规避了 Android Bionic 下 `setgid` 不跨线程广播的缺陷；
+* **零外部 C 库依赖**：客户端纯 Rust 实现 ELF 字节码解析、重定位与 `bpf()`
+  系统调用（aarch64 上 `__NR_bpf = 280`），不依赖 `libbpf`，单二进制独立运行；
+* **优雅解挂**：`Drop` 自动 detach；`cns_rules.sh stop` 另有一段内嵌 ctypes
+  脚本用 `BPF_PROG_QUERY` / `BPF_PROG_GET_FD_BY_ID` / `BPF_PROG_DETACH`
+  清残留，兼容被 `kill -9` 过的场景，不会留下孤儿挂载拦截全机流量。
+
+**为什么不再保留 `redirect` 兜底**（v0.4.0 起）：
+
+1. IPv6 在 REDIRECT 下拿不到原始目标（无 `ip6table_nat`），只能促退回 v4，
+   V6-only 网络直接全断；
+2. TPROXY 需要 `ip rule fwmark` + 策略路由，与 Android netd 的 fwmark 选路
+   打架，实测出「开代理后 DNS 全挂但 ping 通」的回包死锁；
+3. `allowApps` / `allowWifi` 只有 iptables 分支真实现了，eBPF 分支完全没接
+   —— 同一配置项在两模式下语义不同，是反复踩坑的根源。
+
+**配置**：`config.ini` 写 `tproxy_mode='ebpf'`（或整行删掉），`modes/*.json`
+写 `"tproxy_mode": "ebpf"`。填 `redirect` / `tproxy` / `auto` 会**启动失败**
+并打印迁移提示 —— 故意不静默兜底，否则「以为自己在用 REDIRECT」的人查不出问题。
+
+> ⚠️ **eBPF 模式下的两个已知缺口**（待后续补齐）：
+> - `allowApps`（按 UID 放行）尚未生效：UID 白名单还没进 BPF 表。当前逃逸口只有
+>   GID 3004 与 cns-client 自身 PID。
+> - `allowWifi`（WiFi 下不走代理）尚未生效：cgroup/connect 钩子拿不到出口网卡。
+>   需要在脚本层判断默认路由网卡后决定是否加载 eBPF。
 
 ---
 
@@ -261,10 +289,10 @@ KSU / APatch 可在模块列表点【操作 / Action】一键开关。
   "tproxy_listen": "[::]:7750",
   "dns_listen": "0.0.0.0:7753",
   "socks5_listen": "127.0.0.1:1080",
-  "tproxy_mode": "redirect",
+  "tproxy_mode": "ebpf",
   "gid": 3004,
   "enable_tfo": true,
-  "enable_udp_tunnel": true,
+  "enable_udp_tunnel": false,
   "dns_mode": "orig",
   "dns_upstream": ["223.5.5.5:53", "8.8.8.8:53"],
   "block_ipv6": true,
@@ -275,9 +303,10 @@ KSU / APatch 可在模块列表点【操作 / Action】一键开关。
 ```
 
 * `dns_mode: orig`（默认）沿用 App 原本要查的 DNS（`IP_RECVORIGDSTADDR` 捕获），这是运营商 DNS 劫持/分流场景唯一正确的做法；`fixed` 则恒用 `dns_upstream`。v0.1.x 辛苦取出的 `orig_dst` 被完全忽略、写死 `8.8.8.8:53`，国内 VPS 上直接解析全挂。
-  **注意**：`tproxy_mode: redirect` 与 `dns_mode: orig` 是**互斥**组合 —— REDIRECT 会把目的地址改写成中继自己的地址，本地中继拿不到 App 原本要查的 DNS，`orig` 必然失效并回落到 `dns_upstream`。这一组合现在会在启动时明确告警；内网/local 域名要按原样解析，请在该模式 JSON 里写 `dns_mode: "fixed"` 并显式列出上游。
+  旧的 `tproxy_mode: redirect` 与 `dns_mode: orig` 互斥问题（REDIRECT 改写目的地址后本地中继拿不到 App 原始 DNS）已随 REDIRECT 一起消失 —— eBPF 在同一张 `tuple_dst_map` 里保留了完整原始目标，`orig` 在两种模式下都成立。
 * `tun_mtu`：**非 0 时**按它推导 MSS（v4 = `tun_mtu - 40`，v6 = `tun_mtu - 60`）并**在 connect 之前**下发 `TCP_MAXSEG` 到出站隧道 socket。这是 v0.3.1 补上的客户端侧 MTU 黑洞治理（v0.3.0 只做了服务端那条腿）。`0`（默认）= 不钳制、保持历史行为；蜂窝链路建议 `1350`，范围 1280..=1500。装到手机上更省心的做法是用模块的 `modes/<模式>.json`（出厂样例已写 `1350`）。
-* `gid: 3004` 必须保留并配合脚本里的 `--gid-owner` 白名单，否则回环。**进程先建好所有监听 socket、之后才切 GID**（顺序反了会把监听口自己抓进 REDIRECT）。
+* `gid: 3004` 必须保留：它是 BPF 里「放行 cns-client 自身出站」的最后一道判据，缺失会自连成环。**进程先建好所有监听 socket、之后才切 GID**（顺序反了会让监听口落进劫持范围）。
+* `enable_udp_tunnel`：eBPF 模式下只影响 SOCKS5 UDP ASSOCIATE。旧版 `redirect`/`tproxy` 下还会开一个 UDP 透明代理 socket（靠 `IP_RECVORIGDSTADDR` 取原始目标），但 BPF 程序只有 `connect4`/`connect6`，**没有 `sendmsg4`/`sendmsg6`**，UDP 出站根本不经过劫持，那条 socket 永远收不到包 —— 已随 iptables 路径一起删除。
 * 配置里**不允许出现未知字段**（v0.3.1 起 `deny_unknown_fields`）：写错名字或写了一个并不存在的字段会直接启动失败，而不是静默忽略 —— 后者曾让"按文档配好了却没生效"变成一类查不出来的故障。
 
 ---
@@ -313,17 +342,25 @@ iptables: No chain/target/match by that name.   # 内核没有 xt_TCPMSS
 * `--stats` 会打印 `mtu=1300 mss(v4=1260 v6=1240)` 与本机**最小可用接口 MTU**，
   部署者据此调 `tun_mtu`（可写 1280..1500，0 = 关闭钳制）。
 
-### 2. 分流设计：原生 REDIRECT、DNS 53 直连与 IPv6 0ms 促退
+### 2. 分流设计：eBPF 双栈、DNS 53 直连
 
-> **架构权衡与设计决策**：
-> 早期曾尝试在 Android 上通过 TPROXY 策略路由接管本机出站。实测发现：Android 本机 App 出站经过策略路由（打 mark reroute 到 lo）会与 Android 系统 Netd 服务的 fwmark 产生严重冲突，且回包容易被误拦截导致 TCP 握手卡死（全网断流）。因此，`cns-rs` 全面收敛并专注于成熟可靠的 **NAT REDIRECT** 架构。
+> **架构权衡与设计决策（历史）**：
+> v0.2.x 曾走 NAT REDIRECT，更早尝试过 TPROXY 策略路由，两者实测都有硬伤 ——
+> TPROXY 需要 `ip rule fwmark` + 策略路由，与 Android netd 的 fwmark 选路冲突，
+> 回包被误拦导致 TCP 握手卡死；REDIRECT 在无 `ip6table_nat` 的内核上根本拦不住 v6，
+> 只能把 v6 流量 0ms REJECT 掉强制回退 v4，V6-only 网络直接全断。
+> **v0.4.0 起两条老路整体删除，只剩 eBPF。**
 
 * **DNS 53 端口直连放行（铁律）**：
-  分流规则中将 UDP/TCP 53 端口打上 `-j RETURN` 直连放行，**不进入免流隧道**。彻底避免 Android `rp_filter`（反向路径过滤）源地址错乱丢包，并消除 DNS 经隧道查询带来的多余往返延迟，网页加载首包秒开。
-* **IPv6 0ms 快速促退（REJECT）**：
-  Android 内核普遍未编译 `ip6table_nat` 表（原生不支持 IPv6 REDIRECT）。为了防止双栈 App 因 IPv6 解析快于 IPv4 而直接走直连甚至进入网络黑洞，通过 `CNS_V6_OUT` 链以 0ms TCP RST / ICMPv6 快速拒绝，促使客户端触发 RFC 6555/8305 (Happy Eyeballs) 机制瞬间无缝回退到 IPv4 TCP 走免流隧道。
+  BPF 程序里 `dport == 53 → return 1`，在系统调用层就放行，**不进入免流隧道**。
+  彻底避免 Android `rp_filter`（反向路径过滤）源地址错乱丢包，并消除 DNS
+  经隧道查询带来的多余往返延迟，网页加载首包秒开。
+* **IPv6 原生接管**：
+  `cgroup/connect6` 把目标改写成 `[::1]:proxy_port`，与 v4 完全对称；
+  `get_original_dst_with_ebpf` 用 `ClientTupleKey{family, port, ip_raw[16]}`
+  统一回查同一张 `tuple_dst_map`。旧的 `CNS_V6_OUT` 0ms REJECT 促退链已删除。
 * **服务端 IPv6 支持**：
-  客户端自身支持直接连接纯 IPv6 VPS 节点（如 `2a10::1b4:13872`），并原生完成双栈并发测速。
+  客户端可直接连接纯 IPv6 节点（如 `2a10::1b4:13872`），并原生完成双栈并发测速。
 
 ### 效果（同一台机器实测）
 
@@ -331,13 +368,13 @@ iptables: No chain/target/match by that name.   # 内核没有 xt_TCPMSS
 | :--- | :--- | :--- |
 | 单域名 DNS 应答 | 1.3 ~ 2.5 秒（每次一次隧道往返） | **0.8 ~ 1.3 毫秒**（fakeip 零网络包） |
 | 同域名地址稳定性 | 依赖上游 TTL | 池内复用，实测连查两次同一地址 |
-| IPv6 目标 | 无法劫持 | `table local` + 端口忠实监听，端到端打通 |
+| IPv6 目标 | 无法劫持 | `connect6` 原生改写 `[::1]:port`，端到端打通 |
 | 大包路径 | MSS 1460 / 真实 MTU 1400 → 黑洞 | MSS 1260 / `tcp_mtu_probing=1` |
 
 端到端验证（真实二进制 + 假 CNS 服务端）：v6 路径
-`AAAA → fd53::1 → [fd53::1]:18860 → 劫持 → 反查 → 隧道目标 v6.example.com:18860`；
-v4 路径 `A → 198.18.0.1 → :443 → REDIRECT → 反查 → 隧道目标 v4.domain.cn:443`。
-两条路径的回包都经隧道返回，且退出后 `table local` 与 iptables 均无残留。
+`AAAA → fd53::1 → [fd53::1]:18860 → cgroup/connect6 改写 → 反查 → 隧道目标 v6.example.com:18860`；
+v4 路径 `A → 198.18.0.1 → :443 → cgroup/connect4 改写 → 反查 → 隧道目标 v4.domain.cn:443`。
+两条路径的回包都经隧道返回，且退出后 BPF 程序已 detach、iptables 无残留。
 
 ### 隧道内 v4/v6 择优
 
@@ -348,11 +385,16 @@ v4 路径 `A → 198.18.0.1 → :443 → REDIRECT → 反查 → 隧道目标 v4
 
 ---
 
-## 🛠 关于 TUN（已移除）
+## 🛠 关于 TUN 与 iptables 劫持（均已移除）
 
-v0.1.x 的 `--tun` 实现只处理 UDP/53，其余 IP 报文全部丢弃——挂上 `tunDev` 等于全网断流。本版本**删除 TUN 路径**，全部走 `REDIRECT`（默认，Android 内核最稳）或 `TPROXY`（`--mode tproxy`，需策略路由，能拿到原始目的地址、支持非本地 socket）。
+v0.1.x 的 `--tun` 实现只处理 UDP/53，其余 IP 报文全部丢弃——挂上 `tunDev` 等于全网断流，
+已删除。v0.2.x～v0.3.x 走 NAT REDIRECT（`--mode redirect`），一度还有 TPROXY
+（`--mode tproxy`，需策略路由 + `IP_TRANSPARENT`），v0.4.0 起**两条 iptables 路径
+连同 `--mode` 参数一起删除**，只剩 eBPF。
 
-如果你依赖老脚本的 `tunDev` 启动方式，请改用 `开启.sh`，它会在 `tproxy_mode='redirect'` 下生成等价规则。
+如果你依赖老脚本的 `tunDev` 启动方式：抱歉，那条路回不去了，请改用 `开启.sh`。
+老 `config.ini` / `modes/*.json` 里写着 `tproxy_mode='redirect'` 的机器，
+启动时会直接报错并提示改成 `'ebpf'`（或整行删掉），不会静默按 eBPF 跑。
 
 ---
 

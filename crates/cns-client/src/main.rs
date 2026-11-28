@@ -3,19 +3,17 @@ use cns_client::config::ClientConfig;
 use cns_client::ebpf::EbpfManager;
 use cns_client::inbound::{
     apply_process_gid, get_original_dst_with_ebpf, register_associate, LocalDnsRelay,
-    Socks5Command, Socks5Handshake, TproxyMode, UdpAssociates, UdpRelay, UdpTproxyRelay,
+    Socks5Command, Socks5Handshake, UdpAssociates, UdpRelay,
 };
 use cns_client::outbound::CnsClientTunnel;
 use cns_core::crypto::CuteBiCipher;
-use cns_core::transport::{
-    create_tcp_listener, create_udp_tproxy_socket, tune_tcp_stream, BufferPool, ListenOptions,
-};
+use cns_core::transport::{create_tcp_listener, tune_tcp_stream, BufferPool, ListenOptions};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -42,10 +40,6 @@ struct Args {
     /// Override transparent proxy listen port (e.g. 7750)
     #[arg(short = 't', long = "tproxy-port")]
     tproxy_port: Option<u16>,
-
-    /// 透明代理劫持方式：redirect | tproxy | auto（不传则用配置里的 tproxy_mode）
-    #[arg(long)]
-    mode: Option<String>,
 
     /// Save PID to file (compatibility with legacy root scripts)
     #[arg(short = 'p', long = "pid-file")]
@@ -133,30 +127,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // 优先级：命令行 > 配置文件 > 内置默认。
-    // 旧实现给 --dns-listen / --mode 写了 default_value，clap 永远返回「已给值」，
-    // 于是用户手改 modes/*.json 里的 dns_listen / tproxy_mode 完全不生效。
+    // 旧实现给 --dns-listen 写了 default_value，clap 永远返回「已给值」，
+    // 于是用户手改 modes/*.json 里的 dns_listen 完全不生效。
     let dns_listen = args.dns_listen.clone().unwrap_or_else(|| config.dns_listen.clone());
-
-    let mode = match args.mode.as_deref() {
-        Some(raw) => TproxyMode::parse(raw).ok_or_else(|| {
-            anyhow::anyhow!("invalid --mode '{raw}' (expected redirect|tproxy|ebpf|auto)")
-        })?,
-        None => config.tproxy_mode_parsed(),
-    };
 
     if config.outbound_mode.eq_ignore_ascii_case("cns") && config.cns_password.is_empty() {
         warn!("cns_password is EMPTY — traffic is unobfuscated. Set a password.");
-    }
-    // REDIRECT 会把目的地址改写成中继自己的地址，本地 DNS 中继因此拿不到 App 原本
-    // 要查的 DNS；`dns_mode=orig` 在这种模式下必然失效并静默回落到 dns_upstream。
-    // 内网域名 / split-horizon 的正确解法是各模式 JSON 里显式写 dns_mode="fixed"。
-    if mode == TproxyMode::Redirect && config.dns_mode == "orig" {
-        warn!(
-            "tproxy_mode=redirect 与 dns_mode=orig 组合下拿不到 App 原本的 DNS 上游：\
-             所有查询会回落到 dns_upstream={:?}。内网/local 域名如需按原样解析，\
-             请在该模式 JSON 里改 dns_mode=\"fixed\" 并显式列出上游。",
-            config.dns_upstream
-        );
     }
     if config.block_ipv6 {
         warn!(
@@ -173,18 +149,17 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = Arc::new(Notify::new());
 
     info!(
-        "cns-client {} -> {} (mode={}, tfo={}, dns_relay={} {})",
+        "cns-client {} -> {} (hijack=ebpf, tfo={}, dns_relay={} {})",
         env!("CARGO_PKG_VERSION"),
         config.cns_server,
-        mode.as_str(),
         config.enable_tfo,
         if args.no_dns { "off" } else { "on" },
         dns_listen
     );
 
     // ---- 1. 先把所有监听 socket 建好，之后才改 GID ----
-    // setgid 之后新建 socket 的 owner 才会命中 iptables 的 --gid-owner 白名单；
-    // 反过来做会让监听 socket 自身被 REDIRECT 抓回，形成回环。
+    // BPF 程序按 GID 放行 cns-client 自己的出站连接；监听 socket 不参与该判据，
+    // 但顺序保持一致仍有意义：GID 切换不可逆，越晚切影响面越小。
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     let socks5_addr = if args.no_socks5 || config.socks5_listen.is_empty() {
@@ -233,7 +208,6 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let mut tproxy_listeners: Vec<(TcpListener, u16)> = Vec::new();
-    let mut udp_tproxy_sockets: Vec<(UdpSocket, u16)> = Vec::new();
     if let Some(port) = tproxy_port {
         for addr in [
             format!("0.0.0.0:{port}").parse::<SocketAddr>().unwrap(),
@@ -242,6 +216,10 @@ async fn main() -> anyhow::Result<()> {
             let opts = ListenOptions {
                 enable_tfo: config.enable_tfo,
                 ipv6_only: addr.is_ipv6(),
+                // transparent=true 的实测含义是「关掉 SO_REUSEPORT」：eBPF 把目标统一
+                // 改写成本机监听端口后，若开 SO_REUSEPORT，两个实例会轮转分连接，
+                // 表现为「一半网页打不开 / 偶发连不上」，且两边日志都正常。
+                // 顺带尝试的 IP_TRANSPARENT 在非 root 下静默失败，无害。
                 transparent: true,
                 ..Default::default()
             };
@@ -253,35 +231,17 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     // IPv4 是出厂配置的主路径：端口被占 / 权限不足 / 上一个实例没退干净时，
-                    // iptables 仍然会把流量导到这个没人监听的端口 —— 用户看到的是
+                    // eBPF 仍然会把流量导到这个没人监听的端口 —— 用户看到的是
                     // 「进程活着但全站断网」。这种情况必须终止启动，不能带病常驻。
                     if addr.is_ipv4() {
                         anyhow::bail!(
                             "failed to bind IPv4 TCP transparent proxy on {addr}: {e}\n\
-                             规则仍会把流量导到这里，拒绝带病启动。请检查端口占用\
+                             eBPF 仍会把流量导到这里，拒绝带病启动。请检查端口占用\
                              （ss -lntp | grep {port}）或上一个实例是否残留。"
                         );
                     } else {
                         // IPv6 常被禁用，属可容忍降级
                         debug!("IPv6 TCP transparent proxy unavailable on {addr}: {e}");
-                    }
-                }
-            }
-
-            // 若开启了 UDP 隧道，同时启动对应地址的 UDP 透明代理监听
-            if config.enable_udp_tunnel {
-                match create_udp_tproxy_socket(addr) {
-                    Ok(sock) => {
-                        let bound = sock.local_addr().unwrap_or(addr);
-                        udp_tproxy_sockets.push((sock, port));
-                        info!("UDP transparent proxy listening on {bound} ({})", addr);
-                    }
-                    Err(e) => {
-                        if addr.is_ipv4() {
-                            warn!("failed to bind IPv4 UDP transparent proxy on {addr}: {e}");
-                        } else {
-                            debug!("IPv6 UDP transparent proxy unavailable on {addr}: {e}");
-                        }
                     }
                 }
             }
@@ -326,18 +286,18 @@ async fn main() -> anyhow::Result<()> {
     let target_gid = args.gid.or(config.gid);
     if let Some(gid) = target_gid {
         match apply_process_gid(gid) {
-            Ok(()) => info!("process GID switched to {gid} (iptables anti-loop whitelist)"),
-            Err(e) => warn!("failed to set GID {gid}: {e}; 请确认 iptables 的 --gid-owner 规则"),
+            Ok(()) => info!("process GID switched to {gid} (eBPF anti-loop whitelist)"),
+            Err(e) => warn!("failed to set GID {gid}: {e}; please check the eBPF gid whitelist"),
         }
     } else {
         warn!(
-            "未设置 gid：cns-client 自己的出站连接会被 REDIRECT 抓回自己（回环）。 \
+            "未设置 gid：cns-client 自己的出站连接会被 connect4/connect6 抓回自己（回环）。 \
              请用 -g 3004 或在配置里写 gid"
         );
     }
 
-    // ---- 3. 初始化 eBPF（若处于 ebpf 模式）----
-    let ebpf_mgr: Option<Arc<EbpfManager>> = if mode == TproxyMode::Ebpf {
+    // ---- 3. 初始化 eBPF（唯一劫持路径，失败即终止）----
+    let ebpf_mgr: Arc<EbpfManager> = {
         let user_override = args
             .cgroup_path
             .as_deref()
@@ -350,23 +310,20 @@ async fn main() -> anyhow::Result<()> {
         };
         let p = tproxy_port.unwrap_or(7750);
         let g = target_gid.unwrap_or(3004);
-        let srv_port = config
-            .cns_server
-            .rsplit_once(':')
-            .and_then(|(_, port_str)| port_str.parse::<u16>().ok())
-            .unwrap_or(0);
+        // `server_port` 是 BPF 里的「放行服务端，防自连」判据。解析失败若静默退化成 0，
+        // 内核侧 `server_port != 0` 判据会被整个跳过，于是客户端连服务端的连接自己被
+        // 劫持回本地监听端口 —— 表现为 CPU 100% 且永远连不上，所以这里必须硬失败。
+        let srv_port = parse_server_port(&config.cns_server).map_err(|e| anyhow::anyhow!(e))?;
         let my_pid = std::process::id();
         match EbpfManager::load_and_attach(&cgroup_dir, p, g, srv_port, my_pid) {
             Ok(mgr) => {
                 info!("eBPF mode initialized successfully on {cgroup_dir:?}");
-                Some(Arc::new(mgr))
+                Arc::new(mgr)
             }
             Err(e) => {
                 anyhow::bail!("failed to initialize eBPF mode: {e}");
             }
         }
-    } else {
-        None
     };
 
     // ---- 4. 启动各 inbound ----
@@ -415,23 +372,11 @@ async fn main() -> anyhow::Result<()> {
         handles.push(tokio::spawn(run_tproxy_listener(
             listener,
             port,
-            mode,
-            ebpf_mgr.clone(),
+            Arc::clone(&ebpf_mgr),
             rt,
             sem,
             shutdown,
         )));
-    }
-
-    for (sock, port) in udp_tproxy_sockets {
-        let cfg = Arc::clone(&config);
-        let cph = Arc::clone(&cipher);
-        handles.push(tokio::spawn(async move {
-            let relay = UdpTproxyRelay::new(cfg, cph, port);
-            if let Err(e) = relay.run_loop_with_socket(Arc::new(sock)).await {
-                warn!("UDP tproxy relay error: {e}");
-            }
-        }));
     }
 
     if let Some(sock) = dns_listener {
@@ -610,11 +555,31 @@ async fn handle_socks5(
     }
 }
 
+/// 从 `cns_server` 里解析出端口，供 BPF 的「放行服务端端口、防自连」判据使用。
+///
+/// 为什么必须硬失败：BPF 侧判据是 `if server_port != 0 && dport == server_port { 放行 }`。
+/// 端口解析失败若静默退化成 0，判据被整个跳过，客户端连服务端的连接会被自己的
+/// connect4/connect6 抓回本地监听端口 —— 现象是 CPU 100%、永远握手超时，
+/// 而且没有任何日志提示。宁可启动失败。
+///
+/// 支持 `host:port`、`[v6]:port`、裸 IPv6+端口（`2a10::1b4:13872`）三种写法，
+/// 解析交给 `cns_core::net_addr::parse_endpoint`，与出站拨号用的是同一套规则。
+fn parse_server_port(cns_server: &str) -> Result<u16, String> {
+    let ep = cns_core::net_addr::parse_endpoint(cns_server, 0)
+        .map_err(|e| format!("无法从 cns_server '{cns_server}' 解析出端口: {e}"))?;
+    if ep.port == 0 {
+        return Err(format!(
+            "cns_server '{cns_server}' 未指定端口；eBPF 模式必须显式写出服务端端口\
+             （例如 [2a10:e780:11:13::1b4]:13872），否则内核侧的防自连判据会失效"
+        ));
+    }
+    Ok(ep.port)
+}
+
 async fn run_tproxy_listener(
     listener: TcpListener,
     listen_port: u16,
-    mode: TproxyMode,
-    ebpf_mgr: Option<Arc<EbpfManager>>,
+    ebpf_mgr: Arc<EbpfManager>,
     rt: Runtime,
     semaphore: Arc<Semaphore>,
     shutdown: Arc<Notify>,
@@ -638,18 +603,13 @@ async fn run_tproxy_listener(
                 };
 
                 let session_rt = rt.clone();
-                let session_ebpf = ebpf_mgr.clone();
+                let session_ebpf = Arc::clone(&ebpf_mgr);
                 rt.stats.active.fetch_add(1, Ordering::Relaxed);
 
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _guard = ActiveGuard(Arc::clone(&session_rt.stats));
-                    match get_original_dst_with_ebpf(
-                        &stream,
-                        listen_port,
-                        mode,
-                        session_ebpf.as_deref(),
-                    ) {
+                    match get_original_dst_with_ebpf(&stream, listen_port, Some(&session_ebpf)) {
                         Ok(target_addr) => {
                             session_rt.stats.tproxy_tcp.fetch_add(1, Ordering::Relaxed);
 

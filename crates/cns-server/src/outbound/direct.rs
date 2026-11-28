@@ -81,32 +81,6 @@ impl Guard {
         }
         Ok(())
     }
-
-    /// 域名目标必须先解析再校验：否则 `http://internal-host/` 会绕过 IP 检查。
-    ///
-    /// 保留兼容路径（旧签名 + 系统解析器）；新的双栈择优走
-    /// [Resolver::resolve_for_dial] + [DirectOutbound::dial_tcp]。
-    pub async fn resolve_and_check(&self, target: &str) -> io::Result<Vec<SocketAddr>> {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(target).await?.collect();
-        if addrs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("no address resolved for {target}"),
-            ));
-        }
-        if self.allow_private && self.fakeip.is_empty() {
-            return Ok(addrs);
-        }
-        let ok: Vec<SocketAddr> =
-            addrs.iter().filter(|a| self.check_ip(a.ip()).is_ok()).copied().collect();
-        if ok.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("all resolved addresses for {target} are restricted"),
-            ));
-        }
-        Ok(ok)
-    }
 }
 
 /// 单个拨号尝试的结果（带候选下标，便于失败时定位是哪一族掉的）

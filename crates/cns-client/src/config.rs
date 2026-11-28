@@ -90,7 +90,13 @@ pub struct ClientConfig {
     #[serde(default = "default_session_max_age")]
     pub session_max_age_seconds: u64,
 
-    /// 透明代理劫持方式：`redirect`（iptables REDIRECT）/ `tproxy`（TPROXY+IP_TRANSPARENT）/ `ebpf` / `auto`
+    /// **废弃键，仅为兼容旧配置保留**。劫持方式现在只有 eBPF 一种，不再可切换。
+    ///
+    /// 保留原因：设备上已下发的 `modes/*.json` 与 `config.ini` 里都写着
+    /// `"tproxy_mode": "ebpf"`，而本类型带 `deny_unknown_fields` —— 直接删字段会让
+    /// 已部署的配置一律解析失败。所以这里继续接受它，但只允许 `ebpf` / `bpf`，
+    /// 填 `redirect` / `tproxy` / `auto` 会在 validate 阶段明确报错要求迁移，
+    /// 而不是静默按 eBPF 跑（那会让「以为自己在用 REDIRECT」的人查不出问题）。
     #[serde(default = "default_tproxy_mode")]
     pub tproxy_mode: String,
 
@@ -159,7 +165,7 @@ fn default_session_max_age() -> u64 {
     600
 }
 fn default_tproxy_mode() -> String {
-    "auto".to_string()
+    "ebpf".to_string()
 }
 fn default_pool_cap() -> usize {
     64
@@ -199,10 +205,21 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
-    /// 解析后的透明代理劫持方式（非法值回退 Auto，但 validate 会先拒绝）
-    pub fn tproxy_mode_parsed(&self) -> crate::inbound::TproxyMode {
-        crate::inbound::TproxyMode::parse(&self.tproxy_mode)
-            .unwrap_or(crate::inbound::TproxyMode::Auto)
+    /// 校验并归一化 `tproxy_mode`（历史兼容键）。
+    ///
+    /// 只接受 `ebpf` / `bpf`；其余值一律报错并要求迁移，因为 iptables 那两条路径
+    /// （REDIRECT / TPROXY）已经从代码里整体删除了，静默按 eBPF 跑会让「以为
+    /// 自己在用 REDIRECT」的用户完全查不出行为差异。
+    fn normalize_legacy_tproxy_mode(&self) -> anyhow::Result<()> {
+        match self.tproxy_mode.trim().to_ascii_lowercase().as_str() {
+            "ebpf" | "bpf" => Ok(()),
+            "" => Ok(()),
+            other => anyhow::bail!(
+                "tproxy_mode=\"{other}\" 已不再支持：iptables REDIRECT / TPROXY 两条\
+                 劫持路径已移除，现在只有 eBPF。请把 \"tproxy_mode\" 改成 \"ebpf\"\
+                 （或直接删掉该键，默认即 eBPF）"
+            ),
+        }
     }
 
     /// 从 JSON 读取。解析失败必须返回错误（不再静默使用默认配置）。
@@ -268,12 +285,7 @@ impl ClientConfig {
         if self.dns_upstream.is_empty() && self.dns_mode == "fixed" {
             anyhow::bail!("dns_mode=fixed requires a non-empty dns_upstream");
         }
-        if crate::inbound::TproxyMode::parse(&self.tproxy_mode).is_none() {
-            anyhow::bail!(
-                "invalid tproxy_mode '{}' (expected redirect|tproxy|auto)",
-                self.tproxy_mode
-            );
-        }
+        self.normalize_legacy_tproxy_mode()?;
         if !self.socks5_udp_listen.is_empty() {
             self.socks5_udp_listen.parse::<SocketAddr>().map_err(|e| {
                 anyhow::anyhow!("invalid socks5_udp_listen '{}': {e}", self.socks5_udp_listen)
@@ -505,14 +517,19 @@ mod tests {
 
     #[test]
     fn new_relay_options_validate_and_parse() {
-        // 非法 tproxy_mode 必须被拒绝
-        assert!(ClientConfig { tproxy_mode: "invis".to_string(), ..Default::default() }
-            .validate()
-            .is_err());
-
-        let cfg = ClientConfig { tproxy_mode: "TPROXY".to_string(), ..Default::default() };
-        cfg.validate().unwrap();
-        assert_eq!(cfg.tproxy_mode_parsed(), crate::inbound::TproxyMode::Tproxy);
+        // 已移除的劫持方式必须被明确拒绝，而不是静默按 eBPF 跑
+        for gone in ["redirect", "tproxy", "auto", "invis", "TPROXY"] {
+            let e = ClientConfig { tproxy_mode: gone.to_string(), ..Default::default() }
+                .validate()
+                .unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("已不再支持"), "tproxy_mode={gone} → {msg}");
+        }
+        // ebpf / bpf / 空串 都接受（空串 = 用默认，即 eBPF）
+        for ok in ["ebpf", "bpf", "EBPF", ""] {
+            let cfg = ClientConfig { tproxy_mode: ok.to_string(), ..Default::default() };
+            cfg.validate().unwrap_or_else(|e| panic!("tproxy_mode={ok} 应被接受: {e}"));
+        }
 
         // 非法 socks5_udp_listen 被拒绝，空串合法
         assert!(ClientConfig { socks5_udp_listen: "abc".to_string(), ..Default::default() }
@@ -525,10 +542,10 @@ mod tests {
         // buffer_pool_cap = 0 会让缓冲池永远拿不到复用收益，直接拒绝
         assert!(ClientConfig { buffer_pool_cap: 0, ..Default::default() }.validate().is_err());
 
-        // 默认值必须自洽且为 redirect 生态的保守选择
+        // 默认值必须自洽，且默认劫持方式就是唯一的 eBPF
         let d = ClientConfig::default();
         d.validate().unwrap();
-        assert_eq!(d.tproxy_mode_parsed(), crate::inbound::TproxyMode::Auto);
+        assert_eq!(d.tproxy_mode, "ebpf");
         assert_eq!(d.buffer_pool_cap, 64);
     }
 

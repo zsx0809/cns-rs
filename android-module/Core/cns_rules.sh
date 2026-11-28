@@ -2,14 +2,23 @@
 # cns-rs 透明代理调度脚本
 #
 # 架构原则：
-#   1. 专一且稳定：统一采用 Linux/Android 内核最可靠的原生 REDIRECT (NAT 重定向) 模式。
-#      彻底移除繁杂脆弱易死锁的 TPROXY 策略路由体系。
-#   2. DNS 53 端口直连放行（RETURN）：彻底避免 Android rp_filter 丢包，消除 DNS 经隧道查询的延迟，网页秒开。
-#   3. 服务端端口动态放行，从 modes/<模式>.json 提取，避免抓回回环死锁。
-#   4. 所有 add 规则先做存在性检查（-C），重复 start 不堆积规则。
-#   5. stop 幂等整表清理，异常中断也能彻底复原（包含历史残留清理）。
-#   6. 启动前一致性自检 preflight_check()。
-#   7. IPv6 0ms 快速促退（REJECT），配合 Happy Eyeballs 秒退 IPv4 走免流隧道，彻底避免 v6 黑洞。
+#   1. 唯一劫持路径 = eBPF（cgroup/connect4 + connect6）。iptables REDIRECT 与
+#      TPROXY 两条老路径已从客户端代码中整体删除，原因见
+#      crates/cns-client/src/inbound/tproxy.rs 的模块文档（IPv6 无 ip6table_nat、
+#      与 netd 抢 fwmark 死锁、两套实现各写一半）。本脚本因此不再生成任何
+#      nat/mangle 分流规则，只做三件事：探测环境、拉起进程、清理历史残留。
+#   2. DNS 53 端口直连：由 BPF 程序里的判据直接放行（`dport == 53 → return 1`），
+#      不需要也不应该再写 iptables 规则。
+#   3. 服务端端口从 modes/<模式>.json 的 cns_server 提取后灌进 BPF 配置表，
+#      内核侧据此放行自身隧道连接，防自连成环。
+#   4. 所有清理动作幂等：stop 会尽力删除 CNS_NAT / CNS_TP_* / CNS_V6_OUT 等
+#      历史 chain 与 fwmark 策略路由，兼容「从旧版 REDIRECT 升级上来」的设备。
+#   5. 启动前一致性自检 preflight_check()。
+#
+# 注意：allowApps / allowWifi 两个开关目前只在旧 iptables 实现里存在，eBPF
+# 模式下尚未生效（cgroup/cgroup_sock_addr 拿不到出口网卡，UID 过滤需要额外的
+# BPF 白名单表）。在补齐之前，eBPF 模式会劫持全机 TCP 出站，逃逸口只有
+# GID 3004 与 cns-client 自身 PID。
 
 export PATH="/system/bin:/system/xbin:/sbin:/data/data/com.termux/files/usr/bin:$PATH"
 
@@ -32,7 +41,8 @@ bd_whitelist="${bd_whitelist:-}"
 TPORT_OVERRIDE="${tproxy_port:-}"
 allowWifi="${allowWifi:-1}"
 allowApps="${allowApps:-}"
-# 劫持模式：ebpf（最强双栈零 iptables 拦截） | redirect（传统 iptables NAT 兼容模式）
+# 遗留键：劫持方式现在只有 eBPF 一种。这里继续读取只为了在旧 config.ini 上
+# 给出准确提示（preflight_check 里拒绝 redirect/tproxy/auto），不参与任何规则生成。
 tproxy_mode="${tproxy_mode:-ebpf}"
 # 是否拦截 QUIC（UDP 443）：1=拦截（促使回退 TCP TLS），0=放行
 blockQuic="${blockQuic:-1}"
@@ -69,8 +79,8 @@ port_of() {
 }
 
 # ---------- 内核能力探测 ----------
-# Android 内核通常没有 ip6table_nat 表，
-# 因此 REDIRECT 模式走 IPv4 nat 表劫持，IPv6 流量走 filter 表快速促退回退 IPv4。
+# 只为「清理历史残留」服务：旧版 REDIRECT / TPROXY 在 nat/mangle/filter 三张表里
+# 都留下过 chain，stop 时必须按各表实际可用性逐张清理，否则升级后旧规则会继续生效。
 probe_v6() {
     HAS_V6_NAT=0; HAS_V6_MANGLE=0; HAS_V6_FILTER=0
     ip6tables -w -t nat -L    >/dev/null 2>&1 && HAS_V6_NAT=1
@@ -81,11 +91,7 @@ probe_v6() {
 # ---------- iptables 封装 ----------
 setup_tools() {
     probe_v6
-    # REDIRECT 模式使用 nat 表
-    TOOLS="iptables"
-    [ "$HAS_V6_NAT" = "1" ] && TOOLS="iptables ip6tables"
-
-    # stop 路径清理工具集：必须包含 ip6tables 以彻底清理促退规则与历史残留
+    # stop 路径清理工具集：必须包含 ip6tables 以彻底清理历史促退规则与残留 chain
     TOOLS_CLEAN="iptables"
     if [ "$HAS_V6_NAT" = "1" ] || [ "$HAS_V6_MANGLE" = "1" ] || [ "$HAS_V6_FILTER" = "1" ]; then
         TOOLS_CLEAN="iptables ip6tables"
@@ -232,10 +238,21 @@ quic_policy() {
 preflight_check() {
     _bad=0
 
-    # ---- 1) 劫持方式：ebpf（最强双栈零 iptables）或 redirect（传统兼容）----
-    case "$tproxy_mode" in
+    # ---- 1) 劫持方式：只剩 ebpf。旧值必须显式报错，否则「以为在用 REDIRECT」的人查不出行为差异 ----
+    case "$(echo "$tproxy_mode" | tr 'A-Z' 'a-z')" in
         ebpf|bpf) tproxy_mode="ebpf" ;;
-        *)        tproxy_mode="redirect" ;;
+        "")
+            # config.ini 里没写这一项 = 新装机，直接用 eBPF
+            tproxy_mode="ebpf"
+            ;;
+        *)
+            echo "❌ config.ini 的 tproxy_mode='$tproxy_mode' 已不再支持。"
+            echo "   iptables REDIRECT / TPROXY 两条劫持路径已从 cns-client 中整体删除，"
+            echo "   现在只有 eBPF（cgroup/connect4 + connect6）一种。"
+            echo "   → 修法：把 config.ini 里的 tproxy_mode 改成 'ebpf'，或整行删掉（默认即 eBPF）。"
+            _bad=1
+            tproxy_mode="ebpf"
+            ;;
     esac
 
     # ---- 2) 透明代理端口：脚本/规则实际用的 $tproxy_port vs JSON tproxy_listen ----
@@ -291,25 +308,20 @@ preflight_check() {
         echo "ℹ️  服务端真源: $CONF cns_server=$SERVER_ENDPOINT → 放行 TCP $SERVER_PORT（$SERVER_HOST）"
     fi
 
-    # ---- 6) 只读核对「当前已生效的规则」是否就是本次要生成的规则 ----
-    # 这一段只读（iptables -S），不增删任何规则；不一致仅提示，
-    # 因为 start_rules 在自检通过后会整表清理并重建（残留会被顺手带走）。
-    if [ -n "$SERVER_PORT" ] && command -v iptables >/dev/null 2>&1; then
+    # ---- 6) 只读核对历史残留 ----
+    # 这一段只读（iptables -S），不增删任何规则；发现旧版 REDIRECT / TPROXY 的
+    # chain 还在就提示一句，start_rules 会调 stop_rules 把它们整表清掉。
+    if command -v iptables >/dev/null 2>&1; then
         _live_nat=$(iptables -w -t nat -S CNS_NAT 2>/dev/null)
         if [ -n "$_live_nat" ]; then
-            echo "ℹ️  检测到当前已生效的旧 CNS 规则（本次启动会先清理再重建）："
-            echo "$_live_nat" | grep -E -- "--dport ($SERVER_PORT|$tproxy_port) -j (RETURN|REDIRECT)" | sed 's/^-A /     /' | head -n 6
-            case "$_live_nat" in
-                *"-j REDIRECT --to-ports $tproxy_port"*) : ;;
-                *) echo "   ⚠️  旧规则的 REDIRECT 端口不是本次要用的 $tproxy_port（上次运行 / 上次模式残留，会被清理）" ;;
-            esac
-            case "$_live_nat" in
-                *"--dport $SERVER_PORT -j RETURN"*) : ;;
-                *) echo "   ⚠️  旧规则里没有放行服务端端口 $SERVER_PORT（本次会按 $CONF 的 cns_server 重建）" ;;
-            esac
+            echo "ℹ️  检测到旧版 REDIRECT 的 nat CNS_NAT 残留（本次启动会整表清理）："
+            echo "$_live_nat" | sed 's/^-A /     /' | head -n 6
         fi
         if iptables -w -t mangle -S CNS_TP_OUT >/dev/null 2>&1; then
-            echo "ℹ️  检测到残留的 mangle CNS_TP_* 规则（上一次是 tproxy 模式），本次启动会一并清理"
+            echo "ℹ️  检测到旧版 TPROXY 的 mangle CNS_TP_* 残留，本次启动会一并清理"
+        fi
+        if iptables -w -t filter -S CNS_V6_OUT >/dev/null 2>&1; then
+            echo "ℹ️  检测到旧版 IPv6 促退链 CNS_V6_OUT 残留，本次启动会一并清理"
         fi
     fi
 
@@ -369,7 +381,7 @@ start_rules() {
     fi
 
     ./cns-client -c "$CONF" -g "$GID_OWNER" -t "$tproxy_port" \
-        --mode "$tproxy_mode" --dns-listen "0.0.0.0:$DNS_PORT" \
+        --dns-listen "0.0.0.0:$DNS_PORT" \
         $EXTRA_ARGS \
         -p client.pid >client.log 2>&1 &
 
@@ -395,63 +407,17 @@ start_rules() {
     fi
     echo "✓ cns-client 已就绪 (PID: $PID)"
 
-    echo "⚙️ 注入分流规则..."
-    if [ "$tproxy_mode" = "ebpf" ]; then
-        echo "   模式: eBPF (内核 cgroup 系统调用层双栈零 iptables 拦截)"
-    else
-        echo "   模式: REDIRECT (NAT 重定向)"
-        for tool in $TOOLS; do
-            $tool -w -t nat -N CNS_NAT 2>/dev/null
-            $tool -w -t nat -F CNS_NAT
-
-            # 1. 防回环：本进程组 / 回环口
-            add "$tool" nat CNS_NAT -m owner --gid-owner "$GID_OWNER" -j RETURN
-            add "$tool" nat CNS_NAT -o lo -j RETURN
-            [ "$protectLocalDns" = "1" ] && add "$tool" nat CNS_NAT -d 127.0.0.0/8 -j RETURN
-            add "$tool" nat CNS_NAT -p udp --dport 67:68 -j RETURN
-
-            # 2. 放行 CNS 服务端本身
-            add "$tool" nat CNS_NAT -p tcp --dport "$SERVER_PORT" -j RETURN
-            for ip in $SERVER_IPS; do
-                case "$ip" in
-                    *:*) [ "$tool" = "ip6tables" ] && add "$tool" nat CNS_NAT -d "$ip" -p tcp -j RETURN ;;
-                    *)   [ "$tool" = "iptables" ]  && add "$tool" nat CNS_NAT -d "$ip" -p tcp -j RETURN ;;
-                esac
-            done
-
-            # 3. 放行代理自己的监听端口，避免自连
-            add "$tool" nat CNS_NAT -p tcp --dport "$tproxy_port" -j RETURN
-            add "$tool" nat CNS_NAT -p udp --dport "$DNS_PORT" -j RETURN
-            [ -n "$SOCKS_PORT" ] && add "$tool" nat CNS_NAT -p tcp --dport "$SOCKS_PORT" -j RETURN
-
-            # 4. WiFi 放行
-            [ "$allowWifi" = "1" ] && add "$tool" nat CNS_NAT -o wlan+ -j RETURN
-            [ "$allowWifi" = "1" ] && add "$tool" nat CNS_NAT -o p2p+ -j RETURN
-            [ "$allowWifi" = "1" ] && add "$tool" nat CNS_NAT -o ap+ -j RETURN
-
-            # 5. 放行指定 App
-            for app in $allowApps; do
-                [ -z "$app" ] && continue
-                case "$app" in
-                    *[!0-9]*)
-                        uid=$(cmd package list packages -U 2>/dev/null | grep -F "$app" | grep -oE 'uid: [0-9]+' | awk '{print $2}' | head -n 1)
-                        [ -n "$uid" ] && add "$tool" nat CNS_NAT -m owner --uid-owner "$uid" -j RETURN
-                        ;;
-                    *)
-                        add "$tool" nat CNS_NAT -m owner --uid-owner "$app" -j RETURN
-                        ;;
-                esac
-            done
-
-            # 6. DNS 53 直连放行（核心铁律：防 Android rp_filter 丢包与源地址错乱）与 TCP REDIRECT 拦截
-            add "$tool" nat CNS_NAT -p udp --dport 53 -j RETURN
-            add "$tool" nat CNS_NAT -p tcp --dport 53 -j RETURN
-            add "$tool" nat CNS_NAT -p tcp -j REDIRECT --to-ports "$tproxy_port"
-            add "$tool" nat OUTPUT -j CNS_NAT
-        done
+    echo "⚙️ 劫持方式: eBPF（cgroup/connect4 + connect6，内核系统调用层双栈零 iptables）"
+    echo "   DNS 53 直连放行、服务端端口回环保护 均由 BPF 程序内判据完成"
+    if [ "$allowWifi" = "1" ]; then
+        echo "   ⚠️  allowWifi=1 在 eBPF 模式下暂不生效（cgroup 层拿不到出口网卡）"
+    fi
+    if [ -n "$allowApps" ]; then
+        echo "   ⚠️  allowApps='$allowApps' 在 eBPF 模式下暂不生效（UID 白名单尚未进 BPF 表）"
     fi
 
-    # 8. QUIC：拦截 UDP 443（必须用 REJECT 快速促退，严禁 DROP 导致浏览器卡死死等超时）
+    # 8. QUIC：拦截 UDP 443（唯一保留的 iptables 动作 —— 内核 egress 层没有等价钩子，
+    #    cgroup 钩子只在 socket connect/sendmsg 触发，拿不到「要不要发 UDP」这层决策）
     _quic=$(quic_policy)
     case "$_quic" in
         drop|reject)
@@ -466,25 +432,7 @@ start_rules() {
             ;;
     esac
 
-    # 8.1 IPv6 快速促退（仅在 REDIRECT 模式下启用；eBPF 模式原生支持双栈代理，无需也不应促退）
-    if [ "$tproxy_mode" = "redirect" ] && [ "$HAS_V6_FILTER" = "1" ]; then
-        echo "🚧 IPv6 快速促退: 启用 (0ms REJECT 促使双栈 App 瞬间回退 IPv4)"
-        ip6tables -w -N CNS_V6_OUT 2>/dev/null || true
-        ip6tables -w -F CNS_V6_OUT 2>/dev/null || true
-        ip6tables -w -A CNS_V6_OUT -o lo -j RETURN
-        ip6tables -w -A CNS_V6_OUT -d fe80::/10 -j RETURN
-        for ip in $SERVER_IPS; do
-            case "$ip" in
-                *:*) ip6tables -w -A CNS_V6_OUT -d "$ip" -j RETURN ;;
-            esac
-        done
-        ip6tables -w -A CNS_V6_OUT -p tcp -j REJECT --reject-with tcp-reset
-        ip6tables -w -A CNS_V6_OUT -j REJECT --reject-with icmp6-port-unreachable
-        del_all ip6tables filter OUTPUT -j CNS_V6_OUT
-        add ip6tables filter OUTPUT -j CNS_V6_OUT
-    elif [ "$tproxy_mode" = "ebpf" ]; then
-        echo "🌐 IPv6 代理转发: 启用 (eBPF 双栈内核系统调用层原生透明代理)"
-    fi
+    echo "🌐 IPv6 代理转发: 启用 (eBPF 双栈内核系统调用层原生透明代理，无需促退)"
 
     # 9. MSS 钳制，避免跨国链路大包分片丢包
     add iptables mangle POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
@@ -703,7 +651,7 @@ status_check() {
         [ -z "$RSS" ] && RSS="未知"
         echo "● 状态  : ✓ cns-client 运行中"
         echo "● PID   : $PID"
-        echo "● 模式  : $modeName ($tproxy_mode)"
+        echo "● 模式  : $modeName (eBPF 双栈)"
         echo "● 内存  : $RSS"
         echo "● 服务端: ${SERVER_HOST:-未解析}:${SERVER_PORT:-未解析}"
         echo "● 端口  : TCP $tproxy_port / DNS $DNS_PORT"
@@ -792,8 +740,9 @@ run_tests() {
 }
 
 # status / test 用：解析模式
+# 劫持方式已固定为 eBPF，这里不再需要从 config.ini 读值；保留函数只为让
+# status/test 两个入口的调用形式保持一致（未来若加回别的实现，改这里即可）。
 resolve_mode_soft() {
-    [ -n "$tproxy_mode" ] && return 0
     tproxy_mode="ebpf"
     return 0
 }

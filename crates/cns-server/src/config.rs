@@ -509,21 +509,6 @@ impl DialPolicy {
         })
     }
 
-    /// 兜底视图：给「配置已被判定非法、仍要打印一行诊断」的路径用（启动失败日志）。
-    /// 业务路径必须用 `from_config`，它保证拿到的是合法值。
-    pub fn diag_from_config(cfg: &Config) -> Self {
-        Self {
-            prefer: cfg.family_preference().unwrap_or(FamilyPreference::Auto),
-            happy_eyeballs: Duration::from_millis(cfg.happy_eyeballs_ms.min(MAX_HAPPY_EYEBALLS_MS)),
-            probe_count: cfg.dial_probe_count.clamp(1, MAX_DIAL_PROBE_COUNT),
-            outbound_mss: cfg.outbound_mss,
-            fakeip_guard: Arc::new(
-                cfg.fakeip_guard_cidrs.iter().filter_map(|s| IpCidr::parse(s).ok()).collect(),
-            ),
-            dial_timeout: cfg.dial_timeout_duration(),
-        }
-    }
-
     /// 目标是否落在客户端 fakeip 段内。
     ///
     /// 公开出来（而非只在本模块用）是因为 httpDNS 的应答同样不能回 fakeip：
