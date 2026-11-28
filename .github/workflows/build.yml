@@ -16,8 +16,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 用 stable 而不是钉死 1.85：这是个长期维护的项目，跟着 Rust 最新稳定版走，
+      # 才能持续吃到编译器优化与新 lint。真出问题时会先在这里红，不会漏到 release。
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      # `include_bytes!("../../bpf/cns_sockops.o")` 在编译期就要读到 .o，
+      # 所以哪怕只是跑 `cargo test` 也必须先编出 eBPF 字节码。
+      - name: Install clang (for eBPF)
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+
+      - name: Build eBPF object
+        run: bash scripts/build_bpf.sh
 
       - name: Cargo Test
         run: cargo test --workspace
@@ -32,6 +42,12 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install clang (for eBPF)
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+
+      - name: Build eBPF object
+        run: bash scripts/build_bpf.sh
 
       - name: Add Rust Targets
         run: |

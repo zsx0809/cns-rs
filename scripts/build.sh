@@ -228,6 +228,11 @@ if [ "$BUILD_SERVER" = "1" ]; then
 fi
 
 if [ "$BUILD_CLIENT" = "1" ]; then
+    # 客户端二进制里用 include_bytes! 内嵌了 eBPF 字节码，所以必须先编 .o。
+    # `.o` 不入库（.gitignore 里挡掉），唯一真源是 bpf/cns_sockops.c —— 这样
+    # 「改了 .c 忘了重编 .o」这个坑在结构上就不存在了。
+    log "编译 eBPF 字节码 (cns_sockops.c -> cns_sockops.o)"
+    bash "$ROOT/scripts/build_bpf.sh"
     build_android
 fi
 

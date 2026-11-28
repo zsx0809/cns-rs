@@ -1,7 +1,7 @@
 # cns-rs (CuteBi Network Suite - Rust Edition)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/Server-Linux%20(musl%20static)-green)]()
 [![Platform](https://img.shields.io/badge/Client-Android%20arm64%20(bionic)-blue)]()
 [![Release](https://img.shields.io/github/v/release/zsx0809/cns-rs?color=brightgreen)](https://github.com/zsx0809/cns-rs/releases)
@@ -116,10 +116,14 @@ v0.4.0 起它是**唯一**的劫持路径，iptables REDIRECT / TPROXY 两条老
 * **原始目标还原**：`sockops` 的 `BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB` 把客户端
   源端口四元组与原始目标关联写进 `tuple_dst_map`，代理端 accept 后用
   `peer_addr()` 回查（5 次 × 1ms 自旋），查到即删防 LRU 堆积；
-* **防回环**：判据全在内核里 —— `server_port`（放行连服务端自己的连接）→
-  `proxy_port`（放行已改写过的）→ DNS 53 直连铁律 → 回环地址 →
+* **防回环**：判据全在内核里 —— **服务端 IP + 端口双重匹配**（放行连服务端自己的
+  连接，两者必须同时成立）→ `proxy_port`（放行已改写过的）→ DNS 53 直连铁律 →
+  回环地址（`127/8`、`::1`、`::ffff:127/8`、`fe80::/10`）→
   `bpf_get_current_pid_tgid() >> 32` 匹配自身 PID → `bpf_get_current_uid_gid() >> 32`
-  匹配自身 GID。PID 判据规避了 Android Bionic 下 `setgid` 不跨线程广播的缺陷；
+  匹配自身 GID。PID 判据规避了 Android Bionic 下 `setgid` 不跨线程广播的缺陷。
+  服务端判据必须 IP + 端口同时匹配：只按端口放行等于把「任何主机的这个端口」都当
+  服务端直连放出去（用户访问别人同端口的服务会绕过隧道、泄露真实 IP），只按 IP
+  不放行端口又会让隧道连接自己被劫持成环；
 * **零外部 C 库依赖**：客户端纯 Rust 实现 ELF 字节码解析、重定位与 `bpf()`
   系统调用（aarch64 上 `__NR_bpf = 280`），不依赖 `libbpf`，单二进制独立运行；
 * **优雅解挂**：`Drop` 自动 detach；`cns_rules.sh stop` 另有一段内嵌 ctypes
