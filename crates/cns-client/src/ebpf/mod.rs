@@ -29,6 +29,24 @@ const BPF_CGROUP_INET4_CONNECT: u32 = 10;
 const BPF_CGROUP_INET6_CONNECT: u32 = 11;
 const BPF_CGROUP_SOCK_OPS: u32 = 3;
 
+/// `BPF_F_ALLOW_MULTI`（内核 `include/uapi/linux/bpf.h`）。
+///
+/// 挂载必须带这个 flag，不能用 0（独占）。内核的规则是：
+/// 同一个 cgroup、同一个 attach_type 上，只要已经有别的程序挂过，
+/// 再挂一个「独占」的就会返回 EPERM —— 无论那个已存在的程序是独占还是 MULTI。
+/// 实测（Android 6.1.158，cgroup v2）：
+///
+/// | 目标 cgroup | 现有挂载 | flags=0 | flags=BPF_F_ALLOW_MULTI |
+/// |---|---|---|---|
+/// | 新建的空 cgroup | 无 | OK | OK |
+/// | `/sys/fs/cgroup` | amy-v3 的 MULTI 挂载 | EPERM | OK |
+///
+/// 换句话说：开机后只要有任何全局透明代理（amy-v3、netd 的守护进程等）
+/// 用 MULTI 挂在 `/sys/fs/cgroup` 上，独占挂载就一定失败。
+/// 而 MULTI 允许多个程序共存，语义上正是我们要的（多个钩子按优先级链式生效），
+/// 所以这里永远带 MULTI，不提供独占选项。
+const BPF_F_ALLOW_MULTI: u32 = 2;
+
 #[repr(C)]
 struct BpfAttrMapCreate {
     map_type: u32,
@@ -632,7 +650,7 @@ impl EbpfManager {
             target_fd: target_fd as u32,
             attach_bpf_fd: prog_fd as u32,
             attach_type,
-            attach_flags: 0,
+            attach_flags: BPF_F_ALLOW_MULTI,
         };
         let ret = unsafe {
             libc::syscall(
@@ -653,6 +671,7 @@ impl EbpfManager {
             target_fd: target_fd as u32,
             attach_bpf_fd: prog_fd as u32,
             attach_type,
+            // 卸载时 attach_flags 必须为 0（实测 MULTI 挂上去的程序，flags=0 也能正常 detach）。
             attach_flags: 0,
         };
         let ret = unsafe {
