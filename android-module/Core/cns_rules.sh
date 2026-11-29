@@ -420,7 +420,14 @@ start_rules() {
     #    cgroup 钩子只在 socket connect/sendmsg 触发，拿不到「要不要发 UDP」这层决策）
     _quic=$(quic_policy)
     case "$_quic" in
-        drop|reject)
+        drop)
+            echo "🚧 QUIC 拦截: DROP（静默丢弃，App 超时回退 TCP TLS）"
+            add iptables filter OUTPUT -p udp --dport 443 -j DROP
+            if [ "$HAS_V6_FILTER" = "1" ]; then
+                add ip6tables filter OUTPUT -p udp --dport 443 -j DROP
+            fi
+            ;;
+        reject)
             echo "🚧 QUIC 拦截: REJECT（快速促退，App 0.1ms 降级 TCP TLS）"
             add iptables filter OUTPUT -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
             if [ "$HAS_V6_FILTER" = "1" ]; then
@@ -565,6 +572,8 @@ for cgroup_path in cgroups:
                             dattr.attach_type = atype
                             libc.syscall(SYS_bpf, BPF_PROG_DETACH, ctypes.byref(dattr), ctypes.sizeof(dattr))
                             print(f"   ✓ 已解除残留 eBPF 挂载: {name} (ID: {pid})")
+                        elif "amy_" in name:
+                            print(f"   ⚠️  发现共存的 AMY eBPF 挂载: {name} (ID: {pid})")
                     os.close(pfd)
     os.close(cg_fd)
 ' 2>/dev/null || true

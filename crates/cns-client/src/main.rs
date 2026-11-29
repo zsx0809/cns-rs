@@ -310,12 +310,12 @@ async fn main() -> anyhow::Result<()> {
         };
         let p = tproxy_port.unwrap_or(7750);
         let g = target_gid.unwrap_or(3004);
-        // `server_port` 是 BPF 里的「放行服务端，防自连」判据。解析失败若静默退化成 0，
-        // 内核侧 `server_port != 0` 判据会被整个跳过，于是客户端连服务端的连接自己被
-        // 劫持回本地监听端口 —— 表现为 CPU 100% 且永远连不上，所以这里必须硬失败。
-        let srv_port = parse_server_port(&config.cns_server).map_err(|e| anyhow::anyhow!(e))?;
+        // BPF 侧的「服务端直连放行」判据需要服务端的 IP + 端口两者。
+        // 只给端口会放行「任何主机上的这个端口」，只给 IP 又会让隧道连接成环。
+        let (srv_ip, srv_port) =
+            parse_server_endpoint(&config.cns_server).map_err(|e| anyhow::anyhow!(e))?;
         let my_pid = std::process::id();
-        match EbpfManager::load_and_attach(&cgroup_dir, p, g, srv_port, my_pid) {
+        match EbpfManager::load_and_attach(&cgroup_dir, p, g, srv_ip, srv_port, my_pid) {
             Ok(mgr) => {
                 info!("eBPF mode initialized successfully on {cgroup_dir:?}");
                 Arc::new(mgr)
@@ -555,16 +555,20 @@ async fn handle_socks5(
     }
 }
 
-/// 从 `cns_server` 里解析出端口，供 BPF 的「放行服务端端口、防自连」判据使用。
+/// 把 `cns_server` 解析成 `(IP, 端口)`，供 BPF 的「服务端 IP + 端口双重匹配」判据使用。
 ///
-/// 为什么必须硬失败：BPF 侧判据是 `if server_port != 0 && dport == server_port { 放行 }`。
-/// 端口解析失败若静默退化成 0，判据被整个跳过，客户端连服务端的连接会被自己的
-/// connect4/connect6 抓回本地监听端口 —— 现象是 CPU 100%、永远握手超时，
-/// 而且没有任何日志提示。宁可启动失败。
+/// 为什么必须硬失败：BPF 侧判据是「目标 IP == 服务端 IP && 目标端口 == 服务端端口」，
+/// 两项都取自这里。端口解析失败若静默退化成 0，判据被整个跳过，客户端连服务端的
+/// 连接会被自己的 connect4/connect6 抓回本地监听端口 —— 现象是 CPU 100%、
+/// 永远握手超时，而且没有任何日志提示。宁可启动失败。
 ///
 /// 支持 `host:port`、`[v6]:port`、裸 IPv6+端口（`2a10::1b4:13872`）三种写法，
 /// 解析交给 `cns_core::net_addr::parse_endpoint`，与出站拨号用的是同一套规则。
-fn parse_server_port(cns_server: &str) -> Result<u16, String> {
+///
+/// 域名会被解析成第一个 IPv4/IPv6 地址（优先 IPv4，与出站拨号的默认偏好一致）。
+/// 只把这一个地址写进内核白名单 —— 多 A 记录的域名会有部分解析结果不在白名单里，
+/// 那些连接仍然走隧道（安全方向），只是多一跳。
+fn parse_server_endpoint(cns_server: &str) -> Result<(IpAddr, u16), String> {
     let ep = cns_core::net_addr::parse_endpoint(cns_server, 0)
         .map_err(|e| format!("无法从 cns_server '{cns_server}' 解析出端口: {e}"))?;
     if ep.port == 0 {
@@ -573,7 +577,36 @@ fn parse_server_port(cns_server: &str) -> Result<u16, String> {
              （例如 [2a10:e780:11:13::1b4]:13872），否则内核侧的防自连判据会失效"
         ));
     }
-    Ok(ep.port)
+
+    if let Ok(ip) = ep.host.parse::<IpAddr>() {
+        return Ok((ip, ep.port));
+    }
+
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<SocketAddr> = (ep.host.as_str(), ep.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("无法解析服务端域名 '{}': {e}", ep.host))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("服务端域名 '{}' 没有任何解析结果", ep.host));
+    }
+    let picked = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .expect("addrs 非空");
+    if addrs.len() > 1 {
+        warn!(
+            "cns_server 域名 {} 解析出 {} 个地址，只把 {} 写进内核直连白名单；\
+             其余地址的隧道连接仍走代理（多一跳，但不会成环）。\
+             想省这一跳就把 cns_server 写成具体 IP。",
+            ep.host,
+            addrs.len(),
+            picked
+        );
+    }
+    Ok((picked.ip(), ep.port))
 }
 
 async fn run_tproxy_listener(
@@ -690,5 +723,32 @@ struct ActiveGuard(Arc<Stats>);
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_server_endpoint() {
+        // 1. IPv4 端口解析
+        let (ip, port) = parse_server_endpoint("1.2.3.4:1254").unwrap();
+        assert_eq!(ip, "1.2.3.4".parse::<IpAddr>().unwrap());
+        assert_eq!(port, 1254);
+
+        // 2. 带方括号 IPv6 端口解析
+        let (ip, port) = parse_server_endpoint("[2a10:e780:11:13::1b4]:13872").unwrap();
+        assert_eq!(ip, "2a10:e780:11:13::1b4".parse::<IpAddr>().unwrap());
+        assert_eq!(port, 13872);
+
+        // 3. 裸 IPv6 端口解析
+        let (ip, port) = parse_server_endpoint("2a10:e780:11:13::1b4:13872").unwrap();
+        assert_eq!(ip, "2a10:e780:11:13::1b4".parse::<IpAddr>().unwrap());
+        assert_eq!(port, 13872);
+
+        // 4. 缺少端口必须硬失败
+        assert!(parse_server_endpoint("1.2.3.4").is_err());
+        assert!(parse_server_endpoint("[2a10:e780:11:13::1b4]").is_err());
     }
 }

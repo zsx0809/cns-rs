@@ -28,11 +28,15 @@ if ! command -v clang >/dev/null 2>&1; then
 fi
 
 # `-I/usr/include/<multiarch>` 是为了让 `linux/types.h` 里的 `#include <asm/types.h>`
-# 能被找到 —— clang 的 bpf target 默认 search path 不含 Debian/Ubuntu 的 multiarch
+# 能被找到 —— clang 的 bpf target 默认 search path 不含 Debian/Ubuntu/Termux 的 multiarch
 # 目录，不加这一句会报 "asm/types.h file not found"。
 MULTIARCH_INC=""
-for d in "/usr/include/$(uname -m)-linux-gnu" "/usr/include/$(uname -m)-linux-musl"; do
-    if [ -d "$d" ]; then
+for d in \
+    "${PREFIX:-}/include/$(uname -m)-linux-android" \
+    "/data/data/com.termux/files/usr/include/$(uname -m)-linux-android" \
+    "/usr/include/$(uname -m)-linux-gnu" \
+    "/usr/include/$(uname -m)-linux-musl"; do
+    if [ -n "$d" ] && [ -d "$d" ]; then
         MULTIARCH_INC="-I$d"
         break
     fi
