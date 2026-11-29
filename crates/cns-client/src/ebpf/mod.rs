@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use tracing::{error, info, warn};
@@ -191,16 +191,10 @@ impl EbpfManager {
     }
 
     /// 加载 eBPF 模块并 attach 到指定 cgroup
-    ///
-    /// `server_addr` + `server_port` 一起构成 BPF 侧的「服务端直连放行」判据。
-    /// 只按端口放行是不够的：那等于放行「任何主机上的这个端口」，用户的正常访问会
-    /// 绕过隧道直连出去；只按 IP 放行又不够：客户端连服务端的隧道连接会被自己劫持
-    /// 成环。两者必须同时匹配。
     pub fn load_and_attach(
         cgroup_path: &Path,
         proxy_port: u16,
         proxy_gid: u32,
-        server_addr: IpAddr,
         server_port: u16,
         proxy_pid: u32,
     ) -> io::Result<Self> {
@@ -209,12 +203,7 @@ impl EbpfManager {
         let cgroup_fd = cgroup_file.as_raw_fd();
 
         // 1. 创建 BPF Maps
-        //
-        // cfg map 是 ARRAY，max_entries 从 4 扩到 16（只用前 9 个 key）。
-        // 必须与 `crates/cns-client/bpf/cns_sockops.c` 里 `cns_config_map` 的
-        // `max_entries` 一致，否则 BPF_MAP_CREATE 后 BPF verifier 会因为
-        // 「map 大小不匹配」直接拒绝加载程序。
-        let cfg_map_fd = Self::create_map(BPF_MAP_TYPE_ARRAY, 4, 4, 16, "cns_cfg")?;
+        let cfg_map_fd = Self::create_map(BPF_MAP_TYPE_ARRAY, 4, 4, 4, "cns_cfg")?;
         let cookie_dst_map_fd =
             Self::create_map(BPF_MAP_TYPE_LRU_HASH, 8, 20, 65536, "cookie_dst")?;
         let tuple_dst_map_fd =
@@ -236,67 +225,6 @@ impl EbpfManager {
         let k_pid: u32 = 3;
         let v_pid: u32 = proxy_pid;
         Self::map_update(cfg_map_fd, &k_pid, &v_pid)?;
-
-        // 服务端地址，写成 5 个 u32：
-        //   key 4..7 = server_ip6[0..3]
-        //   key 8    = server_ip4      （服务端是纯 v6 时为 0）
-        //
-        // ⚠️ 字节序是这里最容易错的地方：`bpf_sock_addr.user_ip4` / `user_ip6[]`
-        // 里存的是「内存中按网络序排列的字节」，内核把它当 __u32 读出来时得到的是
-        // 宿主序值（小端机上等于字节反转）。BPF 里的比较是 `ctx->user_ip4 == server_ip4`
-        // 这种 __u32 直比，所以写进 map 的值必须让「内存字节 == 网络序字节」，
-        // 也就是 `u32::from_ne_bytes(网络序四字节)` —— 不是 `from_be_bytes`。
-        // 用 from_be_bytes 在小端机上会整体反掉，判据永远不成立，隧道连接被自己劫持成环。
-        // 对照物：BPF 里把目标改写成 127.0.0.1 用的常量是 `0x0100007f`（小端宿主序），
-        // 不是 `0x7f000001` —— 同一个道理。
-        //
-        // v4 服务端额外把地址填成 `::ffff:a.b.c.d` 的映射形式进 key 4..7：
-        // AF_INET6 socket 连 `::ffff:a.b.c.d` 走的是 cgroup/connect6，如果
-        // connect6 的判据里没有对应的 ip6 值，这条隧道连接同样会被自己劫持。
-        // 反过来，纯 v6 服务端把 key 8 置 0，connect4 那条 IP+端口判据就永不成立，
-        // 所有 v4 流量照常进隧道 —— 这正是我们要的。
-        //
-        // `cns_server` 写成 `::ffff:a.b.c.d` 这种 v4-mapped 字面量时归一成 v4，
-        // 否则 key 8 会留 0、connect4 不放行，而实际连接的却是 AF_INET 套接字。
-        let server_addr = match server_addr {
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => IpAddr::V6(v6),
-            },
-            other => other,
-        };
-        let (ip6_words, ip4_word): ([u32; 4], u32) = match server_addr {
-            IpAddr::V4(v4) => {
-                let o = v4.to_ipv6_mapped().octets();
-                (
-                    [
-                        u32::from_ne_bytes([o[0], o[1], o[2], o[3]]),
-                        u32::from_ne_bytes([o[4], o[5], o[6], o[7]]),
-                        u32::from_ne_bytes([o[8], o[9], o[10], o[11]]),
-                        u32::from_ne_bytes([o[12], o[13], o[14], o[15]]),
-                    ],
-                    u32::from_ne_bytes(v4.octets()),
-                )
-            }
-            IpAddr::V6(v6) => {
-                let o = v6.octets();
-                (
-                    [
-                        u32::from_ne_bytes([o[0], o[1], o[2], o[3]]),
-                        u32::from_ne_bytes([o[4], o[5], o[6], o[7]]),
-                        u32::from_ne_bytes([o[8], o[9], o[10], o[11]]),
-                        u32::from_ne_bytes([o[12], o[13], o[14], o[15]]),
-                    ],
-                    0,
-                )
-            }
-        };
-        for (i, word) in ip6_words.iter().enumerate() {
-            let k: u32 = 4 + i as u32;
-            Self::map_update(cfg_map_fd, &k, word)?;
-        }
-        let k_srv_ip4: u32 = 8;
-        Self::map_update(cfg_map_fd, &k_srv_ip4, &ip4_word)?;
 
         // 2. 解析 ELF、重定位并加载各程序
         let mut map_table = std::collections::HashMap::new();
@@ -399,8 +327,7 @@ impl EbpfManager {
         std::mem::forget(cgroup_file);
 
         info!(
-            "eBPF transparent proxy attached to {:?} \
-             (proxy_port={proxy_port}, gid={proxy_gid}, server={server_addr}:{server_port}, pid={proxy_pid})",
+            "eBPF transparent proxy attached to {:?} (proxy_port={proxy_port}, gid={proxy_gid}, server_port={server_port}, pid={proxy_pid})",
             cgroup_path
         );
 
