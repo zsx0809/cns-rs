@@ -664,9 +664,15 @@ impl EbpfManager {
         state.push_str(&format!("pid={proxy_pid}\n"));
         state.push_str(&format!("cgroup={}\n", cgroup_path.display()));
         state.push_str(&format!("allow_ip_entries={}\n", allow_keys.len()));
-        for (label, fd) in
-            [("connect4", prog_c4), ("connect6", prog_c6), ("sock_ops", prog_so)]
-        {
+        for (label, fd) in [
+            ("connect4", prog_c4),
+            ("connect6", prog_c6),
+            ("sock_ops", prog_so),
+            ("udp4_send", prog_udp4_send),
+            ("udp6_send", prog_udp6_send),
+            ("udp4_recv", prog_udp4_recv),
+            ("udp6_recv", prog_udp6_recv),
+        ] {
             match Self::read_prog_id(fd) {
                 Ok(id) => state.push_str(&format!("{label}={id}\n")),
                 Err(e) => {
