@@ -28,6 +28,13 @@ use tracing::{debug, trace, warn};
 pub struct LocalDnsRelay {
     config: Arc<ClientConfig>,
     cipher: Arc<CuteBiCipher>,
+    /// eBPF 管理器。用于从 `udp_dst_map` 取回「App 原本想查的 DNS 服务器」。
+    ///
+    /// 为什么需要它：老版 clnc 跑 tun 时，UDP 包自带原始目标（tun 层可见）；
+    /// 我们改用 eBPF 的 sendmsg 钩子劫持后，包到 7753 时目标已被改写成
+    /// 127.0.0.1，原始目标只存在于内核 map 里，必须显式查回来 ——
+    /// 否则分流（`dns_mode=orig`）与上游选择全部失效，只能吃兜底上游。
+    ebpf: Option<Arc<crate::ebpf::EbpfManager>>,
     channels: Mutex<HashMap<SocketAddr, Arc<DnsChannel>>>,
     cache: Mutex<HashMap<CacheKey, CachedAnswer>>,
     stats: RelayStats,
@@ -54,9 +61,19 @@ struct CachedAnswer {
 
 impl LocalDnsRelay {
     pub fn new(config: Arc<ClientConfig>, cipher: Arc<CuteBiCipher>) -> Arc<Self> {
+        Self::with_ebpf(config, cipher, None)
+    }
+
+    /// 带 eBPF 管理器的构造：UDP/53 劫持路径走这个，才能取回真实 orig_dst。
+    pub fn with_ebpf(
+        config: Arc<ClientConfig>,
+        cipher: Arc<CuteBiCipher>,
+        ebpf: Option<Arc<crate::ebpf::EbpfManager>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             cipher,
+            ebpf,
             channels: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             stats: RelayStats::default(),
@@ -170,6 +187,22 @@ impl LocalDnsRelay {
         if query.len() < 12 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "short DNS message"));
         }
+
+        // 0. 取回「App 原本要查的 DNS 服务器」。
+        //
+        // 两条来源，优先级明确：
+        //   a) eBPF 的 udp_dst_map —— sendmsg 钩子改写前记下的原目标；
+        //   b) cmsg 里的 orig_dst —— iptables REDIRECT/TPROXY 时代留下的通道。
+        //
+        // eBPF 路径下包到 7753 时目标已被改写成 127.0.0.1，cmsg 里自然没有
+        // 原始目标（parse_orig_dst 会 fallback 到 223.5.5.5）。若不先查 map，
+        // `dns_mode=orig` 的分流语义就整个失效了。
+        //
+        // 查不到 map 条目（None）时保持调用方给的 orig_dst，不做额外猜测。
+        let orig_dst = match self.ebpf.as_ref().and_then(|m| m.lookup_udp_orig_dst(peer)) {
+            Some(real) => real,
+            None => orig_dst,
+        };
 
         // 1. AAAA 拦截（可关闭：IPv6-only / 双栈可用网络必须关）
         if self.config.block_ipv6 {
@@ -306,6 +339,20 @@ impl LocalDnsRelay {
         orig_dst: SocketAddr,
         payload: &[u8],
     ) -> io::Result<()> {
+        // eBPF 路径优先：recvmsg 钩子会在 App 侧把「来源」改写回原始 DNS 服务器，
+        // 所以中继只需普通 send_to，不需要 IP_TRANSPARENT / raw socket / root。
+        // 这比下面的 bind(orig_dst) 稳得多 —— 后者在非 root 下静默失败，
+        // 表现为「解析超时但日志干净」。
+        if self.ebpf.is_some() {
+            match relay_sock.send_to(payload, peer).await {
+                Ok(_) => {
+                    self.stats.transparent_replies.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(e) => trace!("eBPF-mediated DNS reply failed: {e}"),
+            }
+        }
+
         match send_transparent_dns_reply(peer, orig_dst, payload) {
             Ok(()) => {
                 self.stats.transparent_replies.fetch_add(1, Ordering::Relaxed);

@@ -383,8 +383,13 @@ async fn main() -> anyhow::Result<()> {
         let cfg = Arc::clone(&config);
         let cph = Arc::clone(&cipher);
         let addr = dns_addr.unwrap();
+        // 把 eBPF 管理器交给 DNS 中继：
+        //   * 入向：从 udp_dst_map 取回 App 原本想查的 DNS 服务器
+        //     （sendmsg 钩子已把目标改写成本机，原始目标只在内核 map 里）；
+        //   * 出向：用普通 send_to 回包，源地址由 recvmsg 钩子在 App 侧改写回来。
+        let ebpf_for_dns = Arc::clone(&ebpf_mgr);
         handles.push(tokio::spawn(async move {
-            let relay = LocalDnsRelay::new(cfg, cph);
+            let relay = LocalDnsRelay::with_ebpf(cfg, cph, Some(ebpf_for_dns));
             info!("local DNS relay up on {addr}");
             if let Err(e) = relay.run_loop_with_socket(Arc::new(sock)).await {
                 warn!("Local DNS Relay error: {e}");

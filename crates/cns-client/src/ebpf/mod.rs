@@ -32,6 +32,21 @@ const BPF_CGROUP_INET4_CONNECT: u32 = 10;
 const BPF_CGROUP_INET6_CONNECT: u32 = 11;
 const BPF_CGROUP_SOCK_OPS: u32 = 3;
 
+// UDP 钩子：补上「UDP/53 进不了隧道」这条断链。
+//
+// 取值来自内核 `include/uapi/linux/bpf.h` 的 `enum bpf_attach_type`
+// （顺序自 BPF_CGROUP_INET_SOCK_CREATE = 0 起数）：
+//   13 = BPF_CGROUP_UDP4_SENDMSG
+//   14 = BPF_CGROUP_UDP6_SENDMSG
+//   19 = BPF_CGROUP_UDP4_RECVMSG
+//   20 = BPF_CGROUP_UDP6_RECVMSG
+// 与 create/connect 那几个不同，这四个**不是**相邻编号（中间夹了 LIRC/FLOW/
+// SYSCTL 等），抄错一个就会 attach 到完全无关的类型上，所以逐个写明出处。
+const BPF_CGROUP_UDP4_SENDMSG: u32 = 13;
+const BPF_CGROUP_UDP6_SENDMSG: u32 = 14;
+const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
+const BPF_CGROUP_UDP6_RECVMSG: u32 = 20;
+
 /// `BPF_F_ALLOW_MULTI`（内核 `include/uapi/linux/bpf.h`）。
 ///
 /// 挂载必须带这个 flag，不能用 0（独占）。内核的规则是：
@@ -231,6 +246,16 @@ pub struct EbpfManager {
     prog_c6: RawFd,
     prog_so: RawFd,
     cfg_map_fd: RawFd,
+    /// UDP 原目标表（App 四元组 -> 原始 DNS 目标）。
+    ///
+    /// 必须持有 fd：recvmsg 钩子在回包时查这张表，提前 close 会让内核里的
+    /// 引用悬空（表现是 DNS 回包源地址改不回去，App 认为包是伪造的而丢弃）。
+    udp_dst_map_fd: RawFd,
+    /// 四个 UDP 钩子程序的 fd（sendmsg×2 + recvmsg×2），Drop 时逐个 detach。
+    prog_udp4_send: RawFd,
+    prog_udp6_send: RawFd,
+    prog_udp4_recv: RawFd,
+    prog_udp6_recv: RawFd,
     /// 「直连放行」IP 白名单（服务端自身地址）。
     ///
     /// 必须持有 fd：BPF 程序在 attach 后仍然查这张表，提前 close 会让内核里的
@@ -402,6 +427,12 @@ impl EbpfManager {
         let allow_ip_map_fd =
             Self::create_map(BPF_MAP_TYPE_LRU_HASH, 20, 1, 256, "allow_ip")?;
 
+        // UDP 原目标表：key = client_tuple_key(20B)，value = orig_dst_val(20B)。
+        // 8192 条足够覆盖一台手机的并发 DNS（App 一般同时开几个到几十个 socket）；
+        // 用 LRU，溢出不报错只淘汰最旧的，DNS 查询本来就是短生命周期。
+        let udp_dst_map_fd =
+            Self::create_map(BPF_MAP_TYPE_LRU_HASH, 20, 20, 8192, "udp_dst")?;
+
         let cookie_dst_map_fd =
             Self::create_map(BPF_MAP_TYPE_LRU_HASH, 8, 20, 65536, "cookie_dst")?;
         let tuple_dst_map_fd =
@@ -455,6 +486,7 @@ impl EbpfManager {
         let mut map_table = std::collections::HashMap::new();
         map_table.insert("cns_config_map".to_string(), cfg_map_fd);
         map_table.insert("allow_ip_map".to_string(), allow_ip_map_fd);
+        map_table.insert("udp_dst_map".to_string(), udp_dst_map_fd);
         map_table.insert("cookie_dst_map".to_string(), cookie_dst_map_fd);
         map_table.insert("tuple_dst_map".to_string(), tuple_dst_map_fd);
 
@@ -521,47 +553,93 @@ impl EbpfManager {
             }
         };
 
-        // 3. Attach 到 cgroup
-        if let Err(e) = Self::attach_prog(cgroup_fd, prog_c4, BPF_CGROUP_INET4_CONNECT) {
-            Self::cleanup_fds(&[
-                cfg_map_fd,
-                allow_ip_map_fd,
-                cookie_dst_map_fd,
-                tuple_dst_map_fd,
-                prog_c4,
-                prog_c6,
-                prog_so,
-            ]);
-            return Err(e);
+        // 3. 加载 UDP/53 钩子（sendmsg ×2 + recvmsg ×2）
+        //
+        // 这四个程序把「UDP 完全不经过 connect 钩子」这个缺口补上：
+        // App 发往 53 的 UDP 被改写到本地中继，回包时再改回来源地址。
+        // 失败策略：**不致命**。DNS 劫持是增值能力（免流量、缓存、分流），
+        // 缺了它系统 DNS 仍可直连上网；而 connect4/6 缺了会全站断网。
+        // 所以这里的错误只 warn，不 abort —— 老设备/受限内核上仍然可用。
+        let mut prog_udp4_send: RawFd = -1;
+        let mut prog_udp6_send: RawFd = -1;
+        let mut prog_udp4_recv: RawFd = -1;
+        let mut prog_udp6_recv: RawFd = -1;
+        let mut udp_hooks: Vec<(RawFd, u32, &'static str)> = Vec::new();
+
+        for (sec, rel, atype, label) in [
+            ("cgroup/udp4_sendmsg", ".relcgroup/udp4_sendmsg", BPF_CGROUP_UDP4_SENDMSG, "udp4_sendmsg"),
+            ("cgroup/udp6_sendmsg", ".relcgroup/udp6_sendmsg", BPF_CGROUP_UDP6_SENDMSG, "udp6_sendmsg"),
+            ("cgroup/udp4_recvmsg", ".relcgroup/udp4_recvmsg", BPF_CGROUP_UDP4_RECVMSG, "udp4_recvmsg"),
+            ("cgroup/udp6_recvmsg", ".relcgroup/udp6_recvmsg", BPF_CGROUP_UDP6_RECVMSG, "udp6_recvmsg"),
+        ] {
+            match Self::load_elf_prog(
+                elf,
+                sec,
+                rel,
+                BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
+                atype,
+                &map_table,
+            ) {
+                Ok(fd) => {
+                    udp_hooks.push((fd, atype, label));
+                    match label {
+                        "udp4_sendmsg" => prog_udp4_send = fd,
+                        "udp6_sendmsg" => prog_udp6_send = fd,
+                        "udp4_recvmsg" => prog_udp4_recv = fd,
+                        _ => prog_udp6_recv = fd,
+                    }
+                }
+                Err(e) => {
+                    warn!("UDP/53 hook {label} not loaded (DNS hijack degraded): {e}");
+                }
+            }
         }
 
-        if let Err(e) = Self::attach_prog(cgroup_fd, prog_c6, BPF_CGROUP_INET6_CONNECT) {
-            let _ = Self::detach_prog(cgroup_fd, prog_c4, BPF_CGROUP_INET4_CONNECT);
-            Self::cleanup_fds(&[
+        // 4. Attach 到 cgroup
+        //
+        // 统一失败处理：把「已 attach 的」逐个 detach，再关掉全部 fd。
+        // 之前每个分支手抄一遍 fd 列表，加一个程序就要改 7 处、极易漏掉新 fd
+        // （漏掉 = 泄漏一个 bpf fd，直到进程退出）。现在只有这一处。
+        let mut attached: Vec<(RawFd, u32)> = Vec::new();
+        let all_fds = |c4: RawFd, c6: RawFd, so: RawFd, extra: &[(RawFd, u32, &'static str)]| {
+            let mut v = vec![
+                cgroup_fd,
                 cfg_map_fd,
                 allow_ip_map_fd,
+                udp_dst_map_fd,
                 cookie_dst_map_fd,
                 tuple_dst_map_fd,
                 prog_c4,
                 prog_c6,
                 prog_so,
-            ]);
-            return Err(e);
+            ];
+            v.extend(extra.iter().map(|(fd, _, _)| *fd));
+            let _ = (c4, c6, so);
+            v
+        };
+
+        for (prog_fd, atype, label) in [
+            (prog_c4, BPF_CGROUP_INET4_CONNECT, "connect4"),
+            (prog_c6, BPF_CGROUP_INET6_CONNECT, "connect6"),
+            (prog_so, BPF_CGROUP_SOCK_OPS, "sock_ops"),
+        ] {
+            if let Err(e) = Self::attach_prog(cgroup_fd, prog_fd, atype) {
+                for (afd, at) in &attached {
+                    let _ = Self::detach_prog(cgroup_fd, *afd, *at);
+                }
+                Self::cleanup_fds(&all_fds(prog_c4, prog_c6, prog_so, &udp_hooks));
+                return Err(e);
+            }
+            attached.push((prog_fd, atype));
+            let _ = label;
         }
 
-        if let Err(e) = Self::attach_prog(cgroup_fd, prog_so, BPF_CGROUP_SOCK_OPS) {
-            let _ = Self::detach_prog(cgroup_fd, prog_c4, BPF_CGROUP_INET4_CONNECT);
-            let _ = Self::detach_prog(cgroup_fd, prog_c6, BPF_CGROUP_INET6_CONNECT);
-            Self::cleanup_fds(&[
-                cfg_map_fd,
-                allow_ip_map_fd,
-                cookie_dst_map_fd,
-                tuple_dst_map_fd,
-                prog_c4,
-                prog_c6,
-                prog_so,
-            ]);
-            return Err(e);
+        // UDP 钩子：失败只 warn，不影响主链路
+        for (prog_fd, atype, label) in &udp_hooks {
+            match Self::attach_prog(cgroup_fd, *prog_fd, *atype) {
+                Ok(()) => attached.push((*prog_fd, *atype)),
+                Err(e) => warn!("UDP/53 hook {label} not attached (DNS hijack off): {e}"),
+            }
         }
 
         // 保持 cgroup_file 打开
@@ -624,6 +702,11 @@ impl EbpfManager {
             prog_c6,
             prog_so,
             cfg_map_fd,
+            udp_dst_map_fd,
+            prog_udp4_send,
+            prog_udp6_send,
+            prog_udp4_recv,
+            prog_udp6_recv,
             allow_ip_map_fd,
             cookie_dst_map_fd,
             tuple_dst_map_fd,
@@ -924,6 +1007,63 @@ impl EbpfManager {
         std::path::PathBuf::from("/data/local/tmp/cns-ebpf.state")
     }
 
+    /// 查 UDP 原目标表：`(peer_ip, peer_port)` 对应的原始 DNS 目标。
+    ///
+    /// `peer` 是发来 DNS 查询的 App 的地址。BPF 的 sendmsg 钩子用
+    /// `sk->src_ip4/src_port` 作 key 写表，这里用同一个四元组反查，天然配对。
+    ///
+    /// 查不到返回 `None`（不是错误）：可能这条查询不是被我们劫持的
+    /// （比如本地直接访问 127.0.0.1:53），此时调用方应回退到配置的上游。
+    pub fn lookup_udp_orig_dst(&self, peer: SocketAddr) -> Option<SocketAddr> {
+        let mut key = ClientTupleKey::default();
+        key.port = peer.port().to_be();
+        match peer {
+            SocketAddr::V4(v4) => {
+                key.family = 2;
+                key.ip_raw[0..4].copy_from_slice(&v4.ip().octets());
+            }
+            SocketAddr::V6(v6) => {
+                key.family = 10;
+                key.ip_raw.copy_from_slice(&v6.ip().octets());
+            }
+        }
+
+        let mut val = OrigDstVal::default();
+        let attr = BpfAttrMapOp {
+            map_fd: self.udp_dst_map_fd as u32,
+            pad0: 0,
+            key: &key as *const _ as u64,
+            value_or_next_key: &mut val as *mut _ as u64,
+            flags: 0,
+        };
+        let ret = unsafe {
+            libc::syscall(
+                SYS_BPF,
+                BPF_MAP_LOOKUP_ELEM,
+                &attr as *const _ as *const libc::c_void,
+                std::mem::size_of::<BpfAttrMapOp>(),
+            )
+        };
+        if ret != 0 {
+            return None;
+        }
+
+        let port = u16::from_be(val.port);
+        match val.family {
+            2 => {
+                let mut oct = [0u8; 4];
+                oct.copy_from_slice(&val.ip_raw[0..4]);
+                Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(oct), port)))
+            }
+            10 => {
+                let mut oct = [0u8; 16];
+                oct.copy_from_slice(&val.ip_raw[0..16]);
+                Some(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(oct), port, 0, 0)))
+            }
+            _ => None,
+        }
+    }
+
     /// 读内核分配的程序 id（`bpf_prog_info.id`）。
     ///
     /// 为什么需要它：模块脚本要判断「钩子是不是真的挂上了」，而
@@ -1009,13 +1149,25 @@ impl Drop for EbpfManager {
         let _ = Self::detach_prog(self.cgroup_fd, self.prog_c4, BPF_CGROUP_INET4_CONNECT);
         let _ = Self::detach_prog(self.cgroup_fd, self.prog_c6, BPF_CGROUP_INET6_CONNECT);
         let _ = Self::detach_prog(self.cgroup_fd, self.prog_so, BPF_CGROUP_SOCK_OPS);
+        // UDP 钩子可能根本没加载成功（fd == -1），detach 对 -1 会失败但无害，
+        // 统一走 cleanup_fds 的 `fd >= 0` 判断也一样；这里显式逐个 detach
+        // 是因为「加载成功但 attach 失败」的 fd 仍然需要关闭。
+        let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp4_send, BPF_CGROUP_UDP4_SENDMSG);
+        let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp6_send, BPF_CGROUP_UDP6_SENDMSG);
+        let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp4_recv, BPF_CGROUP_UDP4_RECVMSG);
+        let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp6_recv, BPF_CGROUP_UDP6_RECVMSG);
 
         Self::cleanup_fds(&[
             self.cgroup_fd,
             self.prog_c4,
             self.prog_c6,
             self.prog_so,
+            self.prog_udp4_send,
+            self.prog_udp6_send,
+            self.prog_udp4_recv,
+            self.prog_udp6_recv,
             self.cfg_map_fd,
+            self.udp_dst_map_fd,
             self.allow_ip_map_fd,
             self.cookie_dst_map_fd,
             self.tuple_dst_map_fd,

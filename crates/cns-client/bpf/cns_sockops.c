@@ -294,6 +294,228 @@ int cns_connect6(struct bpf_sock_addr *ctx) {
     return 1;
 }
 
+// ============================================================================
+// UDP/53 透明劫持（模拟 tun 对 DNS 的接管）
+// ============================================================================
+//
+// 为什么需要这一段：`cgroup/connect4/6` 只在 TCP 的 connect() 上触发，
+// **UDP 完全不经过它**。老版 clnc 跑 tun 时，tun 网卡天然能看到所有发往 53 的
+// UDP 包，那是它唯一的 DNS 入口；我们把 iptables 整体拆掉之后，这条入口就断了 ——
+// 本地 DNS 中继（默认 127.0.0.1:7753）一个包都收不到。
+//
+// 这里用 cgroup 的 sendmsg/recvmsg 钩子把这条入口补回来，语义与 tun 等价：
+//
+//   发送：App 调 sendto(8.8.8.8:53)
+//         → sendmsg 钩子把目标改写为 127.0.0.1:7753（或 [::1]:7753）
+//         → 同时把「App 四元组 → 原始 DNS 目标」写进 udp_dst_map
+//   回包：中继用普通 sendto 把应答发回 App（源是 127.0.0.1:7753）
+//         → recvmsg 钩子在 App 侧把「来源」改写回 8.8.8.8:53
+//         → App 认为这是原 DNS 服务器回的包
+//
+// 关键点：**不需要 IP_TRANSPARENT、不需要 raw socket、不需要 root 特权**。
+// 源地址改写发生在 App 自己的 recvmsg 路径上，比 bind(orig_dst) 那套稳得多。
+//
+// 只拦 dport == 53 且 type == SOCK_DGRAM：TCP 53 走 connect 钩子，互不干扰。
+
+// UDP 原目标表：key = App 的四元组（client_tuple_key），value = 原始 DNS 目标。
+//
+// 为什么 key 用四元组而不是 socket cookie：recvmsg 钩子拿不到 cookie 对应的
+// 原 socket（`sk` 字段在 cgroup/recvmsg 上不可用于反查），但能直接拿到
+// msg 的目标地址 + 当前进程的 socket 四元组，按四元组查表最直接。
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, struct client_tuple_key);
+    __type(value, struct orig_dst_val);
+} udp_dst_map SEC(".maps");
+
+// 构造「本地中继」的改写目标：127.0.0.1:proxy_port / [::1]:proxy_port
+// 与 connect4/6 末尾的常量保持一致（0x0100007f 是 127.0.0.1 的小端宿主序写法）。
+
+SEC("cgroup/udp4_sendmsg")
+int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
+    // 1. 代理端口
+    __u32 k_port = 0;
+    __u32 *pport = bpf_map_lookup_elem(&cns_config_map, &k_port);
+    __u16 proxy_port = pport ? (__u16)*pport : 7753;
+
+    // 2. 只处理 UDP/53
+    if (ctx->user_port != bpf_htons(53)) {
+        return 1;
+    }
+
+    // 3. 已经是发给本机中继的（例如中继自己向上游发查询），放行防环
+    if ((bpf_ntohl(ctx->user_ip4) >> 24) == 127) {
+        return 1;
+    }
+
+    // 4. 放行自身 PID / GID（中继进程自己发的 DNS 查询不能再被劫持）
+    __u32 k_pid = 3;
+    __u32 *ppid = bpf_map_lookup_elem(&cns_config_map, &k_pid);
+    if (ppid && *ppid != 0) {
+        __u32 cur_pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+        if (cur_pid == *ppid) {
+            return 1;
+        }
+    }
+    __u32 k_gid = 1;
+    __u32 *pgid = bpf_map_lookup_elem(&cns_config_map, &k_gid);
+    __u32 cns_gid = pgid ? *pgid : 3004;
+    __u64 cur_gid = bpf_get_current_uid_gid() >> 32;
+    if (cur_gid == cns_gid) {
+        return 1;
+    }
+
+    // 5. 记录原始 DNS 目标
+    //
+    // key = 本端 socket 的 (源IP, 源端口)。源端口必须取自 `ctx->sk->src_port`：
+    // `bpf_sock_addr` 本身**没有**源端口字段（user_port 是目标端口），
+    // 只有 `sk` 里才有。recvmsg 侧用同一 socket 的同一对值反查，天然配对。
+    //
+    // 为什么不能用 tgid 当 key：同一进程可以并发多个 DNS 查询（App 常同时发
+    // A + AAAA，每次可能是不同 socket），用进程粒度会把它们互相覆盖，
+    // 表现为「回包串台」——比丢包更难查。
+    struct bpf_sock *sk = ctx->sk;
+    __u32 src_port = 0;
+    __u32 src_ip = ctx->msg_src_ip4;
+    if (sk) {
+        src_port = (__u16)sk->src_port; // 已是网络序
+        src_ip = sk->src_ip4;
+    }
+
+    struct client_tuple_key key = {};
+    key.family = 2; // AF_INET
+    key.port = (__u16)src_port;
+    key.ip4 = src_ip;
+
+    struct orig_dst_val dst = {};
+    dst.family = 2;
+    dst.port = ctx->user_port;
+    dst.ip4 = ctx->user_ip4;
+    bpf_map_update_elem(&udp_dst_map, &key, &dst, BPF_ANY);
+
+    // 6. 改写目标为本地中继
+    ctx->user_ip4 = 0x0100007f;
+    ctx->user_port = bpf_htons(proxy_port);
+    return 1;
+}
+
+SEC("cgroup/udp6_sendmsg")
+int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
+    __u32 k_port = 0;
+    __u32 *pport = bpf_map_lookup_elem(&cns_config_map, &k_port);
+    __u16 proxy_port = pport ? (__u16)*pport : 7753;
+
+    if (ctx->user_port != bpf_htons(53)) {
+        return 1;
+    }
+
+    // ::1 放行防环
+    if (ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
+        ctx->user_ip6[2] == 0 && ctx->user_ip6[3] == bpf_htonl(1)) {
+        return 1;
+    }
+
+    __u32 k_pid = 3;
+    __u32 *ppid = bpf_map_lookup_elem(&cns_config_map, &k_pid);
+    if (ppid && *ppid != 0) {
+        __u32 cur_pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+        if (cur_pid == *ppid) {
+            return 1;
+        }
+    }
+    __u32 k_gid = 1;
+    __u32 *pgid = bpf_map_lookup_elem(&cns_config_map, &k_gid);
+    __u32 cns_gid = pgid ? *pgid : 3004;
+    __u64 cur_gid = bpf_get_current_uid_gid() >> 32;
+    if (cur_gid == cns_gid) {
+        return 1;
+    }
+
+    struct bpf_sock *sk = ctx->sk;
+    struct client_tuple_key key = {};
+    key.family = 10;
+    if (sk) {
+        key.port = (__u16)sk->src_port;
+        key.ip6[0] = sk->src_ip6[0];
+        key.ip6[1] = sk->src_ip6[1];
+        key.ip6[2] = sk->src_ip6[2];
+        key.ip6[3] = sk->src_ip6[3];
+    } else {
+        key.port = 0;
+        key.ip6[0] = ctx->msg_src_ip6[0];
+        key.ip6[1] = ctx->msg_src_ip6[1];
+        key.ip6[2] = ctx->msg_src_ip6[2];
+        key.ip6[3] = ctx->msg_src_ip6[3];
+    }
+
+    struct orig_dst_val dst = {};
+    dst.family = 10;
+    dst.port = ctx->user_port;
+    dst.ip6[0] = ctx->user_ip6[0];
+    dst.ip6[1] = ctx->user_ip6[1];
+    dst.ip6[2] = ctx->user_ip6[2];
+    dst.ip6[3] = ctx->user_ip6[3];
+    bpf_map_update_elem(&udp_dst_map, &key, &dst, BPF_ANY);
+
+    ctx->user_ip6[0] = 0;
+    ctx->user_ip6[1] = 0;
+    ctx->user_ip6[2] = 0;
+    ctx->user_ip6[3] = bpf_htonl(1);
+    ctx->user_port = bpf_htons(proxy_port);
+    return 1;
+}
+
+// recvmsg 侧：把「来源」从本地中继改回原始 DNS 服务器。
+//
+// 这一步是方案的关键 —— 有了它，中继端只需普通 sendto，不必 IP_TRANSPARENT
+// 或 raw socket，非 root 也能工作。
+SEC("cgroup/udp4_recvmsg")
+int cns_udp4_recvmsg(struct bpf_sock_addr *ctx) {
+    struct bpf_sock *sk = ctx->sk;
+    if (!sk) {
+        return 1;
+    }
+    struct client_tuple_key key = {};
+    key.family = 2;
+    key.port = (__u16)sk->src_port;
+    key.ip4 = sk->src_ip4;
+
+    struct orig_dst_val *dst = bpf_map_lookup_elem(&udp_dst_map, &key);
+    if (!dst) {
+        return 1;
+    }
+    ctx->user_ip4 = dst->ip4;
+    ctx->user_port = dst->port;
+    return 1;
+}
+
+SEC("cgroup/udp6_recvmsg")
+int cns_udp6_recvmsg(struct bpf_sock_addr *ctx) {
+    struct bpf_sock *sk = ctx->sk;
+    if (!sk) {
+        return 1;
+    }
+    struct client_tuple_key key = {};
+    key.family = 10;
+    key.port = (__u16)sk->src_port;
+    key.ip6[0] = sk->src_ip6[0];
+    key.ip6[1] = sk->src_ip6[1];
+    key.ip6[2] = sk->src_ip6[2];
+    key.ip6[3] = sk->src_ip6[3];
+
+    struct orig_dst_val *dst = bpf_map_lookup_elem(&udp_dst_map, &key);
+    if (!dst) {
+        return 1;
+    }
+    ctx->user_ip6[0] = dst->ip6[0];
+    ctx->user_ip6[1] = dst->ip6[1];
+    ctx->user_ip6[2] = dst->ip6[2];
+    ctx->user_ip6[3] = dst->ip6[3];
+    ctx->user_port = dst->port;
+    return 1;
+}
+
 SEC("sockops")
 int cns_sockops(struct bpf_sock_ops *skops) {
     if (skops->op != BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB) {
