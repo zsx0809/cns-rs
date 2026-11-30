@@ -159,7 +159,20 @@ resolve_server() {
     case "$SERVER_PORT" in
         ''|*[!0-9]*) return 1 ;;
     esac
-    # 域名则解析出全部 A/AAAA，逐条放行（否则放行规则只能按端口，域名换 IP 就断）
+    # ---- 服务端地址解析：仅用于启动日志核对，**不是规则来源** ----
+    #
+    # v0.3.2 起，「服务端直连放行」由 cns-client 自己在 BPF 里完成：
+    # 启动时它把 cns_server 的**全部** A/AAAA 记录写进 allow_ip_map，
+    # 内核对每个 connect 查表决定是否放行。脚本这边不再生成任何放行规则。
+    #
+    # 历史遗留：旧 iptables 实现靠 SERVER_IPS 逐条生成 `-d <ip> -j RETURN`，
+    # 换成 eBPF 后那套规则全删了，但这个变量还在算 —— 算完即弃，注释却仍写着
+    # 「逐条放行」，读代码的人会误以为它有作用。现在保留解析，但只出现在
+    # start_rules 的核对日志里，并明确标注权威方是客户端。
+    #
+    # 仍然保留的原因：现场排查「隧道连接为什么成环」时，第一件事就是对比
+    # 「脚本看到的解析结果」与「客户端写进 BPF 表的结果」。两边不一致通常意味着
+    # 设备 DNS 与客户端解析路径不同（例如 dnsmasq 劫持 / IPv6 优先），值得一眼看见。
     SERVER_IPS=""
     case "$SERVER_HOST" in
         *[0-9]*.*|*:*:*)
@@ -169,8 +182,9 @@ resolve_server() {
             if command -v getent >/dev/null 2>&1; then
                 SERVER_IPS=$(getent hosts "$SERVER_HOST" 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
             fi
-            [ -z "$SERVER_IPS" ] && command -v nslookup >/dev/null 2>&1 && \
+            if [ -z "$SERVER_IPS" ] && command -v nslookup >/dev/null 2>&1; then
                 SERVER_IPS=$(nslookup "$SERVER_HOST" 2>/dev/null | awk '/^Address: /{print $2}' | tr '\n' ' ')
+            fi
             ;;
     esac
     return 0
@@ -408,7 +422,16 @@ start_rules() {
     echo "✓ cns-client 已就绪 (PID: $PID)"
 
     echo "⚙️ 劫持方式: eBPF（cgroup/connect4 + connect6，内核系统调用层双栈零 iptables）"
-    echo "   DNS 53 直连放行、服务端端口回环保护 均由 BPF 程序内判据完成"
+    echo "   放行判据全部在 BPF 程序内：仅服务端自身 IP、回环、链路本地、本进程 PID/GID"
+    echo "   ⚠️  不再按端口放行（旧版按 53/7750 放行会把任意主机的同端口直连出去，已删除）"
+    # 核对：脚本侧解析结果 vs 客户端写入 BPF 白名单的结果。
+    # 权威方是客户端（它把全部 A/AAAA 灌进 allow_ip_map）；这里打印只为便于对比。
+    if [ -n "$SERVER_IPS" ]; then
+        echo "   ℹ️  本机解析到的服务端地址（客户端会全部写入 BPF 白名单）:"
+        echo "      $SERVER_IPS"
+        echo "      若 client.log 里的 eBPF direct-allow 列表与上面不一致，说明脚本与客户端的"
+        echo "      解析路径不同（dnsmasq 劫持 / IPv6 优先），以 client.log 为准"
+    fi
     if [ "$allowWifi" = "1" ]; then
         echo "   ⚠️  allowWifi=1 在 eBPF 模式下暂不生效（cgroup 层拿不到出口网卡）"
     fi

@@ -108,6 +108,70 @@ struct ClientTupleKey {
     ip_raw: [u8; 16],
 }
 
+/// `allow_ip_map` 的键：**只含 family + 地址，不含端口**。
+///
+/// 与 BPF 侧 `struct allow_ip_key` 必须逐字节一致（含 `_pad`），否则查表永远 miss。
+/// 不含端口是刻意的：同一张表被 connect4 / connect6 共用，放行语义就是「这个 IP
+/// 是服务端，任何端口都直连」—— 端口比较在这里没有意义，只留 IP 反而消除了
+/// 「某一族的端口判据写错就整族失效」这类故障面。
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, Default)]
+struct AllowIpKey {
+    family: u16,
+    _pad: u16,
+    ip_raw: [u8; 16],
+}
+
+impl AllowIpKey {
+    /// 从 `IpAddr` 构造。v4 走 family=2 的 `ip4` 视图，v6 走 family=10 的 `ip6[]`。
+    fn from_ip(ip: IpAddr) -> Self {
+        let mut key = Self::default();
+        match ip {
+            IpAddr::V4(v4) => {
+                key.family = 2; // AF_INET
+                key.ip_raw[0..4].copy_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                key.family = 10; // AF_INET6
+                key.ip_raw.copy_from_slice(&v6.octets());
+            }
+        }
+        key
+    }
+
+    /// v4 地址额外要登记的 v4-mapped 形态（`::ffff:a.b.c.d`，family=10）。
+    ///
+    /// 存在的理由：双栈 App / Rust 的 `TcpStream` 在已绑定 v6 socket 时会用
+    /// `::ffff:` 形态连 v4 服务端，那条路径走的是 cgroup/connect6。只登记 family=2
+    /// 的话，隧道连接会被 connect6 抓回本地监听端口 —— 成环且无日志。
+    fn v4_mapped_of(ip: IpAddr) -> Option<Self> {
+        match ip {
+            IpAddr::V4(v4) => {
+                let mut key = Self::default();
+                key.family = 10;
+                key.ip_raw = v4.to_ipv6_mapped().octets();
+                Some(key)
+            }
+            IpAddr::V6(_) => None,
+        }
+    }
+
+    /// 日志用的可读形态（`4:1.2.3.4` / `6:[::ffff:1.2.3.4]`）。
+    ///
+    /// 刻意标出 family 而不只是地址：v4-mapped 记录和原生 v6 记录打印出来可能
+    /// 长得一样，混在一起就分不清「这条是 v4 的原生判据还是映射判据」。
+    fn display(&self) -> String {
+        match self.family {
+            2 => {
+                let mut oct = [0u8; 4];
+                oct.copy_from_slice(&self.ip_raw[0..4]);
+                format!("4:{}", Ipv4Addr::from(oct))
+            }
+            _ => format!("6:{}", Ipv6Addr::from(self.ip_raw)),
+        }
+    }
+}
+
 /// eBPF 透明代理生命周期管理器
 pub struct EbpfManager {
     cgroup_fd: RawFd,
@@ -115,8 +179,44 @@ pub struct EbpfManager {
     prog_c6: RawFd,
     prog_so: RawFd,
     cfg_map_fd: RawFd,
+    /// 「直连放行」IP 白名单（服务端自身地址）。
+    ///
+    /// 必须持有 fd：BPF 程序在 attach 后仍然查这张表，提前 close 会让内核里的
+    /// 引用悬空（实际表现是查表恒 miss → 隧道连接成环 → CPU 100%）。
+    allow_ip_map_fd: RawFd,
     cookie_dst_map_fd: RawFd,
     tuple_dst_map_fd: RawFd,
+}
+
+/// 由服务端地址列表构造 `allow_ip_map` 的全部键。
+///
+/// 纯函数、无系统调用 —— 这样这段**唯一真源**的逻辑可以被单元测试直接覆盖，
+/// 而不是藏在 `load_and_attach` 里只能靠真机验证。
+///
+/// 规则：
+/// 1. 先把 `::ffff:a.b.c.d` 归一成 v4（否则登记 family=10 却被 AF_INET 套接字查询）；
+/// 2. 每个地址登记原生形态（v4 -> family=2，v6 -> family=10）；
+/// 3. v4 额外登记 `::ffff:a.b.c.d`（family=10），覆盖 AF_INET6 socket 连 v4 的路径；
+/// 4. 去重排序，让日志输出稳定、map 写入次数最小。
+fn build_allow_keys(server_ips: &[IpAddr]) -> Vec<AllowIpKey> {
+    let mut keys: Vec<AllowIpKey> = Vec::with_capacity(server_ips.len() * 2);
+    for raw in server_ips {
+        // 归一：`::ffff:a.b.c.d` 必须先塌回 v4，否则第 2/3 步都会登记错 family
+        let ip = match raw {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(*v6),
+            },
+            IpAddr::V4(v4) => IpAddr::V4(*v4),
+        };
+        keys.push(AllowIpKey::from_ip(ip));
+        if let Some(mapped) = AllowIpKey::v4_mapped_of(ip) {
+            keys.push(mapped);
+        }
+    }
+    keys.sort_by_key(|k| (k.family, k.ip_raw));
+    keys.dedup_by(|a, b| a.family == b.family && a.ip_raw == b.ip_raw);
+    keys
 }
 
 impl EbpfManager {
@@ -210,16 +310,18 @@ impl EbpfManager {
 
     /// 加载 eBPF 模块并 attach 到指定 cgroup
     ///
-    /// `server_addr` + `server_port` 一起构成 BPF 侧的「服务端直连放行」判据。
-    /// 只按端口放行是不够的：那等于放行「任何主机上的这个端口」，用户的正常访问会
-    /// 绕过隧道直连出去；只按 IP 放行又不够：客户端连服务端的隧道连接会被自己劫持
-    /// 成环。两者必须同时匹配。
+    /// `server_ips` 是**全部**服务端解析地址（不是只挑一个），构成 BPF 侧的
+    /// 「服务端直连放行」白名单。为什么必须是全量：
+    /// * 只放行一个地址时，多 A 记录的域名会有其余地址的连接被自己劫持回本地监听
+    ///   端口 —— 成环，表现为 CPU 100% + 握手永远超时 + 日志一行 error 都没有；
+    /// * v4 地址额外登记 `::ffff:a.b.c.d` 形态，覆盖 AF_INET6 socket 连 v4 的路径。
+    ///
+    /// 传空切片是调用方的装配错误（等于完全没有防自连判据），这里直接拒绝。
     pub fn load_and_attach(
         cgroup_path: &Path,
         proxy_port: u16,
         proxy_gid: u32,
-        server_addr: IpAddr,
-        server_port: u16,
+        server_ips: &[IpAddr],
         proxy_pid: u32,
     ) -> io::Result<Self> {
         let elf = CNS_BPF_ELF;
@@ -228,11 +330,21 @@ impl EbpfManager {
 
         // 1. 创建 BPF Maps
         //
-        // cfg map 是 ARRAY，max_entries 从 4 扩到 16（只用前 9 个 key）。
-        // 必须与 `crates/cns-client/bpf/cns_sockops.c` 里 `cns_config_map` 的
-        // `max_entries` 一致，否则 BPF_MAP_CREATE 后 BPF verifier 会因为
+        // cfg map 是 ARRAY，max_entries 必须与 `crates/cns-client/bpf/cns_sockops.c`
+        // 里 `cns_config_map` 的 `max_entries` 一致（16），否则 verifier 会因为
         // 「map 大小不匹配」直接拒绝加载程序。
+        //
+        // 注意 key 4..15 目前**全部闲置**：服务端地址改走 allow_ip_map，
+        // 不再挤在固定 ARRAY 槽位里（那只能放一个地址，多 A 域名必然成环）。
         let cfg_map_fd = Self::create_map(BPF_MAP_TYPE_ARRAY, 4, 4, 16, "cns_cfg")?;
+
+        // allow_ip_map：key = AllowIpKey(family + 16 字节地址)，value = u8。
+        // key_size 是 20 而不是 16：family(2) + _pad(2) + ip_raw(16)。
+        // ⚠️ 必须与 C 侧 `struct allow_ip_key` 的 sizeof 完全一致，
+        // 差一个字节就是「查表恒 miss」（= 无任何防自连判据，隧道连接全部成环）。
+        let allow_ip_map_fd =
+            Self::create_map(BPF_MAP_TYPE_LRU_HASH, 20, 1, 256, "allow_ip")?;
+
         let cookie_dst_map_fd =
             Self::create_map(BPF_MAP_TYPE_LRU_HASH, 8, 20, 65536, "cookie_dst")?;
         let tuple_dst_map_fd =
@@ -247,78 +359,45 @@ impl EbpfManager {
         let v_gid: u32 = proxy_gid;
         Self::map_update(cfg_map_fd, &k_gid, &v_gid)?;
 
-        let k_srv: u32 = 2;
-        let v_srv: u32 = server_port as u32;
-        Self::map_update(cfg_map_fd, &k_srv, &v_srv)?;
+        // key 2（原 server_port）在 v0.3.2 起不再有 BPF 读者 —— 纯端口判据已整体删除。
+        // 槽位保留闲置，不写入任何值：写 0 只会让人误以为「端口判据还在，只是没生效」。
 
         let k_pid: u32 = 3;
         let v_pid: u32 = proxy_pid;
         Self::map_update(cfg_map_fd, &k_pid, &v_pid)?;
 
-        // 服务端地址，写成 5 个 u32：
-        //   key 4..7 = server_ip6[0..3]
-        //   key 8    = server_ip4      （服务端是纯 v6 时为 0）
+        // ---- 服务端地址白名单 ----
         //
-        // ⚠️ 字节序是这里最容易错的地方：`bpf_sock_addr.user_ip4` / `user_ip6[]`
-        // 里存的是「内存中按网络序排列的字节」，内核把它当 __u32 读出来时得到的是
-        // 宿主序值（小端机上等于字节反转）。BPF 里的比较是 `ctx->user_ip4 == server_ip4`
-        // 这种 __u32 直比，所以写进 map 的值必须让「内存字节 == 网络序字节」，
-        // 也就是 `u32::from_ne_bytes(网络序四字节)` —— 不是 `from_be_bytes`。
-        // 用 from_be_bytes 在小端机上会整体反掉，判据永远不成立，隧道连接被自己劫持成环。
-        // 对照物：BPF 里把目标改写成 127.0.0.1 用的常量是 `0x0100007f`（小端宿主序），
-        // 不是 `0x7f000001` —— 同一个道理。
+        // 每条地址写两条记录（v4 才有第二条）：
+        //   1. 原生形态：v4 -> family=2，v6 -> family=10
+        //   2. v4-mapped 形态（仅 v4）：family=10 的 ::ffff:a.b.c.d
         //
-        // v4 服务端额外把地址填成 `::ffff:a.b.c.d` 的映射形式进 key 4..7：
-        // AF_INET6 socket 连 `::ffff:a.b.c.d` 走的是 cgroup/connect6，如果
-        // connect6 的判据里没有对应的 ip6 值，这条隧道连接同样会被自己劫持。
-        // 反过来，纯 v6 服务端把 key 8 置 0，connect4 那条 IP+端口判据就永不成立，
-        // 所有 v4 流量照常进隧道 —— 这正是我们要的。
+        // 第 2 条不是冗余：AF_INET6 socket 连 v4 目标时走 cgroup/connect6，
+        // 只登记 family=2 会让这条隧道连接被 connect6 抓回本地监听端口。
         //
-        // `cns_server` 写成 `::ffff:a.b.c.d` 这种 v4-mapped 字面量时归一成 v4，
-        // 否则 key 8 会留 0、connect4 不放行，而实际连接的却是 AF_INET 套接字。
-        let server_addr = match server_addr {
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => IpAddr::V6(v6),
-            },
-            other => other,
-        };
-        let (ip6_words, ip4_word): ([u32; 4], u32) = match server_addr {
-            IpAddr::V4(v4) => {
-                let o = v4.to_ipv6_mapped().octets();
-                (
-                    [
-                        u32::from_ne_bytes([o[0], o[1], o[2], o[3]]),
-                        u32::from_ne_bytes([o[4], o[5], o[6], o[7]]),
-                        u32::from_ne_bytes([o[8], o[9], o[10], o[11]]),
-                        u32::from_ne_bytes([o[12], o[13], o[14], o[15]]),
-                    ],
-                    u32::from_ne_bytes(v4.octets()),
-                )
-            }
-            IpAddr::V6(v6) => {
-                let o = v6.octets();
-                (
-                    [
-                        u32::from_ne_bytes([o[0], o[1], o[2], o[3]]),
-                        u32::from_ne_bytes([o[4], o[5], o[6], o[7]]),
-                        u32::from_ne_bytes([o[8], o[9], o[10], o[11]]),
-                        u32::from_ne_bytes([o[12], o[13], o[14], o[15]]),
-                    ],
-                    0,
-                )
-            }
-        };
-        for (i, word) in ip6_words.iter().enumerate() {
-            let k: u32 = 4 + i as u32;
-            Self::map_update(cfg_map_fd, &k, word)?;
+        let allow_keys = build_allow_keys(server_ips);
+
+        if allow_keys.is_empty() {
+            // 空白名单 = 完全没有防自连判据，隧道连接必然成环。
+            // 这是装配错误，不能带着跑。
+            Self::cleanup_fds(&[cfg_map_fd, allow_ip_map_fd, cookie_dst_map_fd]);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server_ips is empty: eBPF anti-loop whitelist would be empty; \
+                 every tunnel connection would be hijacked back into the local \
+                 listener (infinite loop).",
+            ));
         }
-        let k_srv_ip4: u32 = 8;
-        Self::map_update(cfg_map_fd, &k_srv_ip4, &ip4_word)?;
+
+        let one: u8 = 1;
+        for key in &allow_keys {
+            Self::map_update(allow_ip_map_fd, key, &one)?;
+        }
 
         // 2. 解析 ELF、重定位并加载各程序
         let mut map_table = std::collections::HashMap::new();
         map_table.insert("cns_config_map".to_string(), cfg_map_fd);
+        map_table.insert("allow_ip_map".to_string(), allow_ip_map_fd);
         map_table.insert("cookie_dst_map".to_string(), cookie_dst_map_fd);
         map_table.insert("tuple_dst_map".to_string(), tuple_dst_map_fd);
 
@@ -332,7 +411,12 @@ impl EbpfManager {
         ) {
             Ok(fd) => fd,
             Err(e) => {
-                Self::cleanup_fds(&[cfg_map_fd, cookie_dst_map_fd, tuple_dst_map_fd]);
+                Self::cleanup_fds(&[
+                    cfg_map_fd,
+                    allow_ip_map_fd,
+                    cookie_dst_map_fd,
+                    tuple_dst_map_fd,
+                ]);
                 return Err(e);
             }
         };
@@ -347,7 +431,13 @@ impl EbpfManager {
         ) {
             Ok(fd) => fd,
             Err(e) => {
-                Self::cleanup_fds(&[cfg_map_fd, cookie_dst_map_fd, tuple_dst_map_fd, prog_c4]);
+                Self::cleanup_fds(&[
+                    cfg_map_fd,
+                    allow_ip_map_fd,
+                    cookie_dst_map_fd,
+                    tuple_dst_map_fd,
+                    prog_c4,
+                ]);
                 return Err(e);
             }
         };
@@ -364,6 +454,7 @@ impl EbpfManager {
             Err(e) => {
                 Self::cleanup_fds(&[
                     cfg_map_fd,
+                    allow_ip_map_fd,
                     cookie_dst_map_fd,
                     tuple_dst_map_fd,
                     prog_c4,
@@ -377,6 +468,7 @@ impl EbpfManager {
         if let Err(e) = Self::attach_prog(cgroup_fd, prog_c4, BPF_CGROUP_INET4_CONNECT) {
             Self::cleanup_fds(&[
                 cfg_map_fd,
+                allow_ip_map_fd,
                 cookie_dst_map_fd,
                 tuple_dst_map_fd,
                 prog_c4,
@@ -390,6 +482,7 @@ impl EbpfManager {
             let _ = Self::detach_prog(cgroup_fd, prog_c4, BPF_CGROUP_INET4_CONNECT);
             Self::cleanup_fds(&[
                 cfg_map_fd,
+                allow_ip_map_fd,
                 cookie_dst_map_fd,
                 tuple_dst_map_fd,
                 prog_c4,
@@ -404,6 +497,7 @@ impl EbpfManager {
             let _ = Self::detach_prog(cgroup_fd, prog_c6, BPF_CGROUP_INET6_CONNECT);
             Self::cleanup_fds(&[
                 cfg_map_fd,
+                allow_ip_map_fd,
                 cookie_dst_map_fd,
                 tuple_dst_map_fd,
                 prog_c4,
@@ -418,9 +512,16 @@ impl EbpfManager {
 
         info!(
             "eBPF transparent proxy attached to {:?} \
-             (proxy_port={proxy_port}, gid={proxy_gid}, server={server_addr}:{server_port}, pid={proxy_pid})",
-            cgroup_path
+             (proxy_port={proxy_port}, gid={proxy_gid}, pid={proxy_pid}, \
+              allow_ip entries={})",
+            cgroup_path,
+            allow_keys.len()
         );
+        // 逐条打出来：现场排查「某条隧道连接为什么被劫持成环」时，
+        // 第一件要确认的就是「那条地址到底在不在白名单里」。
+        for key in &allow_keys {
+            info!("  eBPF direct-allow: {}", key.display());
+        }
 
         Ok(Self {
             cgroup_fd,
@@ -428,6 +529,7 @@ impl EbpfManager {
             prog_c6,
             prog_so,
             cfg_map_fd,
+            allow_ip_map_fd,
             cookie_dst_map_fd,
             tuple_dst_map_fd,
         })
@@ -783,6 +885,7 @@ impl Drop for EbpfManager {
             self.prog_c6,
             self.prog_so,
             self.cfg_map_fd,
+            self.allow_ip_map_fd,
             self.cookie_dst_map_fd,
             self.tuple_dst_map_fd,
         ]);
@@ -813,5 +916,82 @@ mod tests {
         if let Ok(path) = EbpfManager::detect_cgroup_v2_path(None) {
             assert!(path.is_dir(), "detected cgroup path must be a directory");
         }
+    }
+
+    /// v4 服务端要登记两条：原生 family=2 + v4-mapped 的 family=10。
+    ///
+    /// 缺了第二条时的故障是「双栈 App 连服务端成环」—— 不给测试就一定会回归，
+    /// 因为这条判据在真机上只影响一部分 socket 一种路径。
+    #[test]
+    fn allow_keys_v4_registers_native_and_mapped() {
+        let ip: IpAddr = "163.177.17.189".parse().unwrap();
+        let keys = build_allow_keys(&[ip]);
+        assert_eq!(keys.len(), 2, "v4 服务端必须有原生 + mapped 两条");
+
+        let native = keys.iter().find(|k| k.family == 2).expect("缺 family=2 记录");
+        assert_eq!(&native.ip_raw[0..4], &[163, 177, 17, 189]);
+
+        let mapped = keys.iter().find(|k| k.family == 10).expect("缺 family=10 记录");
+        assert_eq!(&mapped.ip_raw[10..12], &[0xff, 0xff], "必须是 ::ffff: 前缀");
+        assert_eq!(&mapped.ip_raw[12..16], &[163, 177, 17, 189]);
+    }
+
+    /// 纯 v6 服务端只登记一条 family=10，不能凭空造出 v4 记录
+    #[test]
+    fn allow_keys_v6_registers_only_native() {
+        let ip: IpAddr = "2a10:e780:11:13::1b4".parse().unwrap();
+        let keys = build_allow_keys(&[ip]);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].family, 10);
+        assert_eq!(keys[0].ip_raw, ip.to_string().parse::<std::net::Ipv6Addr>().unwrap().octets());
+    }
+
+    /// `::ffff:a.b.c.d` 字面量必须先塌回 v4，再按 v4 规则登记两条。
+    /// 不归一的话 family 会对不上实际套接字，查表恒 miss。
+    #[test]
+    fn allow_keys_normalizes_v4_mapped_literal() {
+        let ip: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
+        assert!(ip.is_ipv6(), "前提：字面量本身是 v6 形态");
+        let keys = build_allow_keys(&[ip]);
+        let native = keys.iter().find(|k| k.family == 2).expect("未归一成 v4，缺 family=2");
+        assert_eq!(&native.ip_raw[0..4], &[1, 2, 3, 4]);
+        assert_eq!(keys.len(), 2, "归一后应按 v4 处理：两条");
+    }
+
+    /// 多地址（多 A 记录）必须**全部**进白名单 —— 只留一个就是成环的根源
+    #[test]
+    fn allow_keys_covers_every_resolved_address() {
+        let ips: Vec<IpAddr> = vec![
+            "1.1.1.1".parse().unwrap(),
+            "2.2.2.2".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+        let keys = build_allow_keys(&ips);
+        // 两个 v4 各两条 + 一个 v6 一条 = 5
+        assert_eq!(keys.len(), 5);
+        for ip in &ips {
+            let present = match ip {
+                IpAddr::V4(v4) => keys
+                    .iter()
+                    .any(|k| k.family == 2 && &k.ip_raw[0..4] == v4.octets().as_slice()),
+                IpAddr::V6(v6) => keys.iter().any(|k| k.family == 10 && k.ip_raw == v6.octets()),
+            };
+            assert!(present, "{ip} 不在白名单里，这条连接会成环");
+        }
+    }
+
+    /// 重复地址去重，避免同一地址被写多次
+    #[test]
+    fn allow_keys_dedups_repeats() {
+        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let keys = build_allow_keys(&[ip, ip, ip]);
+        assert_eq!(keys.len(), 2, "重复的 v4 地址只该产生两条记录");
+    }
+
+    /// 空白名单必须被 load_and_attach 拒绝（这里验证函数本身返回空，
+    /// 拒绝逻辑在调用点测试不到，靠这条钉住「空 = 错」的语义前提）
+    #[test]
+    fn allow_keys_empty_input_yields_empty() {
+        assert!(build_allow_keys(&[]).is_empty());
     }
 }

@@ -310,12 +310,12 @@ async fn main() -> anyhow::Result<()> {
         };
         let p = tproxy_port.unwrap_or(7750);
         let g = target_gid.unwrap_or(3004);
-        // BPF 侧的「服务端直连放行」判据需要服务端的 IP + 端口两者。
-        // 只给端口会放行「任何主机上的这个端口」，只给 IP 又会让隧道连接成环。
-        let (srv_ip, srv_port) =
-            parse_server_endpoint(&config.cns_server).map_err(|e| anyhow::anyhow!(e))?;
+        // BPF 侧的「服务端直连放行」白名单必须拿到**全部**解析地址。
+        // 只写一个地址时，多 A 记录的域名会有其余地址的隧道连接被自己劫持回
+        // 本地监听端口 —— 成环，CPU 100%、握手永远超时、日志一行 error 都没有。
+        let srv_ips = resolve_server_ips(&config.cns_server).map_err(|e| anyhow::anyhow!(e))?;
         let my_pid = std::process::id();
-        match EbpfManager::load_and_attach(&cgroup_dir, p, g, srv_ip, srv_port, my_pid) {
+        match EbpfManager::load_and_attach(&cgroup_dir, p, g, &srv_ips, my_pid) {
             Ok(mgr) => {
                 info!("eBPF mode initialized successfully on {cgroup_dir:?}");
                 Arc::new(mgr)
@@ -555,31 +555,34 @@ async fn handle_socks5(
     }
 }
 
-/// 把 `cns_server` 解析成 `(IP, 端口)`，供 BPF 的「服务端 IP + 端口双重匹配」判据使用。
+/// 把 `cns_server` 解析成**全部** `(IP, 端口)` 中的 IP 列表，供 BPF 的
+/// 「服务端直连放行」白名单使用。
 ///
-/// 为什么必须硬失败：BPF 侧判据是「目标 IP == 服务端 IP && 目标端口 == 服务端端口」，
-/// 两项都取自这里。端口解析失败若静默退化成 0，判据被整个跳过，客户端连服务端的
-/// 连接会被自己的 connect4/connect6 抓回本地监听端口 —— 现象是 CPU 100%、
-/// 永远握手超时，而且没有任何日志提示。宁可启动失败。
+/// 为什么必须返回全量而不是「挑一个」：
+/// * 一个域名可以解析出十几个 A/AAAA 记录（CDN、双栈、多线机房都这样）；
+/// * 只登记第一个地址时，连到其余地址的隧道连接会被自己的 connect4/connect6
+///   抓回本地监听端口 —— 成环，表现为 CPU 100% + 握手永远超时 + 日志无 error；
+/// * 而且成环是**间歇性**的（DNS 轮转决定这次连到哪个地址），最难归因的那类故障。
+///
+/// 为什么必须硬失败：
+/// 端口解析失败若静默退化成 0，判据被整个跳过；解析结果为空则白名单为空，
+/// 等于完全没有防自连判据。两种情况都宁可启动失败，也不要跑起来后成环。
 ///
 /// 支持 `host:port`、`[v6]:port`、裸 IPv6+端口（`2a10::1b4:13872`）三种写法，
 /// 解析交给 `cns_core::net_addr::parse_endpoint`，与出站拨号用的是同一套规则。
-///
-/// 域名会被解析成第一个 IPv4/IPv6 地址（优先 IPv4，与出站拨号的默认偏好一致）。
-/// 只把这一个地址写进内核白名单 —— 多 A 记录的域名会有部分解析结果不在白名单里，
-/// 那些连接仍然走隧道（安全方向），只是多一跳。
-fn parse_server_endpoint(cns_server: &str) -> Result<(IpAddr, u16), String> {
+fn resolve_server_ips(cns_server: &str) -> Result<Vec<IpAddr>, String> {
     let ep = cns_core::net_addr::parse_endpoint(cns_server, 0)
         .map_err(|e| format!("无法从 cns_server '{cns_server}' 解析出端口: {e}"))?;
     if ep.port == 0 {
         return Err(format!(
             "cns_server '{cns_server}' 未指定端口；eBPF 模式必须显式写出服务端端口\
-             （例如 [2a10:e780:11:13::1b4]:13872），否则内核侧的防自连判据会失效"
+             （例如 [2a10:e780:11:13::1b4]:13872），否则无法构造隧道连接"
         ));
     }
 
+    // 字面 IP：直接用，不走 getaddrinfo（避免 DNS 故障时自连白名单也挂掉）
     if let Ok(ip) = ep.host.parse::<IpAddr>() {
-        return Ok((ip, ep.port));
+        return Ok(vec![normalize_v4_mapped(ip)]);
     }
 
     use std::net::ToSocketAddrs;
@@ -590,23 +593,34 @@ fn parse_server_endpoint(cns_server: &str) -> Result<(IpAddr, u16), String> {
     if addrs.is_empty() {
         return Err(format!("服务端域名 '{}' 没有任何解析结果", ep.host));
     }
-    let picked = addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addrs.first())
-        .copied()
-        .expect("addrs 非空");
-    if addrs.len() > 1 {
-        warn!(
-            "cns_server 域名 {} 解析出 {} 个地址，只把 {} 写进内核直连白名单；\
-             其余地址的隧道连接仍走代理（多一跳，但不会成环）。\
-             想省这一跳就把 cns_server 写成具体 IP。",
+
+    // 去重：同一个地址可能同时由 A 与 AAAA 给出（如 v4-mapped 情形）
+    let mut ips: Vec<IpAddr> = addrs.iter().map(|a| normalize_v4_mapped(a.ip())).collect();
+    ips.sort();
+    ips.dedup();
+    if ips.len() > 1 {
+        info!(
+            "cns_server 域名 {} 解析出 {} 个地址，全部写入内核直连白名单：{}",
             ep.host,
-            addrs.len(),
-            picked
+            ips.len(),
+            ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
         );
     }
-    Ok((picked.ip(), ep.port))
+    Ok(ips)
+}
+
+/// 把 `::ffff:a.b.c.d` 形态归一成 `IpAddr::V4`。
+///
+/// 归一必须在**进入白名单之前**做：BPF 表里 family 是判据的一部分，登记
+/// `family=10 的 ::ffff:1.2.3.4` 而实际套接字是 AF_INET 时，查表永远 miss。
+fn normalize_v4_mapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
 }
 
 async fn run_tproxy_listener(
@@ -731,24 +745,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_server_endpoint() {
-        // 1. IPv4 端口解析
-        let (ip, port) = parse_server_endpoint("1.2.3.4:1254").unwrap();
-        assert_eq!(ip, "1.2.3.4".parse::<IpAddr>().unwrap());
-        assert_eq!(port, 1254);
+    fn test_resolve_server_ips_v4() {
+        let ips = resolve_server_ips("1.2.3.4:1254").unwrap();
+        assert_eq!(ips, vec!["1.2.3.4".parse::<IpAddr>().unwrap()]);
+    }
 
-        // 2. 带方括号 IPv6 端口解析
-        let (ip, port) = parse_server_endpoint("[2a10:e780:11:13::1b4]:13872").unwrap();
-        assert_eq!(ip, "2a10:e780:11:13::1b4".parse::<IpAddr>().unwrap());
-        assert_eq!(port, 13872);
+    #[test]
+    fn test_resolve_server_ips_v6_bracketed() {
+        let ips = resolve_server_ips("[2a10:e780:11:13::1b4]:13872").unwrap();
+        assert_eq!(ips, vec!["2a10:e780:11:13::1b4".parse::<IpAddr>().unwrap()]);
+    }
 
-        // 3. 裸 IPv6 端口解析
-        let (ip, port) = parse_server_endpoint("2a10:e780:11:13::1b4:13872").unwrap();
-        assert_eq!(ip, "2a10:e780:11:13::1b4".parse::<IpAddr>().unwrap());
-        assert_eq!(port, 13872);
+    #[test]
+    fn test_resolve_server_ips_v6_bare() {
+        let ips = resolve_server_ips("2a10:e780:11:13::1b4:13872").unwrap();
+        assert_eq!(ips, vec!["2a10:e780:11:13::1b4".parse::<IpAddr>().unwrap()]);
+    }
 
-        // 4. 缺少端口必须硬失败
-        assert!(parse_server_endpoint("1.2.3.4").is_err());
-        assert!(parse_server_endpoint("[2a10:e780:11:13::1b4]").is_err());
+    /// 缺少端口必须硬失败：端口成 0 时判据整个失效，宁可启动不起来
+    #[test]
+    fn test_resolve_server_ips_requires_port() {
+        assert!(resolve_server_ips("1.2.3.4").is_err());
+        assert!(resolve_server_ips("[2a10:e780:11:13::1b4]").is_err());
+    }
+
+    /// `::ffff:a.b.c.d` 字面量必须归一成 v4。
+    /// 否则白名单里登记的是 family=10 记录，而实际套接字是 AF_INET，判据永不命中。
+    #[test]
+    fn test_resolve_server_ips_v4_mapped_normalized() {
+        let ips = resolve_server_ips("[::ffff:1.2.3.4]:1254").unwrap();
+        assert_eq!(ips, vec!["1.2.3.4".parse::<IpAddr>().unwrap()]);
     }
 }

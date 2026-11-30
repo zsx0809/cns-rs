@@ -48,32 +48,71 @@ struct client_tuple_key {
 // key 1 -> proxy_gid     (__u32)
 // key 2 -> server_port   (__u32)
 // key 3 -> proxy_pid     (__u32)
-// key 4 -> server_ip6[0] (__u32)
-// key 5 -> server_ip6[1] (__u32)
-// key 6 -> server_ip6[2] (__u32)
-// key 7 -> server_ip6[3] (__u32)
-// key 8 -> server_ip4    (__u32；服务端是纯 IPv6 时为 0)
 //
-// ⚠️ key 4..8 存的是「与 ctx->user_ip4 / ctx->user_ip6[] 完全同构的 __u32」。
-// 内核把 sockaddr 里的 IP 字节原样摆进内存，BPF 侧按宿主序读出这 4 个字节，
-// 所以这里的数值 = 网络序四字节按本机字节序读出的结果（小端机上等于反过来的数）。
-// 举例：127.0.0.1 的 user_ip4 == 0x0100007f（见下面第 9 步的赋值），不是 0x7f000001。
-// Rust 侧必须用 u32::from_ne_bytes(网络序四字节)，用 from_be_bytes 会整体反掉。
+// key 4..15 预留（ARRAY 大小必须与 Rust 侧 `create_map(..., 16, ...)` 一致，
+// 否则 BPF verifier 会以「map 大小不匹配」拒绝加载）。
 //
-// 为什么要服务端 IP 而不只是端口：只按端口放行，等于把「任何主机的这个端口」都当
-// 服务端直连放出去 —— 用户访问别人同端口的服务会绕过隧道，既不透明也泄露真实 IP。
-// 反过来只按 IP 不放行端口，客户端连服务端的隧道连接又会被自己劫持成环
-// （CPU 100% 且永远握手超时）。必须 IP + 端口同时匹配。
-//
-// user_ip6[] 的每一项在内存里都是「网络字节序的 4 字节」，所以：
-//   ::1            -> ip6[3] == bpf_htonl(1)
-//   ::ffff:a.b.c.d -> ip6[2] == bpf_htonl(0x0000FFFF)，ip6[3] == a.b.c.d 网络序读出的 u32
+// ⚠️ 这里**没有**服务端 IP 槽位。服务端地址是多值的（一个域名可以解析出十几个
+// A/AAAA 记录），塞进固定 ARRAY 槽位只能放一个，其余地址的隧道连接会被自己抓回
+// 本地监听端口 —— 成环，表现为 CPU 100% + 握手永远超时 + 日志里没有一行 error。
+// 因此服务端地址走下面独立的 `allow_ip_map`。
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 16);
     __type(key, __u32);
     __type(value, __u32);
 } cns_config_map SEC(".maps");
+
+// 「直连放行」IP 白名单。
+//
+// 语义：命中 = 该目标 IP 完全绕过隧道，直接走系统网络栈。
+// 当前只有一类成员 —— 服务端自身的全部解析地址（由 Rust 侧在 attach 前灌入）。
+//
+// key 只含 family + 地址、**不含端口**，因此同一张表被 connect4 / connect6 共用，
+// 且 v4 / v6 判据完全同构，不存在「某一族漏放行」的分支。
+//
+// v4 服务端会写两条：family=2 的原生地址，以及 family=10 的 `::ffff:a.b.c.d`。
+// 后者不是冗余 —— AF_INET6 socket 连 v4-mapped 地址时走的是 cgroup/connect6，
+// 没有这一条，双栈 App 连服务端同样会被劫持成环。
+//
+// 为什么用 LRU_HASH 而不是 ARRAY：成员数量取决于 DNS 应答，运行期才知道；
+// 上限 256 远远够用（一个域名的 A+AAAA 通常不超过 16 条），LRU 保证不会溢出。
+struct allow_ip_key {
+    __u16 family; // AF_INET = 2, AF_INET6 = 10
+    __u16 _pad;
+    union {
+        __u32 ip4;    // network order，仅在 family == 2 时有意义
+        __u32 ip6[4]; // network order，仅在 family == 10 时有意义
+    };
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 256);
+    __type(key, struct allow_ip_key);
+    __type(value, __u8);
+} allow_ip_map SEC(".maps");
+
+// 单条地址查表。存在即为放行（value 内容不参与判断）。
+//
+// `always_inline` 是必需的：BPF 子程序调用会额外消耗栈帧与指令预算，
+// 而这两处判据都在 connect 热路径上。
+static __attribute__((always_inline)) inline int allow_ip4_hit(__u32 ip4) {
+    struct allow_ip_key k = {};
+    k.family = 2;
+    k.ip4 = ip4;
+    return bpf_map_lookup_elem(&allow_ip_map, &k) != 0;
+}
+
+static __attribute__((always_inline)) inline int allow_ip6_hit(__u32 *ip6) {
+    struct allow_ip_key k = {};
+    k.family = 10;
+    k.ip6[0] = ip6[0];
+    k.ip6[1] = ip6[1];
+    k.ip6[2] = ip6[2];
+    k.ip6[3] = ip6[3];
+    return bpf_map_lookup_elem(&allow_ip_map, &k) != 0;
+}
 
 // Map 1: cookie -> original dst
 struct {
@@ -93,39 +132,43 @@ struct {
 
 SEC("cgroup/connect4")
 int cns_connect4(struct bpf_sock_addr *ctx) {
-    // 1. 读取本地代理端口与服务端地址
+    // 1. 读取本地代理端口（本函数已不再用服务端端口做判据，故不查 key 2）
     __u32 k_port = 0;
     __u32 *pport = bpf_map_lookup_elem(&cns_config_map, &k_port);
     __u16 proxy_port = pport ? (__u16)*pport : 7750;
 
-    __u32 k_srv = 2;
-    __u32 *psrv = bpf_map_lookup_elem(&cns_config_map, &k_srv);
-    __u16 server_port = psrv ? (__u16)*psrv : 0;
-
-    __u32 k_srv_ip4 = 8;
-    __u32 *psrv_ip4 = bpf_map_lookup_elem(&cns_config_map, &k_srv_ip4);
-    __u32 server_ip4 = psrv_ip4 ? *psrv_ip4 : 0;
-
     // 2. 服务端地址直连放行（防死循环自连，放行健康检测）
-    //    必须 IP + 端口同时匹配：只匹配端口会把「任何主机的该端口」都放出去。
-    //    纯 IPv6 服务端时 server_ip4 == 0，此条永不成立，v4 流量照常走隧道。
-    if (server_port != 0 && server_ip4 != 0 && ctx->user_port == bpf_htons(server_port) &&
-        ctx->user_ip4 == server_ip4) {
+    //
+    // v0.3.2 修复：这里原先是 `ctx->user_port == bpf_htons(proxy_port) → return 1`
+    // 的纯端口判据，它挡不住任何东西，反而把「任何主机上的 7750 端口」整类放行出去
+    // —— 用户访问任意远端 7750 服务都会绕过隧道、暴露真实 IP。已删除。
+    //
+    // 真正的自连防护是「服务端地址白名单」：只有目标 IP 是服务端自己的解析地址时
+    // 才直连，其余一律进隧道。判据见 allow_ip_map，由 Rust 侧在 attach 前灌入全部
+    // A/AAAA 记录（不是只挑一个，否则多 A 域名会有一半连接成环）。
+    if (allow_ip4_hit(ctx->user_ip4)) {
         return 1;
     }
 
-    // 3. 代理自身监听端口放行（防二次拦截）
-    if (ctx->user_port == bpf_htons(proxy_port)) {
-        return 1;
-    }
+    // 3. DNS (53) 直连放行已删除。
+    //
+    // v0.3.2：原判据 `ctx->user_port == bpf_htons(53) → return 1` 同样是纯端口判据，
+    // 会把「任意 IP 的 TCP 53」放出去直连 —— 免流场景下这是最直接的泄漏面
+    // （用户以为 DNS 走了隧道，实际上运营商看到的是明文直连）。
+    // 服务端的 tcpDNS 快速通道按目标串 `:53` 结尾识别（`SessionType::DnsTcpOverUdp`），
+    // TCP DNS 本来就走隧道并享受免流，不需要内核层豁免。
 
-    // 4. DNS (53) 直连放行铁律
-    if (ctx->user_port == bpf_htons(53)) {
-        return 1;
-    }
-
-    // 5. 本地回环地址 (127.0.0.0/8) 直连放行（放行本地服务如 DeepSeek Harness、Termux WebUI 等）
+    // 4. 本地回环地址 (127.0.0.0/8) 直连放行（放行本地服务如 DeepSeek Harness、Termux WebUI 等）
     if ((bpf_ntohl(ctx->user_ip4) >> 24) == 127) {
+        return 1;
+    }
+
+    // 5. 链路本地 (169.254.0.0/16) 直连放行
+    //
+    // 与 connect6 的 fe80::/10 判据对齐。没有这一条时，v4 链路本地目标会被劫持进
+    // 隧道，而这类地址根本出不了本链路 —— 服务端回源必然失败，表现为「连接被静默
+    // 吞掉」。双栈 App 也可能用 IPv4-mapped 形态访问链路本地对端。
+    if ((bpf_ntohl(ctx->user_ip4) & 0xFFFF0000) == 0xA9FE0000) {
         return 1;
     }
 
@@ -139,7 +182,7 @@ int cns_connect4(struct bpf_sock_addr *ctx) {
         }
     }
 
-    // 6. 放行自身 GID 流量（双重保险）
+    // 7. 放行自身 GID 流量（双重保险）
     __u32 k_gid = 1;
     __u32 *pgid = bpf_map_lookup_elem(&cns_config_map, &k_gid);
     __u32 cns_gid = pgid ? *pgid : 3004;
@@ -148,7 +191,7 @@ int cns_connect4(struct bpf_sock_addr *ctx) {
         return 1;
     }
 
-    // 7. 记录原始目标地址
+    // 8. 记录原始目标地址
     __u64 cookie = bpf_get_socket_cookie(ctx);
     struct orig_dst_val dst = {};
     dst.family = 2; // AF_INET
@@ -156,7 +199,7 @@ int cns_connect4(struct bpf_sock_addr *ctx) {
     dst.ip4 = ctx->user_ip4;
     bpf_map_update_elem(&cookie_dst_map, &cookie, &dst, BPF_ANY);
 
-    // 8. 重定向至 127.0.0.1:proxy_port
+    // 9. 重定向至 127.0.0.1:proxy_port
     ctx->user_ip4 = 0x0100007f;
     ctx->user_port = bpf_htons(proxy_port);
     return 1;
@@ -164,54 +207,31 @@ int cns_connect4(struct bpf_sock_addr *ctx) {
 
 SEC("cgroup/connect6")
 int cns_connect6(struct bpf_sock_addr *ctx) {
-    // 1. 读取本地代理端口与服务端地址
+    // 1. 读取本地代理端口（本函数已不再用服务端端口做判据，故不查 key 2）
     __u32 k_port = 0;
     __u32 *pport = bpf_map_lookup_elem(&cns_config_map, &k_port);
     __u16 proxy_port = pport ? (__u16)*pport : 7750;
 
-    __u32 k_srv = 2;
-    __u32 *psrv = bpf_map_lookup_elem(&cns_config_map, &k_srv);
-    __u16 server_port = psrv ? (__u16)*psrv : 0;
-
-    __u32 k_srv_ip6_0 = 4;
-    __u32 *psrv_ip6_0 = bpf_map_lookup_elem(&cns_config_map, &k_srv_ip6_0);
-    __u32 k_srv_ip6_1 = 5;
-    __u32 *psrv_ip6_1 = bpf_map_lookup_elem(&cns_config_map, &k_srv_ip6_1);
-    __u32 k_srv_ip6_2 = 6;
-    __u32 *psrv_ip6_2 = bpf_map_lookup_elem(&cns_config_map, &k_srv_ip6_2);
-    __u32 k_srv_ip6_3 = 7;
-    __u32 *psrv_ip6_3 = bpf_map_lookup_elem(&cns_config_map, &k_srv_ip6_3);
-
-    // 服务端是 v4 时 Rust 侧会把地址写成 ::ffff:a.b.c.d 这种映射形式填进 ip6[]，
-    // 所以这里不需要为 v4 服务端另开一条判据 —— AF_INET6 socket 连 ::ffff:a.b.c.d
-    // 与连真实 v6 走的是同一个 cgroup/connect6 钩子，两边判据完全同构。
-    //
     // 2. 服务端地址直连放行（防死循环自连）
-    //    必须 IP + 端口同时匹配：只匹配端口会把「任何主机的该端口」都放出去。
-    if (server_port != 0 && psrv_ip6_0 && psrv_ip6_1 && psrv_ip6_2 && psrv_ip6_3 &&
-        ctx->user_port == bpf_htons(server_port) && ctx->user_ip6[0] == *psrv_ip6_0 &&
-        ctx->user_ip6[1] == *psrv_ip6_1 && ctx->user_ip6[2] == *psrv_ip6_2 &&
-        ctx->user_ip6[3] == *psrv_ip6_3) {
+    //
+    // 与 connect4 完全同构：只查 IP 白名单，不做端口比较。
+    // v4 服务端在表里同时登记了 `::ffff:a.b.c.d` 形态，所以 AF_INET6 socket
+    // 连 v4 服务端时同样命中，不需要为「服务端是 v4」另开一条分支。
+    if (allow_ip6_hit(ctx->user_ip6)) {
         return 1;
     }
 
-    // 3. 代理自身监听端口放行（防二次拦截）
-    if (ctx->user_port == bpf_htons(proxy_port)) {
-        return 1;
-    }
+    // 3. 代理自身监听端口放行（防二次拦截）与 DNS (53) 直连放行均已删除，
+    //    理由同 connect4：纯端口判据会把「任何主机上的该端口」整类放行出去。
+    //    IPv6 侧原先还多一条副作用 —— `user_port == 53` 的 v6 目标连隧道都不进。
 
-    // 4. DNS (53) 直连放行
-    if (ctx->user_port == bpf_htons(53)) {
-        return 1;
-    }
-
-    // 5. IPv6 本地回环 (::1) 直连放行
+    // 4. IPv6 本地回环 (::1) 直连放行
     if (ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
         ctx->user_ip6[2] == 0 && ctx->user_ip6[3] == bpf_htonl(1)) {
         return 1;
     }
 
-    // 5b. IPv4-mapped 回环 (::ffff:127.0.0.0/8) 直连放行
+    // 5. IPv4-mapped 回环 (::ffff:127.0.0.0/8) 直连放行
     //     AF_INET6 socket 连 "::ffff:127.0.0.1" 时走的是 connect6 而不是 connect4，
     //     没有这一条就会被改写成 [::1]:proxy_port 劫持进隧道；而回环目标本身不出本机，
     //     隧道侧反查 orig_dst 后也连不回来，表现为「连接被静默吞掉、拿到空回包」。
@@ -227,6 +247,14 @@ int cns_connect6(struct bpf_sock_addr *ctx) {
         return 1;
     }
 
+    // 6b. IPv4-mapped 链路本地 (::ffff:169.254.0.0/16) 直连放行
+    //     connect4 的 A9FE/16 判据在这里的等价物，理由同 5。
+    if (ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
+        ctx->user_ip6[2] == bpf_htonl(0x0000FFFF) &&
+        (bpf_ntohl(ctx->user_ip6[3]) & 0xFFFF0000) == 0xA9FE0000) {
+        return 1;
+    }
+
     // 7. 放行自身 PID (TGID) 进程流量（无视多线程 setgid 差异，100% 免疫回环）
     __u32 k_pid = 3;
     __u32 *ppid = bpf_map_lookup_elem(&cns_config_map, &k_pid);
@@ -237,7 +265,7 @@ int cns_connect6(struct bpf_sock_addr *ctx) {
         }
     }
 
-    // 6. 放行自身 GID 流量（双重保险）
+    // 8. 放行自身 GID 流量（双重保险）
     __u32 k_gid = 1;
     __u32 *pgid = bpf_map_lookup_elem(&cns_config_map, &k_gid);
     __u32 cns_gid = pgid ? *pgid : 3004;
@@ -246,7 +274,7 @@ int cns_connect6(struct bpf_sock_addr *ctx) {
         return 1;
     }
 
-    // 7. 记录原始 IPv6 目标地址
+    // 9. 记录原始 IPv6 目标地址
     __u64 cookie = bpf_get_socket_cookie(ctx);
     struct orig_dst_val dst = {};
     dst.family = 10; // AF_INET6
@@ -257,7 +285,7 @@ int cns_connect6(struct bpf_sock_addr *ctx) {
     dst.ip6[3] = ctx->user_ip6[3];
     bpf_map_update_elem(&cookie_dst_map, &cookie, &dst, BPF_ANY);
 
-    // 8. 重定向至 [::1]:proxy_port
+    // 10. 重定向至 [::1]:proxy_port
     ctx->user_ip6[0] = 0;
     ctx->user_ip6[1] = 0;
     ctx->user_ip6[2] = 0;
