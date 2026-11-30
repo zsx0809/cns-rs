@@ -694,7 +694,9 @@ ebpf_mount_status() {
         return 0
     fi
 
-    "$_py" -c '
+    # CNS_CGROUP_HINT：优先查这个路径（来自状态文件），见 python 段注释
+    _hint=$(ebpf_state_get cgroup)
+    CNS_CGROUP_HINT="$_hint" "$_py" -c '
 import ctypes, os, sys
 SYS_bpf = 280
 BPF_PROG_QUERY = 16
@@ -747,13 +749,22 @@ class BpfInfoAttr(ctypes.Structure):
 TYPES = [(3, "sock_ops"), (10, "connect4"), (11, "connect6")]
 
 cgroups = []
+
+# 优先查「客户端实际 attach 的那个 cgroup」：状态文件里的 cgroup= 字段。
+# 这很重要 —— attach 目标可以是 /sys/fs/cgroup 的任意子目录（--cgroup-path），
+# 只扫 /proc/mounts 拿到的挂载点会漏掉子目录里的程序，误报「没有钩子」。
+extra = os.environ.get("CNS_CGROUP_HINT", "").strip()
+if extra and os.path.isdir(extra):
+    cgroups.append(extra)
+
 if os.path.exists("/proc/mounts"):
     try:
         with open("/proc/mounts") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 3 and parts[2] == "cgroup2" and os.path.isdir(parts[1]):
-                    cgroups.append(parts[1])
+                    if parts[1] not in cgroups:
+                        cgroups.append(parts[1])
     except Exception:
         pass
 if not cgroups:
@@ -842,7 +853,10 @@ ebpf_hijack_ready() {
         [ -z "$_id" ] && continue
         [ "$_id" = "?" ] && continue
         _want=$((_want + 1))
-        if echo "$_raw" | grep -q "id=$_id\b"; then
+        # 不能用 `\b`：Android 的 toybox grep 不支持词边界，会报
+        # 「trailing backslash」并且 grep 失败 → 判据恒为 missing。
+        # 用「id=<数字> 后跟行尾或空白」的显式写法，两边都能跑。
+        if echo "$_raw" | grep -qE "id=$_id([[:space:]]|$)"; then
             _hits=$((_hits + 1))
         fi
     done
@@ -894,10 +908,12 @@ status_check() {
                 echo "           → 执行「关闭」再「开启」重建；若反复出现请查 client.log"
                 ;;
             missing)
-                echo "● 劫持  : ✗ 没有任何 cns 钩子挂在内核上！"
+                echo "● 劫持  : ✗ 内核里找不到本模块的钩子！"
                 echo "           进程虽在跑，但流量不会进隧道（= 完全没代理）。"
-                echo "           → 多半是 attach 失败：检查 /sys/fs/cgroup 是否可写、"
-                echo "             内核是否有 CONFIG_CGROUP_BPF、是否有别的程序独占该 attach_type。"
+                echo "           → 先看 Core/client.log 有无 attach 报错；"
+                echo "             再确认 /sys/fs/cgroup 可写、内核有 CONFIG_CGROUP_BPF。"
+                echo "           （注意：内核里同名的 connect4/connect6/sockops 可能是 netd 的，"
+                echo "             属开机即有，与本品无关 —— 本品按 prog id 区分。）"
                 ;;
             *)
                 echo "● 劫持  : ? 无法查询（缺少 python3），跳过核验"
@@ -1038,6 +1054,9 @@ resolve_mode_soft() {
 #   b) 强杀后内核残留钩子 → 「关了代理还是上不了网」
 # 输出全部来自内核查询，不读本地文件，因此不受「pid 文件过期」误导。
 ebpf_report() {
+    _c4id=$(ebpf_state_get connect4)
+    _c6id=$(ebpf_state_get connect6)
+    _soid=$(ebpf_state_get sock_ops)
     echo "──── 内核 eBPF 挂载 ────"
     _raw=$(ebpf_mount_status)
     case "$_raw" in
@@ -1050,10 +1069,27 @@ ebpf_report() {
             echo "$_raw"
             echo ""
             _ready=$(ebpf_hijack_ready)
+            # 判定依据是 prog id（客户端落盘在 /data/local/tmp/cns-ebpf.state），
+            # 不是程序名 —— 我们的程序名与本机 netd 完全同名，按名字永远分不清。
             case "$_ready" in
-                ready)   echo "  判定: ✓ 三个钩子齐全（connect4 / connect6 / sock_ops）" ;;
-                partial) echo "  判定: ⚠️  钩子不全，部分流量不会被代理" ;;
-                missing) echo "  判定: ✗ 没有 cns 钩子（代理未生效或已退出）" ;;
+                ready)
+                    echo "  判定: ✓ 本模块的三个钩子全部挂载"
+                    echo "        connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
+                    ;;
+                partial)
+                    echo "  判定: ⚠️  本模块只有部分钩子挂上，部分流量不会被代理"
+                    echo "        期望 connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
+                    ;;
+                missing)
+                    echo "  判定: ✗ 内核里找不到本模块的钩子"
+                    echo "        上面列出的同类程序若是 netd 的，属正常（开机即有）。"
+                    echo "        本模块的钩子只有在 cns-client 运行且 attach 成功时才会出现。"
+                    ;;
+                *)
+                    echo "  判定: ? 无法核对（缺少状态文件或 prog id）"
+                    echo "        状态文件: /data/local/tmp/cns-ebpf.state"
+                    echo "        → 需要 cns-client 以本次版本启动过才会生成"
+                    ;;
             esac
             ;;
     esac
