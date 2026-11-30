@@ -97,49 +97,86 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
-    /// 同一标签连续调用只应输出一次（窗口内其余被抑制）
+    /// 用 AtomicU64 + Arc 而不是可变借用：`make_msg` 在限流器里是 FnOnce，
+    /// 但调用点可能在高并发下被多次创建 —— 用原子量才能真实反映「被调用了几次」，
+    /// 也避免 `count += 1` 的借用与闭包生命周期打架。
+    ///
+    /// 每个测试用**独立的 tag**：限流状态是进程级全局的，测试并行跑，
+    /// 共用 tag 会互相压制（这正是第一版测试三连红的根因）。
     #[test]
     fn throttles_repeated_calls() {
-        let mut count = 0;
+        let hits = Arc::new(AtomicU64::new(0));
+        let h = Arc::clone(&hits);
         for _ in 0..50 {
-            info_throttled("test-throttle-a", 10_000, || {
-                count += 1;
+            info_throttled("unit-throttle-repeat", 10_000, || {
+                h.fetch_add(1, Ordering::Relaxed);
                 "x".to_string()
             });
         }
-        assert_eq!(count, 1, "窗口内应只构造一次消息");
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "窗口内应只构造一次消息，其余全部被抑制"
+        );
     }
 
     /// 不同标签互不影响
     #[test]
     fn independent_tags() {
-        let mut a = 0;
-        let mut b = 0;
-        info_throttled("test-throttle-b1", 10_000, || {
-            a += 1;
+        let a = Arc::new(AtomicU64::new(0));
+        let b = Arc::new(AtomicU64::new(0));
+        let (ai, bi) = (Arc::clone(&a), Arc::clone(&b));
+        info_throttled("unit-throttle-tag-a", 10_000, || {
+            ai.fetch_add(1, Ordering::Relaxed);
             "a".to_string()
         });
-        info_throttled("test-throttle-b2", 10_000, || {
-            b += 1;
+        info_throttled("unit-throttle-tag-b", 10_000, || {
+            bi.fetch_add(1, Ordering::Relaxed);
             "b".to_string()
         });
-        assert_eq!((a, b), (1, 1));
+        assert_eq!(a.load(Ordering::Relaxed), 1, "标签 a 应输出一次");
+        assert_eq!(b.load(Ordering::Relaxed), 1, "标签 b 应输出一次");
     }
 
     /// 窗口过期后应重新输出
     #[test]
     fn emits_again_after_window() {
-        let mut count = 0;
-        info_throttled("test-throttle-c", 1, || {
-            count += 1;
+        let hits = Arc::new(AtomicU64::new(0));
+        let h = Arc::clone(&hits);
+        info_throttled("unit-throttle-window", 1, || {
+            h.fetch_add(1, Ordering::Relaxed);
             "x".to_string()
         });
-        std::thread::sleep(Duration::from_millis(5));
-        info_throttled("test-throttle-c", 1, || {
-            count += 1;
+        std::thread::sleep(Duration::from_millis(20));
+        info_throttled("unit-throttle-window", 1, || {
+            h.fetch_add(1, Ordering::Relaxed);
             "x".to_string()
         });
-        assert_eq!(count, 2, "窗口过期后应再次输出");
+        assert_eq!(hits.load(Ordering::Relaxed), 2, "窗口过期后应再次输出");
+    }
+
+    /// warn 与 info 用**各自独立**的限流状态，同 tag 不互相压制。
+    ///
+    /// 这条很关键：生产代码里同一个语义点可能先 info 后 warn
+    /// （例如先从 raw 成功、后来降级到 fallback），若共用状态，
+    /// 升到 warn 的那条会被前面的 info 压掉，正好错过最该看到的那行。
+    #[test]
+    fn warn_and_info_have_separate_state() {
+        let i = Arc::new(AtomicU64::new(0));
+        let w = Arc::new(AtomicU64::new(0));
+        let (ii, ww) = (Arc::clone(&i), Arc::clone(&w));
+        info_throttled("unit-throttle-shared", 10_000, || {
+            ii.fetch_add(1, Ordering::Relaxed);
+            "i".to_string()
+        });
+        warn_throttled("unit-throttle-shared", 10_000, || {
+            ww.fetch_add(1, Ordering::Relaxed);
+            "w".to_string()
+        });
+        assert_eq!(i.load(Ordering::Relaxed), 1, "info 应独立输出");
+        assert_eq!(w.load(Ordering::Relaxed), 1, "warn 不应被 info 压制");
     }
 }
