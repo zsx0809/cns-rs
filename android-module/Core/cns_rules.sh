@@ -165,6 +165,9 @@ resolve_server() {
     # 启动时它把 cns_server 的**全部** A/AAAA 记录写进 allow_ip_map，
     # 内核对每个 connect 查表决定是否放行。脚本这边不再生成任何放行规则。
     #
+    # v0.3.3 收紧：白名单键从「只有 IP」改为「IP + 服务端端口」。同一台 VPS 上的
+    # 其他端口（SSH / 面板 / 别的代理口）不再绕过隧道，免流场景不再泄漏真实 IP。
+    #
     # 历史遗留：旧 iptables 实现靠 SERVER_IPS 逐条生成 `-d <ip> -j RETURN`，
     # 换成 eBPF 后那套规则全删了，但这个变量还在算 —— 算完即弃，注释却仍写着
     # 「逐条放行」，读代码的人会误以为它有作用。现在保留解析，但只出现在
@@ -394,6 +397,10 @@ start_rules() {
         fi
     fi
 
+    # RUST_LOG=info 是刻意的：eBPF 的放行白名单、钩子挂载结果、DNS 中继
+    # 全部走 info 级。默认 warn 会让 client.log 一片空白，出问题时无从下手
+    # （之前排查「钩子没挂上」时就吃过这个亏：日志空 ≠ 一切正常）。
+    RUST_LOG="${CNS_LOG_LEVEL:-info}" \
     ./cns-client -c "$CONF" -g "$GID_OWNER" -t "$tproxy_port" \
         --dns-listen "0.0.0.0:$DNS_PORT" \
         $EXTRA_ARGS \
@@ -425,7 +432,8 @@ start_rules() {
     echo "   放行判据全部在 BPF 程序内：仅服务端自身 IP、回环、链路本地、本进程 PID/GID"
     echo "   ⚠️  不再按端口放行（旧版按 53/7750 放行会把任意主机的同端口直连出去，已删除）"
     # 核对：脚本侧解析结果 vs 客户端写入 BPF 白名单的结果。
-    # 权威方是客户端（它把全部 A/AAAA 灌进 allow_ip_map）；这里打印只为便于对比。
+    # 权威方是客户端（它把全部 A/AAAA + 服务端端口灌进 allow_ip_map）；
+    # 这里打印只为便于对比。
     if [ -n "$SERVER_IPS" ]; then
         echo "   ℹ️  本机解析到的服务端地址（客户端会全部写入 BPF 白名单）:"
         echo "      $SERVER_IPS"

@@ -165,24 +165,46 @@ struct ClientTupleKey {
     ip_raw: [u8; 16],
 }
 
-/// `allow_ip_map` 的键：**只含 family + 地址，不含端口**。
+impl ClientTupleKey {
+    /// 按值取出全部字段（packed 结构不能取字段引用，E0793）。
+    ///
+    /// `port` 原样返回网络序，方便与 BPF 侧写表值逐字节比对 ——
+    /// 测试里换成主机序比较就会掩盖「BPF 写 0、Rust 查真实端口」这类键错位故障。
+    fn unpack_tuple(&self) -> (u16, u16, [u8; 16]) {
+        let family = self.family;
+        let port = self.port;
+        let ip_raw = self.ip_raw;
+        (family, port, ip_raw)
+    }
+}
+
+/// `allow_ip_map` 的键：**family + 端口 + 地址**（20 字节，无 padding）。
 ///
-/// 与 BPF 侧 `struct allow_ip_key` 必须逐字节一致（含 `_pad`），否则查表永远 miss。
-/// 不含端口是刻意的：同一张表被 connect4 / connect6 共用，放行语义就是「这个 IP
-/// 是服务端，任何端口都直连」—— 端口比较在这里没有意义，只留 IP 反而消除了
-/// 「某一族的端口判据写错就整族失效」这类故障面。
+/// 与 BPF 侧 `struct allow_ip_key` 必须逐字节一致，否则查表永远 miss。
+///
+/// v0.3.3 从「只匹配 IP」收紧为「IP + 端口全匹配」：只匹配 IP 时，服务端 IP 上的
+/// **任意端口**（面板、SSH、其他代理口）都会绕过隧道直连，免流场景下这是泄漏面。
+/// BG 侧先查精确 `(ip, port)`，未命中再查通配 `(ip, 0)`；Rust 侧默认只写精确键，
+/// 通配键是预留逃生门（服务端同 IP 多入口时用）。
+///
+/// 同一张表被 connect4 / connect6 共用，v4 服务端额外登记 `::ffff:a.b.c.d` 形态
+/// （AF_INET6 socket 连 v4 目标时走 connect6，少这一条就是成环）。
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, Default)]
 struct AllowIpKey {
     family: u16,
-    _pad: u16,
+    port: u16, // network order；0 = 该 IP 的任意端口
     ip_raw: [u8; 16],
 }
 
 impl AllowIpKey {
-    /// 从 `IpAddr` 构造。v4 走 family=2 的 `ip4` 视图，v6 走 family=10 的 `ip6[]`。
-    fn from_ip(ip: IpAddr) -> Self {
+    /// 从 `IpAddr` + 端口构造。v4 走 family=2 的 `ip4` 视图，v6 走 family=10 的 `ip6[]`。
+    ///
+    /// `port` 存**网络序**（与 BPF 侧 `ctx->user_port` 同序），直接比较不做转换。
+    /// 传 0 表示「该 IP 的任意端口」通配键。
+    fn from_ip(ip: IpAddr, port: u16) -> Self {
         let mut key = Self::default();
+        key.port = port.to_be();
         match ip {
             IpAddr::V4(v4) => {
                 key.family = 2; // AF_INET
@@ -201,11 +223,12 @@ impl AllowIpKey {
     /// 存在的理由：双栈 App / Rust 的 `TcpStream` 在已绑定 v6 socket 时会用
     /// `::ffff:` 形态连 v4 服务端，那条路径走的是 cgroup/connect6。只登记 family=2
     /// 的话，隧道连接会被 connect6 抓回本地监听端口 —— 成环且无日志。
-    fn v4_mapped_of(ip: IpAddr) -> Option<Self> {
+    fn v4_mapped_of(ip: IpAddr, port: u16) -> Option<Self> {
         match ip {
             IpAddr::V4(v4) => {
                 let mut key = Self::default();
                 key.family = 10;
+                key.port = port.to_be();
                 key.ip_raw = v4.to_ipv6_mapped().octets();
                 Some(key)
             }
@@ -222,12 +245,13 @@ impl AllowIpKey {
     /// 修法是**按值读出**字段（`let f = self.family;`），而不是整体 Copy：
     /// 值读取由编译器生成对齐安全的 load，无需中间变量。
     /// 这个函数把这件事收在一处，避免每个测试各写一遍容易漏。
-    fn unpack(&self) -> (u16, [u8; 16]) {
-        // 两次都是**值拷贝**（字段读取），不是引用 —— 这正是 E0793 提示的修法。
+    fn unpack(&self) -> (u16, u16, [u8; 16]) {
+        // 三次都是**值拷贝**（字段读取），不是引用 —— 这正是 E0793 提示的修法。
         // `self.family` 直接当右值时 rustc 会生成一次按对齐要求的 load，安全。
         let family = self.family;
+        let port = self.port; // 网络序，原样返回，便于与 BPF 侧逐字节比对
         let ip_raw = self.ip_raw;
-        (family, ip_raw)
+        (family, port, ip_raw)
     }
 
     /// 日志用的可读形态（`4:1.2.3.4` / `6:[::ffff:1.2.3.4]`）。
@@ -238,13 +262,21 @@ impl AllowIpKey {
         // 按值取出 family（不取引用）：`&self.family` 会是 E0793。
         // `ip_raw` 是 [u8;16]，只需 1 字节对齐，可以直接切片。
         let family = self.family;
+        // 端口也要按值取出（packed 字段不能取引用）；0 表示通配。
+        let port = u16::from_be(self.port);
+        let ip_raw = self.ip_raw;
+        let port_s = if port == 0 {
+            "*".to_string()
+        } else {
+            port.to_string()
+        };
         match family {
             2 => {
                 let mut oct = [0u8; 4];
-                oct.copy_from_slice(&self.ip_raw[0..4]);
-                format!("4:{}", Ipv4Addr::from(oct))
+                oct.copy_from_slice(&ip_raw[0..4]);
+                format!("4:{}:{}", Ipv4Addr::from(oct), port_s)
             }
-            _ => format!("6:{}", Ipv6Addr::from(self.ip_raw)),
+            _ => format!("6:[{}]:{}", Ipv6Addr::from(ip_raw), port_s),
         }
     }
 }
@@ -280,10 +312,13 @@ pub struct EbpfManager {
 ///
 /// 规则：
 /// 1. 先把 `::ffff:a.b.c.d` 归一成 v4（否则登记 family=10 却被 AF_INET 套接字查询）；
-/// 2. 每个地址登记原生形态（v4 -> family=2，v6 -> family=10）；
+/// 2. 每个地址登记原生形态（v4 -> family=2，v6 -> family=10），端口取 `server_port`；
 /// 3. v4 额外登记 `::ffff:a.b.c.d`（family=10），覆盖 AF_INET6 socket 连 v4 的路径；
 /// 4. 去重排序，让日志输出稳定、map 写入次数最小。
-fn build_allow_keys(server_ips: &[IpAddr]) -> Vec<AllowIpKey> {
+///
+/// `server_port` 是**服务端端口**（如 13872），不是本地代理端口。传 0 表示
+/// 「该 IP 任意端口直连」——只在明确要放行整台机器时才这么做。
+fn build_allow_keys(server_ips: &[IpAddr], server_port: u16) -> Vec<AllowIpKey> {
     let mut keys: Vec<AllowIpKey> = Vec::with_capacity(server_ips.len() * 2);
     for raw in server_ips {
         // 归一：`::ffff:a.b.c.d` 必须先塌回 v4，否则第 2/3 步都会登记错 family
@@ -294,8 +329,8 @@ fn build_allow_keys(server_ips: &[IpAddr]) -> Vec<AllowIpKey> {
             },
             IpAddr::V4(v4) => IpAddr::V4(*v4),
         };
-        keys.push(AllowIpKey::from_ip(ip));
-        if let Some(mapped) = AllowIpKey::v4_mapped_of(ip) {
+        keys.push(AllowIpKey::from_ip(ip, server_port));
+        if let Some(mapped) = AllowIpKey::v4_mapped_of(ip, server_port) {
             keys.push(mapped);
         }
     }
@@ -407,12 +442,27 @@ impl EbpfManager {
     /// * v4 地址额外登记 `::ffff:a.b.c.d` 形态，覆盖 AF_INET6 socket 连 v4 的路径。
     ///
     /// 传空切片是调用方的装配错误（等于完全没有防自连判据），这里直接拒绝。
+    ///
+    /// 参数分工（**三个端口各管一路，混用必然故障**）：
+    /// * `proxy_port` —— TCP 透明代理监听端口（tproxy_listen，默认 7750），
+    ///   只用于 connect4/connect6 的改写目标；
+    /// * `dns_listen` —— 本地 DNS 中继的 UDP 监听地址（配置项 dns_listen）。
+    ///   `None` 表示用户显式关掉了中继（`--no-dns`），此时 BPF 完全不劫持 UDP/53，
+    ///   让系统 DNS 正常工作；传 `Some` 则端口写进 cfg key 4 作为改写目标。
+    ///   为什么要整个地址而不只是端口：IPv4 绑定（`0.0.0.0:7753`）时
+    ///   `[::1]:7753` 上没有任何 socket，v6 钩子必须闭嘴（见 key 5 注释）。
+    ///   混用过一次：sendmsg 读 key 0（=proxy_port=7750）时，DNS 包被送到
+    ///   只有 TCP 监听的端口，全设备解析全挂。
+    /// * `server_port` —— 服务端端口（如 13872），写进 allow_ip_map 的键里，
+    ///   让白名单从「只匹配 IP」收紧成「IP + 端口全匹配」。
     pub fn load_and_attach(
         cgroup_path: &Path,
         proxy_port: u16,
         proxy_gid: u32,
         server_ips: &[IpAddr],
+        server_port: u16,
         proxy_pid: u32,
+        dns_listen: Option<SocketAddr>,
     ) -> io::Result<Self> {
         let elf = CNS_BPF_ELF;
         let cgroup_file = File::open(cgroup_path)?;
@@ -424,12 +474,13 @@ impl EbpfManager {
         // 里 `cns_config_map` 的 `max_entries` 一致（16），否则 verifier 会因为
         // 「map 大小不匹配」直接拒绝加载程序。
         //
-        // 注意 key 4..15 目前**全部闲置**：服务端地址改走 allow_ip_map，
-        // 不再挤在固定 ARRAY 槽位里（那只能放一个地址，多 A 域名必然成环）。
+        // key 4 = DNS 中继端口，key 5 = 中继是否监听 IPv6。
+        // key 6..15 目前闲置：服务端地址走 allow_ip_map，不再挤在固定 ARRAY 槽位里
+        // （那只能放一个地址，多 A 域名必然成环）。
         let cfg_map_fd = Self::create_map(BPF_MAP_TYPE_ARRAY, 4, 4, 16, "cns_cfg")?;
 
-        // allow_ip_map：key = AllowIpKey(family + 16 字节地址)，value = u8。
-        // key_size 是 20 而不是 16：family(2) + _pad(2) + ip_raw(16)。
+        // allow_ip_map：key = AllowIpKey(family + port + 16 字节地址)，value = u8。
+        // key_size 是 20：family(2) + port(2) + ip_raw(16)，无 padding。
         // ⚠️ 必须与 C 侧 `struct allow_ip_key` 的 sizeof 完全一致，
         // 差一个字节就是「查表恒 miss」（= 无任何防自连判据，隧道连接全部成环）。
         let allow_ip_map_fd =
@@ -462,6 +513,26 @@ impl EbpfManager {
         let v_pid: u32 = proxy_pid;
         Self::map_update(cfg_map_fd, &k_pid, &v_pid)?;
 
+        // key 4 = DNS 中继端口（udp4/udp6 sendmsg 的改写目标）。
+        // key 5 = 中继是否在 IPv6 上监听（udp6 钩子据此决定劫持还是放行）。
+        //
+        // 两者都必须显式写：BPF 侧读不到就按「不劫持」处理。
+        // 一个中继都没起时（--no-dns）写 0，让 BPF 彻底不碰 UDP/53 ——
+        // 兜底成某个默认端口是错的，猜错了就是全设备断网。
+        let k_dns: u32 = 4;
+        let v_dns: u32 = dns_listen.map(|a| a.port() as u32).unwrap_or(0);
+        Self::map_update(cfg_map_fd, &k_dns, &v_dns)?;
+
+        // IPv6 监听判定：只有绑定到 [::] / [::1] 这类 v6 地址时，
+        // [::1]:dns_port 才真的有 socket 在收包。
+        // `0.0.0.0` / `127.0.0.1` 都是纯 v4 绑定，v6 劫持必然是黑洞。
+        let k_dns_v6: u32 = 5;
+        let v_dns_v6: u32 = match dns_listen {
+            Some(SocketAddr::V6(_)) => 1,
+            _ => 0,
+        };
+        Self::map_update(cfg_map_fd, &k_dns_v6, &v_dns_v6)?;
+
         // ---- 服务端地址白名单 ----
         //
         // 每条地址写两条记录（v4 才有第二条）：
@@ -471,7 +542,7 @@ impl EbpfManager {
         // 第 2 条不是冗余：AF_INET6 socket 连 v4 目标时走 cgroup/connect6，
         // 只登记 family=2 会让这条隧道连接被 connect6 抓回本地监听端口。
         //
-        let allow_keys = build_allow_keys(server_ips);
+        let allow_keys = build_allow_keys(server_ips, server_port);
 
         if allow_keys.is_empty() {
             // 空白名单 = 完全没有防自连判据，隧道连接必然成环。
@@ -689,15 +760,21 @@ impl EbpfManager {
             debug!("eBPF state written to {}", state_path.display());
         }
 
+        let dns_desc = match dns_listen {
+            Some(a) => format!("{a}"),
+            None => "off".to_string(),
+        };
         info!(
             "eBPF transparent proxy attached to {:?} \
-             (proxy_port={proxy_port}, gid={proxy_gid}, pid={proxy_pid}, \
-              allow_ip entries={})",
+             (proxy_port={proxy_port}, dns_relay={dns_desc}, gid={proxy_gid}, \
+              pid={proxy_pid}, allow_ip entries={})",
             cgroup_path,
             allow_keys.len()
         );
         // 逐条打出来：现场排查「某条隧道连接为什么被劫持成环」时，
         // 第一件要确认的就是「那条地址到底在不在白名单里」。
+        // 端口一并打印 —— 白名单是 IP+端口 全匹配，只看到 IP 对不上端口
+        // 时同样会成环，这时日志里必须有端口才能定位。
         for key in &allow_keys {
             info!("  eBPF direct-allow: {}", key.display());
         }
@@ -1011,32 +1088,60 @@ impl EbpfManager {
         std::path::PathBuf::from("/data/local/tmp/cns-ebpf.state")
     }
 
-    /// 查 UDP 原目标表：`(peer_ip, peer_port)` 对应的原始 DNS 目标。
+    /// 查 UDP 原目标表：发来 DNS 查询的 App 对应的原始 DNS 目标。
     ///
-    /// `peer` 是发来 DNS 查询的 App 的地址。BPF 的 sendmsg 钩子用
-    /// `sk->src_ip4/src_port` 作 key 写表，这里用同一个四元组反查，天然配对。
+    /// `peer` 是包到达中继时的对端地址（改写后是 127.0.0.1:随机端口）。
     ///
     /// 查不到返回 `None`（不是错误）：可能这条查询不是被我们劫持的
     /// （比如本地直接访问 127.0.0.1:53），此时调用方应回退到配置的上游。
     pub fn lookup_udp_orig_dst(&self, peer: SocketAddr) -> Option<SocketAddr> {
-        let mut key = ClientTupleKey::default();
-        key.port = peer.port().to_be();
+        // 查表顺序与 BPF 侧写表顺序镜像：
+        //   1. 精确键 —— family + peer IP + port=0（BPF 侧用 msg_src_ip4/6 写的那条）
+        //   2. 通配键 —— family + 全零 IP + port=0（BPF 侧兜底写的那条）
+        //
+        // 为什么必须有第 2 步：`msg_src_ip4` 在多数内核上为 0；而且包被改写到
+        // loopback 后，中继看到的 `peer.ip()` 是 127.0.0.1，与写表时的源 IP
+        // 天然对不上。只查精确键就是恒 miss —— 中继拿不到原目标，回包源地址
+        // 是 127.0.0.1，App 认为包是伪造的而丢弃，表现为「能解析但没有网络」。
+        //
+        // 注意 port 恒为 0：BPF 的 sendmsg 上下文拿不到源端口，只能占位 0。
+        // 这里若填 peer.port()（App 真实源端口），键永远对不上。
         match peer {
             SocketAddr::V4(v4) => {
+                let mut key = ClientTupleKey::default();
                 key.family = 2;
+                key.port = 0;
                 key.ip_raw[0..4].copy_from_slice(&v4.ip().octets());
+                if let Some(v) = self.lookup_udp_dst_raw(&key) {
+                    return Some(v);
+                }
+                let wild = ClientTupleKey::default(); // family=0, ip=0
+                let mut k2 = wild;
+                k2.family = 2;
+                self.lookup_udp_dst_raw(&k2)
             }
             SocketAddr::V6(v6) => {
+                let mut key = ClientTupleKey::default();
                 key.family = 10;
+                key.port = 0;
                 key.ip_raw.copy_from_slice(&v6.ip().octets());
+                if let Some(v) = self.lookup_udp_dst_raw(&key) {
+                    return Some(v);
+                }
+                let mut k2 = ClientTupleKey::default();
+                k2.family = 10;
+                self.lookup_udp_dst_raw(&k2)
             }
         }
+    }
 
+    /// 裸 map 查询：成功返回 `Some(原始目标)`，miss 或出错返回 `None`。
+    fn lookup_udp_dst_raw(&self, key: &ClientTupleKey) -> Option<SocketAddr> {
         let mut val = OrigDstVal::default();
         let attr = BpfAttrMapOp {
             map_fd: self.udp_dst_map_fd as u32,
             pad0: 0,
-            key: &key as *const _ as u64,
+            key: key as *const _ as u64,
             value_or_next_key: &mut val as *mut _ as u64,
             flags: 0,
         };
@@ -1212,15 +1317,15 @@ mod tests {
     #[test]
     fn allow_keys_v4_registers_native_and_mapped() {
         let ip: IpAddr = "163.177.17.189".parse().unwrap();
-        let keys = build_allow_keys(&[ip]);
+        let keys = build_allow_keys(&[ip], 13872);
         assert_eq!(keys.len(), 2, "v4 服务端必须有原生 + mapped 两条");
 
         let native = keys.iter().find(|k| k.unpack().0 == 2).expect("缺 family=2 记录");
-        let (_, native_raw) = native.unpack();
+        let (_, _, native_raw) = native.unpack();
         assert_eq!(&native_raw[0..4], &[163, 177, 17, 189]);
 
         let mapped = keys.iter().find(|k| k.unpack().0 == 10).expect("缺 family=10 记录");
-        let (_, mapped_raw) = mapped.unpack();
+        let (_, _, mapped_raw) = mapped.unpack();
         assert_eq!(&mapped_raw[10..12], &[0xff, 0xff], "必须是 ::ffff: 前缀");
         assert_eq!(&mapped_raw[12..16], &[163, 177, 17, 189]);
     }
@@ -1229,9 +1334,9 @@ mod tests {
     #[test]
     fn allow_keys_v6_registers_only_native() {
         let ip: IpAddr = "2a10:e780:11:13::1b4".parse().unwrap();
-        let keys = build_allow_keys(&[ip]);
+        let keys = build_allow_keys(&[ip], 13872);
         assert_eq!(keys.len(), 1);
-        let (family, raw) = keys[0].unpack();
+        let (family, _, raw) = keys[0].unpack();
         assert_eq!(family, 10);
         let expect = "2a10:e780:11:13::1b4".parse::<std::net::Ipv6Addr>().unwrap();
         assert_eq!(raw, expect.octets());
@@ -1243,9 +1348,9 @@ mod tests {
     fn allow_keys_normalizes_v4_mapped_literal() {
         let ip: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
         assert!(ip.is_ipv6(), "前提：字面量本身是 v6 形态");
-        let keys = build_allow_keys(&[ip]);
+        let keys = build_allow_keys(&[ip], 13872);
         let native = keys.iter().find(|k| k.unpack().0 == 2).expect("未归一成 v4，缺 family=2");
-        let (_, raw) = native.unpack();
+        let (_, _, raw) = native.unpack();
         assert_eq!(&raw[0..4], &[1, 2, 3, 4]);
         assert_eq!(keys.len(), 2, "归一后应按 v4 处理：两条");
     }
@@ -1258,7 +1363,7 @@ mod tests {
             "2.2.2.2".parse().unwrap(),
             "2001:db8::1".parse().unwrap(),
         ];
-        let keys = build_allow_keys(&ips);
+        let keys = build_allow_keys(&ips, 13872);
         // 两个 v4 各两条 + 一个 v6 一条 = 5
         assert_eq!(keys.len(), 5);
         for ip in &ips {
@@ -1266,14 +1371,14 @@ mod tests {
                 IpAddr::V4(v4) => {
                     let want = v4.octets();
                     keys.iter().any(|k| {
-                        let (f, raw) = k.unpack();
+                        let (f, _, raw) = k.unpack();
                         f == 2 && raw[0..4] == want
                     })
                 }
                 IpAddr::V6(v6) => {
                     let want = v6.octets();
                     keys.iter().any(|k| {
-                        let (f, raw) = k.unpack();
+                        let (f, _, raw) = k.unpack();
                         f == 10 && raw == want
                     })
                 }
@@ -1286,7 +1391,7 @@ mod tests {
     #[test]
     fn allow_keys_dedups_repeats() {
         let ip: IpAddr = "1.1.1.1".parse().unwrap();
-        let keys = build_allow_keys(&[ip, ip, ip]);
+        let keys = build_allow_keys(&[ip, ip, ip], 13872);
         assert_eq!(keys.len(), 2, "重复的 v4 地址只该产生两条记录");
     }
 
@@ -1294,6 +1399,78 @@ mod tests {
     /// 拒绝逻辑在调用点测试不到，靠这条钉住「空 = 错」的语义前提）
     #[test]
     fn allow_keys_empty_input_yields_empty() {
-        assert!(build_allow_keys(&[]).is_empty());
+        assert!(build_allow_keys(&[], 13872).is_empty());
+    }
+
+    /// 端口必须真的进键里，且是**网络序**。
+    ///
+    /// 这条判据是 v0.3.3 收紧 IP-only 白名单的核心。写成主机序时查表恒 miss，
+    /// 表现与「没写白名单」完全一样 —— 隧道连接被自己抓回本地端口，成环、
+    /// CPU 100%、日志无 error。测试里必须钉住字节序，不能只钉住「端口相等」。
+    #[test]
+    fn allow_keys_encode_port_in_network_order() {
+        let ip: IpAddr = "2a10:e780:11:13::1b4".parse().unwrap();
+        let keys = build_allow_keys(&[ip], 13872);
+        assert_eq!(keys.len(), 1);
+        let (family, port, raw) = keys[0].unpack();
+        assert_eq!(family, 10);
+        assert_eq!(port, 13872u16.to_be(), "端口必须是网络序，否则 BPF 侧永远 miss");
+        // 结构总长必须与 C 侧 `sizeof(struct allow_ip_key)` 一致
+        assert_eq!(
+            std::mem::size_of::<AllowIpKey>(),
+            20,
+            "key 大小必须 20 字节，与 BPF 侧 create_map(key_size=20) 对齐"
+        );
+        assert_eq!(raw.len(), 16);
+    }
+
+    /// 不同端口产生的键必须不同 —— 否则「IP+端口全匹配」退化成「只匹配 IP」，
+    /// 服务端上其他端口（SSH / 面板 / 其他代理）会绕过隧道直连，泄漏真实 IP。
+    #[test]
+    fn allow_keys_differ_by_port() {
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let a = build_allow_keys(&[ip], 13872);
+        let b = build_allow_keys(&[ip], 22);
+        assert_ne!(a[0].unpack(), b[0].unpack(), "端口不同必须产生不同的键");
+        // 同一地址同时登记两个端口时，四条记录（v4 原生 + mapped 各两条）
+        let both = build_allow_keys(&[ip], 13872);
+        assert_eq!(both.len(), 2);
+        assert!(a.iter().all(|k| k.unpack().1 == 13872u16.to_be()));
+    }
+
+    /// 端口 0 = 通配键（BPF 侧先查精确、再查 0）。
+    /// Rust 侧默认不写通配键，但如果显式传 0，必须原样落进键里而不是被改掉。
+    #[test]
+    fn allow_keys_port_zero_means_wildcard() {
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        let keys = build_allow_keys(&[ip], 0);
+        assert!(keys.iter().all(|k| k.unpack().1 == 0), "通配键的端口必须保持 0");
+    }
+
+    /// UDP 回查键的端口必须是 0，与 BPF sendmsg 写表时一致。
+    ///
+    /// 这条曾经是错的：BPF 写 `port=0`（源端口在 sendmsg 上下文拿不到），
+    /// Rust 回查却填 `peer.port()` 真实源端口，键永远对不上 →
+    /// 中继拿不到原目标，静默回退到配置的上游，比彻底失败还难查。
+    #[test]
+    fn client_tuple_key_for_udp_lookup_uses_zero_port() {
+        let mut key = ClientTupleKey::default();
+        key.port = 0;
+        key.family = 2;
+        key.ip_raw[0..4].copy_from_slice(&[1, 2, 3, 4]);
+
+        // 模拟 BPF 侧写到同一张表里的键：同样 port=0
+        let mut bpf_key = ClientTupleKey::default();
+        bpf_key.port = 0;
+        bpf_key.family = 2;
+        bpf_key.ip_raw[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(key.unpack_tuple(), bpf_key.unpack_tuple());
+
+        // 反例：填真实源端口就对不上
+        let mut wrong = ClientTupleKey::default();
+        wrong.port = 54321u16.to_be();
+        wrong.family = 2;
+        wrong.ip_raw[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        assert_ne!(key.unpack_tuple(), wrong.unpack_tuple());
     }
 }

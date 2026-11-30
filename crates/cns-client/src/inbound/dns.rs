@@ -199,9 +199,27 @@ impl LocalDnsRelay {
         // `dns_mode=orig` 的分流语义就整个失效了。
         //
         // 查不到 map 条目（None）时保持调用方给的 orig_dst，不做额外猜测。
+        //
+        // miss 必须打日志：这条路径曾是静默的，于是「BPF 写 port=0、
+        // Rust 查真实源端口」这种键错位故障表现为「解析能用但走错上游」——
+        // 没有任何错误，只是 dns_mode=orig 的分流语义整个失效。
+        // 现在 miss 会在 info 级别留下一行，第一眼就能看出「钩子没生效/键没对上」。
         let orig_dst = match self.ebpf.as_ref().and_then(|m| m.lookup_udp_orig_dst(peer)) {
-            Some(real) => real,
-            None => orig_dst,
+            Some(real) => {
+                debug!("DNS orig_dst from udp_dst_map: {peer} -> {real}");
+                real
+            }
+            None => {
+                if self.ebpf.is_some() {
+                    // 每包一行 info 会刷屏（一台手机每秒几十条 DNS），
+                    // 用 debug 级别，排查时把 RUST_LOG 调到 debug 即可。
+                    debug!(
+                        "DNS udp_dst_map miss for peer {peer}; falling back to {orig_dst} \
+                         (若持续出现，说明 sendmsg 钩子没命中或键不一致)"
+                    );
+                }
+                orig_dst
+            }
         };
 
         // 1. AAAA 拦截（可关闭：IPv6-only / 双栈可用网络必须关）

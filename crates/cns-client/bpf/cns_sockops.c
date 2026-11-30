@@ -44,12 +44,21 @@ struct client_tuple_key {
 };
 
 // Config map:
-// key 0 -> proxy_port    (__u32)
+// key 0 -> proxy_port    (__u32)  TCP 透明代理监听端口（connect4/6 的改写目标）
 // key 1 -> proxy_gid     (__u32)
-// key 2 -> server_port   (__u32)
+// key 2 -> server_port   (__u32) 已废弃，无读者
 // key 3 -> proxy_pid     (__u32)
+// key 4 -> dns_port      (__u32) 本地 DNS 中继的 UDP 监听端口
+// key 5 -> dns_v6_on     (__u32) 中继是否监听 IPv6（1 是 / 0 否）
 //
-// key 4..15 预留（ARRAY 大小必须与 Rust 侧 `create_map(..., 16, ...)` 一致，
+// ⚠️ key 0 与 key 4 **不能混用**。这里踩过一次致命坑：
+//   TCP 透明代理监听的是 tproxy_port（7750，只有 TCP），
+//   DNS 中继监听的是 dns_listen（7753，UDP）。
+//   sendmsg 钩子若读 key 0 当改写目标，所有 App 的 DNS 包会被送到
+//   `127.0.0.1:7750` —— 那里没有 UDP 监听，包直接进黑洞。
+//   表现是「DNS 全挂 → 全设备无网」，而日志里一行 error 都没有。
+//
+// key 6..15 预留（ARRAY 大小必须与 Rust 侧 `create_map(..., 16, ...)` 一致，
 // 否则 BPF verifier 会以「map 大小不匹配」拒绝加载）。
 //
 // ⚠️ 这里**没有**服务端 IP 槽位。服务端地址是多值的（一个域名可以解析出十几个
@@ -63,23 +72,26 @@ struct {
     __type(value, __u32);
 } cns_config_map SEC(".maps");
 
-// 「直连放行」IP 白名单。
+// 「直连放行」IP+端口 白名单。
 //
-// 语义：命中 = 该目标 IP 完全绕过隧道，直接走系统网络栈。
-// 当前只有一类成员 —— 服务端自身的全部解析地址（由 Rust 侧在 attach 前灌入）。
+// 语义：命中 = 该目标 (IP, 端口) 完全绕过隧道，直接走系统网络栈。
+// 当前成员只有一类 —— 服务端自身的全部解析地址 + 服务端端口（13872）。
 //
-// key 只含 family + 地址、**不含端口**，因此同一张表被 connect4 / connect6 共用，
-// 且 v4 / v6 判据完全同构，不存在「某一族漏放行」的分支。
+// v0.3.3 收紧：从「只匹配 IP」改为「IP + 端口全匹配」。
 //
-// v4 服务端会写两条：family=2 的原生地址，以及 family=10 的 `::ffff:a.b.c.d`。
-// 后者不是冗余 —— AF_INET6 socket 连 v4-mapped 地址时走的是 cgroup/connect6，
-// 没有这一条，双栈 App 连服务端同样会被劫持成环。
+// 为什么加端口：只匹配 IP 时，任何发往服务端 IP 上**任意端口**的连接都直连。
+// 免流场景下这是泄漏面 —— 用户在同一个 VPS 上还跑着别的服务（面板、SSH、
+// 其他代理口）时，那些连接会以真实 IP 直连出去，而用户以为全部走了隧道。
+// 收紧后只有 `[server_ip]:server_port` 这一条豁免，其余一律进隧道。
 //
-// 为什么用 LRU_HASH 而不是 ARRAY：成员数量取决于 DNS 应答，运行期才知道；
-// 上限 256 远远够用（一个域名的 A+AAAA 通常不超过 16 条），LRU 保证不会溢出。
+// 为什么不会成环：cns-client 自己访问服务端端口时命中白名单直连；
+// 它的其他出站流量由 GID 3004 判据兜底放行。两条判据独立，任一生效即可。
+//
+// key 布局：family(2) + port(2) + ip[16] = 20 字节，无 padding。
+// 必须与 Rust 侧 `AllowIpKey` 逐字节一致，差一字节就是查表恒 miss。
 struct allow_ip_key {
-    __u16 family; // AF_INET = 2, AF_INET6 = 10
-    __u16 _pad;
+    __u16 family;  // AF_INET = 2, AF_INET6 = 10
+    __u16 port;    // network order；0 表示「该 IP 的任意端口」
     union {
         __u32 ip4;    // network order，仅在 family == 2 时有意义
         __u32 ip6[4]; // network order，仅在 family == 10 时有意义
@@ -93,24 +105,40 @@ struct {
     __type(value, __u8);
 } allow_ip_map SEC(".maps");
 
-// 单条地址查表。存在即为放行（value 内容不参与判断）。
+// 单条 (IP, 端口) 查表。存在即为放行（value 内容不参与判断）。
+//
+// `port` / `user_port` 都是**网络序**，两侧同为 `__be16`，直接比较即可，
+// 不做 htons 转换 —— 多转一次就是永远 miss。
+//
+// 先查精确 (IP, port)，再查通配 (IP, 0)。通配是为「服务端同一 IP 上有多个
+// 入口端口」预留的逃生门（Rust 侧显式写 port=0 才生效，默认不写）。
 //
 // `always_inline` 是必需的：BPF 子程序调用会额外消耗栈帧与指令预算，
 // 而这两处判据都在 connect 热路径上。
-static __attribute__((always_inline)) inline int allow_ip4_hit(__u32 ip4) {
+static __attribute__((always_inline)) inline int allow_ip4_hit(__u32 ip4, __u16 port) {
     struct allow_ip_key k = {};
     k.family = 2;
     k.ip4 = ip4;
+    k.port = port;
+    if (bpf_map_lookup_elem(&allow_ip_map, &k) != 0) {
+        return 1;
+    }
+    k.port = 0;
     return bpf_map_lookup_elem(&allow_ip_map, &k) != 0;
 }
 
-static __attribute__((always_inline)) inline int allow_ip6_hit(__u32 *ip6) {
+static __attribute__((always_inline)) inline int allow_ip6_hit(__u32 *ip6, __u16 port) {
     struct allow_ip_key k = {};
     k.family = 10;
     k.ip6[0] = ip6[0];
     k.ip6[1] = ip6[1];
     k.ip6[2] = ip6[2];
     k.ip6[3] = ip6[3];
+    k.port = port;
+    if (bpf_map_lookup_elem(&allow_ip_map, &k) != 0) {
+        return 1;
+    }
+    k.port = 0;
     return bpf_map_lookup_elem(&allow_ip_map, &k) != 0;
 }
 
@@ -143,10 +171,14 @@ int cns_connect4(struct bpf_sock_addr *ctx) {
     // 的纯端口判据，它挡不住任何东西，反而把「任何主机上的 7750 端口」整类放行出去
     // —— 用户访问任意远端 7750 服务都会绕过隧道、暴露真实 IP。已删除。
     //
-    // 真正的自连防护是「服务端地址白名单」：只有目标 IP 是服务端自己的解析地址时
-    // 才直连，其余一律进隧道。判据见 allow_ip_map，由 Rust 侧在 attach 前灌入全部
-    // A/AAAA 记录（不是只挑一个，否则多 A 域名会有一半连接成环）。
-    if (allow_ip4_hit(ctx->user_ip4)) {
+    // v0.3.3 再收紧：从「只匹配 IP」改为「IP + 端口全匹配」。
+    // 只匹配 IP 时，服务端 IP 上的**任意端口**（面板、SSH、其他服务）都会绕过
+    // 隧道直连 —— 免流场景下这是泄漏面。现在只有 `[server_ip]:server_port` 豁免。
+    //
+    // 自连防护就是这一条：目标 IP **且**端口都命中才直连，其余一律进隧道。
+    // 判据见 allow_ip_map，由 Rust 侧在 attach 前灌入全部 A/AAAA 记录（不是只挑
+    // 一个，否则多 A 域名会有一半连接成环）。
+    if (allow_ip4_hit(ctx->user_ip4, ctx->user_port)) {
         return 1;
     }
 
@@ -212,12 +244,12 @@ int cns_connect6(struct bpf_sock_addr *ctx) {
     __u32 *pport = bpf_map_lookup_elem(&cns_config_map, &k_port);
     __u16 proxy_port = pport ? (__u16)*pport : 7750;
 
-    // 2. 服务端地址直连放行（防死循环自连）
+    // 2. 服务端 (IP, 端口) 直连放行（防死循环自连）
     //
-    // 与 connect4 完全同构：只查 IP 白名单，不做端口比较。
+    // 与 connect4 完全同构：查 IP + 端口全匹配表。
     // v4 服务端在表里同时登记了 `::ffff:a.b.c.d` 形态，所以 AF_INET6 socket
     // 连 v4 服务端时同样命中，不需要为「服务端是 v4」另开一条分支。
-    if (allow_ip6_hit(ctx->user_ip6)) {
+    if (allow_ip6_hit(ctx->user_ip6, ctx->user_port)) {
         return 1;
     }
 
@@ -334,10 +366,24 @@ struct {
 
 SEC("cgroup/udp4_sendmsg")
 int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
-    // 1. 代理端口
-    __u32 k_port = 0;
-    __u32 *pport = bpf_map_lookup_elem(&cns_config_map, &k_port);
-    __u16 proxy_port = pport ? (__u16)*pport : 7753;
+    // 1. DNS 中继端口（config key 4）
+    //
+    // ⚠️ 这里**绝不能**读 key 0。key 0 是 TCP 透明代理端口（7750，只有 TCP 监听），
+    // 而 DNS 中继监听在 dns_listen（7753，UDP）。读错槽位时所有 App 的 DNS 包会被
+    // 改写到 127.0.0.1:7750 —— 那里没有 UDP 监听，包直接进黑洞，
+    // 表现为「DNS 全挂 = 全设备无网」，且日志里一行 error 都没有。
+    //
+    // 值为 0 或读取失败 → **不劫持**，直接放行。
+    //
+    // 为什么不兜底成 7753：dns_port==0 是 Rust 侧的显式信号（`--no-dns`，
+    // 用户不希望本地中继接管 DNS）。此时劫持到任何一个端口都是错的 ——
+    // 猜对了是越权，猜错了是全设备断网。放行让系统 DNS 正常工作才是对的语义。
+    __u32 k_dns_port = 4;
+    __u32 *pdport = bpf_map_lookup_elem(&cns_config_map, &k_dns_port);
+    if (!pdport || *pdport == 0) {
+        return 1;
+    }
+    __u16 dns_port = (__u16)*pdport;
 
     // 2. 只处理 UDP/53
     if (ctx->user_port != bpf_htons(53)) {
@@ -393,19 +439,50 @@ int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
     dst.family = 2;
     dst.port = ctx->user_port;
     dst.ip4 = ctx->user_ip4;
-    bpf_map_update_elem(&udp_dst_map, &key, &dst, BPF_ANY);
 
-    // 6. 改写目标为本地中继
+    // 写两次：
+    //   1. 精确键 (msg_src_ip4, 0) —— 中继若能用同一个源 IP 反查就命中这条；
+    //   2. 通配键 (0.0.0.0, 0)    —— msg_src_ip4 在多数内核上为 0，且中继侧
+    //      看到的 peer.ip 是 127.0.0.1（目标已改写），与写表值对不上。
+    //      没有这条通配兜底，中继永远查不到原目标 —— 症状是「解析能用但
+    //      回包源地址错，App 丢弃回包」，比彻底失败更难查。
+    //
+    // 通配键的语义是「最近一次被劫持的 DNS 目标」。单 DNS 服务器场景（手机
+    // 绝大多数情况）完全等价；多 DNS 并发时会互相覆盖，但那些查询要的
+    // 目标地址本来就常是同一个，覆盖影响可忽略。
+    bpf_map_update_elem(&udp_dst_map, &key, &dst, BPF_ANY);
+    struct client_tuple_key wild = {};
+    bpf_map_update_elem(&udp_dst_map, &wild, &dst, BPF_ANY);
+
+    // 6. 改写目标为本地 DNS 中继
     ctx->user_ip4 = 0x0100007f;
-    ctx->user_port = bpf_htons(proxy_port);
+    ctx->user_port = bpf_htons(dns_port);
     return 1;
 }
 
 SEC("cgroup/udp6_sendmsg")
 int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
-    __u32 k_port = 0;
-    __u32 *pport = bpf_map_lookup_elem(&cns_config_map, &k_port);
-    __u16 proxy_port = pport ? (__u16)*pport : 7753;
+    // 同 udp4：必须读 key 4（DNS 中继端口），不能读 key 0（TCP 代理端口）。
+    __u32 k_dns_port = 4;
+    __u32 *pdport = bpf_map_lookup_elem(&cns_config_map, &k_dns_port);
+    if (!pdport || *pdport == 0) {
+        return 1;
+    }
+    __u16 dns_port = (__u16)*pdport;
+
+    // key 5：中继是否真的在 IPv6 上监听。
+    //
+    // 默认 dns_listen 是 "0.0.0.0:7753" —— **纯 IPv4 绑定**，[::1]:7753 上没有
+    // 任何 socket。此时若照旧把 v6 DNS 改写过去，包直接进黑洞，表现为
+    // 「IPv6 网络下 DNS 全挂」。而 IPv6 DNS 走直连最多是泄漏，不会断网 ——
+    // 两害相权，宁可放行也不要把包丢掉。
+    //
+    // Rust 侧据此写 1（监听 [::] 或 [::1]）或 0（监听 0.0.0.0 / 127.0.0.1）。
+    __u32 k_dns_v6 = 5;
+    __u32 *pv6 = bpf_map_lookup_elem(&cns_config_map, &k_dns_v6);
+    if (!pv6 || *pv6 == 0) {
+        return 1;
+    }
 
     if (ctx->user_port != bpf_htons(53)) {
         return 1;
@@ -434,14 +511,6 @@ int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
     }
 
     // 同 udp4：不碰 ctx->sk（verifier 会拒），用 msg_src_ip6 + port=0。
-    struct client_tuple_key key = {};
-    key.family = 10;
-    key.port = 0;
-    key.ip6[0] = ctx->msg_src_ip6[0];
-    key.ip6[1] = ctx->msg_src_ip6[1];
-    key.ip6[2] = ctx->msg_src_ip6[2];
-    key.ip6[3] = ctx->msg_src_ip6[3];
-
     struct orig_dst_val dst = {};
     dst.family = 10;
     dst.port = ctx->user_port;
@@ -449,13 +518,26 @@ int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
     dst.ip6[1] = ctx->user_ip6[1];
     dst.ip6[2] = ctx->user_ip6[2];
     dst.ip6[3] = ctx->user_ip6[3];
+
+    struct client_tuple_key key = {};
+    key.family = 10;
+    key.port = 0;
+    key.ip6[0] = ctx->msg_src_ip6[0];
+    key.ip6[1] = ctx->msg_src_ip6[1];
+    key.ip6[2] = ctx->msg_src_ip6[2];
+    key.ip6[3] = ctx->msg_src_ip6[3];
     bpf_map_update_elem(&udp_dst_map, &key, &dst, BPF_ANY);
+
+    // 通配键 (family=10, 全零) 兜底，理由同 udp4。
+    struct client_tuple_key wild6 = {};
+    wild6.family = 10;
+    bpf_map_update_elem(&udp_dst_map, &wild6, &dst, BPF_ANY);
 
     ctx->user_ip6[0] = 0;
     ctx->user_ip6[1] = 0;
     ctx->user_ip6[2] = 0;
     ctx->user_ip6[3] = bpf_htonl(1);
-    ctx->user_port = bpf_htons(proxy_port);
+    ctx->user_port = bpf_htons(dns_port);
     return 1;
 }
 
