@@ -17,6 +17,8 @@ const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 const BPF_PROG_LOAD: libc::c_int = 5;
 const BPF_PROG_ATTACH: libc::c_int = 8;
 const BPF_PROG_DETACH: libc::c_int = 9;
+/// 查询某个 cgroup + attach_type 上真正挂着的程序列表（`bpf_attr.prog_query`）。
+const BPF_PROG_QUERY: libc::c_int = 16;
 /// 通过 fd 读程序元信息（含内核分配的 prog id）。用于把「我挂了哪些程序」
 /// 写成可核对的状态，供模块脚本判断劫持是否真的生效。
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
@@ -118,6 +120,26 @@ struct BpfAttrAttach {
     attach_bpf_fd: u32,
     attach_type: u32,
     attach_flags: u32,
+}
+
+/// `bpf_attr.prog_query`（内核 6.1 uapi）。
+///
+/// 布局必须逐字段对齐：
+///   __u32 target_fd; __u32 attach_type; __u32 query_flags; __u32 attach_flags;
+///   __aligned_u64 prog_ids; __aligned_u64 prog_cnt;
+///
+/// 两个指针字段是 **u64**（不是 u32），把 prog_cnt 写成 u32 会让内核把
+/// 相邻字节当成指针高位，结果是 EFAULT 或读到垃圾 —— 之前用 python 手搓
+/// 这段时就踩过，返回的 count 恒为入参初值。
+#[repr(C)]
+#[derive(Default)]
+struct BpfAttrProgQuery {
+    target_fd: u32,
+    attach_type: u32,
+    query_flags: u32,
+    attach_flags: u32,
+    prog_ids: u64,
+    prog_cnt: u64,
 }
 
 #[repr(C)]
@@ -758,19 +780,29 @@ impl EbpfManager {
         // 这张表只在 attach 时写一次，那一刻计数器必然全 0（还没流量）。
         // 写进去只会让人误读成「钩子一次都没被调用」——比没有更糟。
         // 实时值走定期日志（`ebpf udp4: calls=...` 那行），脚本从 client.log 取。
-        for (label, fd) in [
-            ("connect4", prog_c4),
-            ("connect6", prog_c6),
-            ("sock_ops", prog_so),
-            ("udp4_send", prog_udp4_send),
-            ("udp6_send", prog_udp6_send),
+        // 只有**真的挂在内核上**的程序才写 id。
+        //
+        // 之前这里无条件写 read_prog_id(fd) —— 那是「程序对象存在」的证据，
+        // 不是「已经 attach 到 cgroup」的证据。后果是状态文件写着
+        // udp4_send=324、模块脚本据此报告「UDP/53 已挂载」，而内核里
+        // BPF_PROG_QUERY 查出来是空的，DNS 一个包都不进程序。
+        // 现在改成以内核查询结果为准：查不到就写 `missing`，脚本一眼能看出来。
+        for (atype, label) in [
+            (BPF_CGROUP_INET4_CONNECT, "connect4"),
+            (BPF_CGROUP_INET6_CONNECT, "connect6"),
+            (BPF_CGROUP_SOCK_OPS, "sock_ops"),
+            (BPF_CGROUP_UDP4_SENDMSG, "udp4_send"),
+            (BPF_CGROUP_UDP6_SENDMSG, "udp6_send"),
         ] {
-            match Self::read_prog_id(fd) {
-                Ok(id) => state.push_str(&format!("{label}={id}\n")),
-                Err(e) => {
-                    // 读不到 id 不影响劫持本身，但要留痕：脚本会据此降级为「无法核对」
-                    warn!("failed to read prog id for {label}: {e}");
-                    state.push_str(&format!("{label}=?\n"));
+            let real = Self::query_attached_progs(cgroup_fd, atype).unwrap_or_default();
+            match real.first() {
+                Some(&id) => state.push_str(&format!("{label}={id}\n")),
+                None => {
+                    warn!(
+                        "state: {label} (attach_type={atype}) not present in cgroup — \
+                         writing 'missing' so the module script reports it honestly"
+                    );
+                    state.push_str(&format!("{label}=missing\n"));
                 }
             }
         }
@@ -1300,9 +1332,64 @@ impl EbpfManager {
             )
         };
         if ret != 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            warn!(
+                "BPF_PROG_ATTACH FAILED: target_fd={target_fd} prog_fd={prog_fd}                  attach_type={attach_type} flags={BPF_F_ALLOW_MULTI} -> {e}"
+            );
+            return Err(e);
         }
-        Ok(())
+        // 返回值 0 只代表「内核接受了这个请求」，**不代表真的挂上了**。
+        // 这里立刻回查一次，把「假成功」当场抓出来 —— 否则会像之前那样：
+        // 日志显示 attach 成功、状态文件写了 prog id、检测脚本显示已挂载，
+        // 但内核 cgroup 上什么都没有，UDP/53 一个包都不进程序。
+        //
+        // ⚠️ 比对的必须是 **prog id**，不是 fd：内核的 prog_query 返回的是 id，
+        // 而 fd 是进程内句柄，两者数值上通常完全不同。用 fd 去比会永远不匹配，
+        // 于是每次 attach 都误报「假成功」—— 那反而会盖住真正的问题。
+        let want_id = Self::read_prog_id(prog_fd).ok();
+        match (Self::query_attached_progs(target_fd, attach_type), want_id) {
+            (Some(ids), Some(want)) if ids.contains(&want) => Ok(()),
+            (Some(ids), Some(want)) => {
+                warn!(
+                    "attach_type={attach_type}: prog id={want} NOT present in cgroup after \
+                     BPF_PROG_ATTACH returned 0 (kernel lists {ids:?}) —— 钩子不会生效"
+                );
+                Err(io::Error::other(format!(
+                    "attach_type {attach_type} did not take effect (prog id {want} missing)"
+                )))
+            }
+            // 拿不到 id 或查询不支持：无法判断，按成功处理，不阻塞启动
+            _ => Ok(()),
+        }
+    }
+
+    /// 回查某个 cgroup + attach_type 上真正挂着的程序 id 列表。
+    ///
+    /// `None` = 查询本身失败（老内核 / 缺权限），此时不做判断，避免误报。
+    fn query_attached_progs(target_fd: RawFd, attach_type: u32) -> Option<Vec<u32>> {
+        const MAX: usize = 64;
+        let mut ids = [0u32; MAX];
+        let mut cnt: u32 = MAX as u32;
+        let mut attr: BpfAttrProgQuery = unsafe { std::mem::zeroed() };
+        attr.target_fd = target_fd as u32;
+        attr.attach_type = attach_type;
+        attr.query_flags = 0;
+        attr.attach_flags = 0;
+        attr.prog_ids = ids.as_mut_ptr() as u64;
+        attr.prog_cnt = &mut cnt as *mut u32 as u64;
+        let ret = unsafe {
+            libc::syscall(
+                SYS_BPF,
+                BPF_PROG_QUERY,
+                &attr as *const _ as *const libc::c_void,
+                std::mem::size_of::<BpfAttrProgQuery>(),
+            )
+        };
+        if ret != 0 {
+            return None;
+        }
+        let n = (cnt as usize).min(MAX);
+        Some(ids[..n].iter().copied().filter(|&x| x != 0).collect())
     }
 
     fn detach_prog(target_fd: RawFd, prog_fd: RawFd, attach_type: u32) -> io::Result<()> {

@@ -67,13 +67,19 @@ impl CnsClientTunnel {
         //   b) 拨通了但握手被服务端拒
         //   c) 握手成功、数据泵中途被打断
         // 三者修法完全不同，所以拨号 / 握手 / 泵三个阶段各留一条。
+        //
+        // 日志合并原则：`dial` 与 `ready` 必须能对上同一个 target。
+        // 之前两者用不同 tag 各自限流，结果日志里出现
+        //   dial ... -> 43.163.180.168:443
+        //   ready 129.226.103.149:80
+        // 看起来像「拨号目标和实际建立的目标不一致」这种严重 bug，
+        // 实际上只是两条不同连接的日志被限流各自保留了一条 —— 白白浪费一轮排查。
+        // 现在只打一条，把「开始/结果」写在同一行里。
         let started = Instant::now();
-        info_throttled("tcp-tunnel-dial", 1000, || {
-            format!(
-                "TCP tunnel dial {} -> {target_host} (tfo={}, mtu={}, mode={})",
-                config.cns_server, config.enable_tfo, config.tun_mtu, config.outbound_mode
-            )
-        });
+        let dial_desc = format!(
+            "{} -> {target_host} (tfo={}, mtu={}, mode={})",
+            config.cns_server, config.enable_tfo, config.tun_mtu, config.outbound_mode
+        );
 
         let mut server_stream =
             connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu)
@@ -160,7 +166,7 @@ impl CnsClientTunnel {
         }
         info_throttled("tcp-tunnel-ready", 1000, || {
             format!(
-                "TCP tunnel ready {target_host} in {:?} (sticky={}B)",
+                "TCP tunnel ready in {:?} (sticky={}B): {dial_desc}",
                 started.elapsed(),
                 sticky.len()
             )

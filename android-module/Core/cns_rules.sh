@@ -878,6 +878,15 @@ ebpf_hijack_ready() {
         _id=$(ebpf_state_get "$_k")
         [ -z "$_id" ] && continue
         [ "$_id" = "?" ] && continue
+        # `missing` 是客户端**回查内核后**写的真实结论：attach 系统调用返回 0，
+        # 但 cgroup 上查不到该程序。这种「假成功」必须与「不知道」区分开 ——
+        # 之前正是它让检测脚本报告「UDP/53 已挂载」，而实际一个包都进不来。
+        if [ "$_id" = "missing" ]; then
+            # 计入 _want 但永不计入 _hits → 最终必然落到 partial/missing，
+            # 不会被误判成 ready
+            _want=$((_want + 1))
+            continue
+        fi
         _want=$((_want + 1))
         # 不能用 `\b`：Android 的 toybox grep 不支持词边界，会报
         # 「trailing backslash」并且 grep 失败 → 判据恒为 missing。
@@ -923,9 +932,24 @@ status_check() {
         _soid=$(ebpf_state_get sock_ops)
         _u4s=$(ebpf_state_get udp4_send)
         _u6s=$(ebpf_state_get udp6_send)
+        # UDP 钩子可能单独失效（attach 返回 0 但内核里没有）—— 单独判，
+        # 不要因为 TCP 好了就说「都已挂载」。
+        _udp_state="ok"
+        for _k in udp4_send udp6_send; do
+            _v=$(ebpf_state_get "$_k")
+            if [ "$_v" = "missing" ] || [ -z "$_v" ] || [ "$_v" = "?" ]; then
+                _udp_state="bad"
+            fi
+        done
+
         case "$_hijack" in
             ready)
-                echo "● 劫持  : ✓ TCP 3 个 + UDP/53 sendmsg 2 个钩子均已挂载"
+                if [ "$_udp_state" = "ok" ]; then
+                    echo "● 劫持  : ✓ TCP 3 个 + UDP/53 sendmsg 2 个钩子均已挂载"
+                else
+                    echo "● 劫持  : ⚠ TCP 3 个已挂载，但 UDP/53 sendmsg 未生效"
+                    echo "           → DNS 不会被劫持（系统 DNS 直连，免流与分流失效）"
+                fi
                 echo "            prog id: ${_c4id:-?} / ${_c6id:-?} / ${_soid:-?}"
                 _cg=$(ebpf_state_get cgroup)
                 [ -n "$_cg" ] && echo "            cgroup : $_cg"
