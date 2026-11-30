@@ -5,6 +5,7 @@ use cns_client::inbound::{
     apply_process_gid, get_original_dst_with_ebpf, register_associate, LocalDnsRelay,
     Socks5Command, Socks5Handshake, UdpAssociates, UdpRelay,
 };
+use cns_client::logutil::info_throttled;
 use cns_client::outbound::CnsClientTunnel;
 use cns_core::crypto::CuteBiCipher;
 use cns_core::transport::{create_tcp_listener, tune_tcp_stream, BufferPool, ListenOptions};
@@ -155,6 +156,25 @@ async fn main() -> anyhow::Result<()> {
         config.enable_tfo,
         if args.no_dns { "off" } else { "on" },
         dns_listen
+    );
+
+    // 启动时把决定行为的关键配置一次性打全。
+    //
+    // 为什么值得占几行：现场排查时最耗时的就是「确认真机上跑的到底是哪套参数」——
+    // modes/*.json 与 config.ini 都会覆盖，模块脚本还会再传一遍 CLI 参数。
+    // 不知道实际生效值时，任何判断都是猜。
+    info!(
+        "effective config: tproxy={}, dns_listen={}, socks5={}, gid={}, \
+         dns_mode={}, dns_upstream={:?}, block_ipv6={}, udp_tunnel={}, outbound_mode={}",
+        config.tproxy_listen,
+        dns_listen,
+        config.socks5_listen,
+        config.gid.map(|g| g.to_string()).unwrap_or_else(|| "-".into()),
+        config.dns_mode,
+        config.dns_upstream,
+        config.block_ipv6,
+        config.enable_udp_tunnel,
+        config.outbound_mode,
     );
 
     // ---- 1. 先把所有监听 socket 建好，之后才改 GID ----
@@ -392,6 +412,9 @@ async fn main() -> anyhow::Result<()> {
         )));
     }
 
+    // DNS 中继实例必须在外面拿到：stats_interval 汇总要读它的计数器。
+    // 只把 Arc 复制一份进任务，另一个留着供统计使用（内部都是原子量，无锁）。
+    let mut dns_relay_handle: Option<Arc<LocalDnsRelay>> = None;
     if let Some(sock) = dns_listener {
         let cfg = Arc::clone(&config);
         let cph = Arc::clone(&cipher);
@@ -399,10 +422,11 @@ async fn main() -> anyhow::Result<()> {
         // 把 eBPF 管理器交给 DNS 中继：
         //   * 入向：从 udp_dst_map 取回 App 原本想查的 DNS 服务器
         //     （sendmsg 钩子已把目标改写成本机，原始目标只在内核 map 里）；
-        //   * 出向：用普通 send_to 回包，源地址由 recvmsg 钩子在 App 侧改写回来。
+        //   * 出向：raw socket 自造 IP/UDP 头，源地址写成原 DNS 服务器。
         let ebpf_for_dns = Arc::clone(&ebpf_mgr);
+        let relay = LocalDnsRelay::with_ebpf(cfg, cph, Some(ebpf_for_dns));
+        dns_relay_handle = Some(Arc::clone(&relay));
         handles.push(tokio::spawn(async move {
-            let relay = LocalDnsRelay::with_ebpf(cfg, cph, Some(ebpf_for_dns));
             info!("local DNS relay up on {addr}");
             if let Err(e) = relay.run_loop_with_socket(Arc::new(sock)).await {
                 warn!("Local DNS Relay error: {e}");
@@ -415,21 +439,56 @@ async fn main() -> anyhow::Result<()> {
         let st = Arc::clone(&stats);
         let cfg = Arc::clone(&config);
         let shutdown = Arc::clone(&shutdown);
+        let dns_relay_handle = dns_relay_handle.clone();
         handles.push(tokio::spawn(async move {
             let every = Duration::from_secs(args.stats_interval.max(5));
             loop {
                 if tokio::time::timeout(every, shutdown.notified()).await.is_ok() {
                     return;
                 }
-                info!(
-                    "stats socks_tcp={} socks_udp={} tproxy={} rejected={} active={} server={}",
-                    st.socks_tcp.load(Ordering::Relaxed),
-                    st.socks_udp.load(Ordering::Relaxed),
-                    st.tproxy_tcp.load(Ordering::Relaxed),
-                    st.rejected.load(Ordering::Relaxed),
-                    st.active.load(Ordering::Relaxed),
-                    cfg.cns_server
-                );
+                // 每轮把两套计数器一起摊开。
+                //
+                // 这几个数字直接指向「链路断在哪一段」，不用再靠猜：
+                //   socks_tcp=0 且 tproxy=0 且 dns_rx=0  → 钩子没劫持到任何流量
+                //   dns_rx>0 但 dns_fail 同步涨            → 中继收到包但出站/回包失败
+                //   dns_rx=0 但 tproxy>0                   → 只有 TCP 被劫持，UDP/53 钩子没生效
+                //   dns_reply_raw=0 而 dns_reply_fallback>0 → App 会丢包（源地址不对）
+                match dns_relay_handle.as_ref() {
+                    Some(relay) => {
+                        let d = relay.stats_snapshot();
+                        info!(
+                            "stats socks_tcp={} socks_udp={} tproxy={} rejected={} active={} \
+                             | dns_rx={} served={} cache={} nodata={} fail={} \
+                             reply_raw={} reply_trans={} reply_fallback={} | server={}",
+                            st.socks_tcp.load(Ordering::Relaxed),
+                            st.socks_udp.load(Ordering::Relaxed),
+                            st.tproxy_tcp.load(Ordering::Relaxed),
+                            st.rejected.load(Ordering::Relaxed),
+                            st.active.load(Ordering::Relaxed),
+                            d.queries,
+                            d.served,
+                            d.cache_hits,
+                            d.nodata,
+                            d.failures,
+                            d.raw_replies,
+                            d.transparent_replies,
+                            d.fallback_replies,
+                            cfg.cns_server
+                        );
+                    }
+                    None => {
+                        info!(
+                            "stats socks_tcp={} socks_udp={} tproxy={} rejected={} active={} \
+                             | dns_relay=off | server={}",
+                            st.socks_tcp.load(Ordering::Relaxed),
+                            st.socks_udp.load(Ordering::Relaxed),
+                            st.tproxy_tcp.load(Ordering::Relaxed),
+                            st.rejected.load(Ordering::Relaxed),
+                            st.active.load(Ordering::Relaxed),
+                            cfg.cns_server
+                        );
+                    }
+                }
             }
         }));
     }
@@ -681,6 +740,14 @@ async fn run_tproxy_listener(
                     let _guard = ActiveGuard(Arc::clone(&session_rt.stats));
                     match get_original_dst_with_ebpf(&stream, listen_port, Some(&session_ebpf)) {
                         Ok(target_addr) => {
+                            // ⑨ TCP 透明代理收到连接 = connect4/6 钩子确实劫持到了。
+                            // 没有这一行时，「HTTP/HTTPS 全 000」无法区分是钩子没
+                            // 劫持（连接根本没来）还是劫持了但出站失败。
+                            info_throttled(
+                                "tproxy-accept",
+                                1000,
+                                || format!("tproxy accept {peer_addr} -> {target_addr}"),
+                            );
                             session_rt.stats.tproxy_tcp.fetch_add(1, Ordering::Relaxed);
 
                             // 预读首包并嗅探真实域名（TLS SNI 或 HTTP Host），解决 CDN 节点漂移与多域名 IP 冲突
@@ -694,7 +761,13 @@ async fn run_tproxy_listener(
                             {
                                 Ok(buf) => buf,
                                 Err(e) => {
-                                    debug!("peek read error from [{peer_addr}]: {e}");
+                                    info_throttled(
+                                        "tproxy-peek-err",
+                                        1000,
+                                        || format!(
+                                            "tproxy peek read FAILED from {peer_addr} -> {target_addr}: {e}"
+                                        ),
+                                    );
                                     return;
                                 }
                             };
@@ -727,12 +800,22 @@ async fn run_tproxy_listener(
                             )
                             .await
                             {
-                                debug!("tproxy {logged} ended: {e}");
+                                info_throttled(
+                                    "tproxy-ended",
+                                    1000,
+                                    || format!("tproxy {logged} ended: {e}"),
+                                );
                             }
                         }
                         Err(e) => {
-                            // 环路/非劫持连接：直接拒绝，绝不转发给自己
-                            debug!("no original dst for [{peer_addr}]: {e}");
+                            // 环路/非劫持连接：直接拒绝，绝不转发给自己。
+                            // 这条以前是 debug，于是「所有 TCP 连接被拒绝」时
+                            // 日志一片空白 —— 它是 connect4/6 判据失效的唯一症状。
+                            info_throttled(
+                                "tproxy-no-origdst",
+                                1000,
+                                || format!("no original dst for {peer_addr}: {e}"),
+                            );
                         }
                     }
                 });

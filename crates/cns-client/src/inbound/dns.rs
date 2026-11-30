@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
+use crate::logutil::{info_throttled, warn_throttled};
 use tracing::{debug, trace, warn};
 
 /// 本地 DNS 中继。
@@ -40,8 +41,22 @@ pub struct LocalDnsRelay {
     stats: RelayStats,
 }
 
+/// 计数器快照，供 `stats_interval` 汇总打印（全是 Relaxed 读，无需同步）。
+pub struct RelayStatsSnapshot {
+    pub queries: u64,
+    pub served: u64,
+    pub cache_hits: u64,
+    pub nodata: u64,
+    pub failures: u64,
+    pub raw_replies: u64,
+    pub transparent_replies: u64,
+    pub fallback_replies: u64,
+}
+
 #[derive(Default)]
 struct RelayStats {
+    /// 收到多少个 DNS 查询包（第一道关卡：为 0 说明钩子没劫持到）
+    queries: AtomicU64,
     served: AtomicU64,
     cache_hits: AtomicU64,
     nodata: AtomicU64,
@@ -95,6 +110,24 @@ impl LocalDnsRelay {
     }
 
     /// 取得（必要时创建）指向某上游的复用通道
+    /// 读一份当前计数器快照。
+    ///
+    /// 为什么要暴露出来：DNS 中继是整个链路里最容易「静默失败」的一段
+    /// （包没到 / 上游挂了 / 回包源地址不对），而这些状态的唯一外部表征就是
+    /// 这几个计数器。定期汇总打出来，一眼就能判断断在哪一环。
+    pub fn stats_snapshot(&self) -> RelayStatsSnapshot {
+        RelayStatsSnapshot {
+            queries: self.stats.queries.load(Ordering::Relaxed),
+            served: self.stats.served.load(Ordering::Relaxed),
+            cache_hits: self.stats.cache_hits.load(Ordering::Relaxed),
+            nodata: self.stats.nodata.load(Ordering::Relaxed),
+            failures: self.stats.failures.load(Ordering::Relaxed),
+            raw_replies: self.stats.raw_replies.load(Ordering::Relaxed),
+            transparent_replies: self.stats.transparent_replies.load(Ordering::Relaxed),
+            fallback_replies: self.stats.fallback_replies.load(Ordering::Relaxed),
+        }
+    }
+
     fn channel(&self, upstream: SocketAddr) -> Arc<DnsChannel> {
         if let Ok(g) = self.channels.lock() {
             if let Some(ch) = g.get(&upstream) {
@@ -165,13 +198,29 @@ impl LocalDnsRelay {
                 }
             };
 
+            // ① 包到没到中继 —— 这是整条链路的第一道关卡。
+            // 没有这一行时，「DNS 全挂」无法区分是钩子没劫持（包根本没来）
+            // 还是中继收到但上游失败，两者修法完全相反。
+            //
+            // 计数器在限流器**外面**累加：限流只影响打印，不影响统计口径。
+            let total = self.stats.queries.fetch_add(1, Ordering::Relaxed) + 1;
+            info_throttled("dns-recv", 1000, || {
+                format!("DNS rx {len}B from {peer} (orig_dst hint {orig_dst}) total={total}")
+            });
+
             let query = buf[..len].to_vec();
             let relay = Arc::clone(&self);
             let sock = Arc::clone(&socket);
 
             tokio::spawn(async move {
                 if let Err(e) = relay.handle_one(sock, peer, orig_dst, query).await {
-                    trace!("DNS query {peer} -> {orig_dst} failed: {e}");
+                    // ② 这条以前是 trace，info 级别下**完全静默** ——
+                    // 「DNS 全挂但日志一行没有」的根因就在这。提到 info
+                    // （仍限流），失败一定有痕迹。
+                    info_throttled("dns-fail", 1000, || {
+                        format!("DNS query {peer} -> {orig_dst} failed: {e}")
+                    });
+                    relay.stats.failures.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
@@ -206,17 +255,24 @@ impl LocalDnsRelay {
         // 现在 miss 会在 info 级别留下一行，第一眼就能看出「钩子没生效/键没对上」。
         let orig_dst = match self.ebpf.as_ref().and_then(|m| m.lookup_udp_orig_dst(peer)) {
             Some(real) => {
-                debug!("DNS orig_dst from udp_dst_map: {peer} -> {real}");
+                // ③ map 命中 = sendmsg 钩子确实给这个包记过账，
+                // 说明劫持链路是通的。
+                info_throttled("dns-origdst-hit", 1000, || {
+                    format!("DNS orig_dst from udp_dst_map: {peer} -> {real}")
+                });
                 real
             }
             None => {
                 if self.ebpf.is_some() {
-                    // 每包一行 info 会刷屏（一台手机每秒几十条 DNS），
-                    // 用 debug 级别，排查时把 RUST_LOG 调到 debug 即可。
-                    debug!(
-                        "DNS udp_dst_map miss for peer {peer}; falling back to {orig_dst} \
-                         (若持续出现，说明 sendmsg 钩子没命中或键不一致)"
-                    );
+                    // ④ map miss = 钩子没记账或键对不上。
+                    // 此时用的是 cmsg/兜底值，dns_mode=orig 的分流已失效 ——
+                    // 必须可见，否则「能解析但走错上游」无从发现。
+                    info_throttled("dns-origdst-miss", 1000, || {
+                        format!(
+                            "DNS udp_dst_map MISS for peer {peer}; fallback orig_dst={orig_dst} \
+                             (sendmsg 钩子未记账，或键不一致)"
+                        )
+                    });
                 }
                 orig_dst
             }
@@ -270,16 +326,59 @@ impl LocalDnsRelay {
             }
         };
 
+        // ⑤ 上游查到哪去了 —— 直接决定「解析结果对不对」。
+        info_throttled("dns-upstream", 1000, || {
+            format!(
+                "DNS {peer} -> upstream {upstream} (dns_mode={}, orig_dst_was={orig_dst})",
+                self.config.dns_mode
+            )
+        });
+
         // 4. 走复用隧道查询
         let channel = self.channel(upstream);
         let query_timeout = self.config.timeout().min(Duration::from_secs(10)).max(Duration::from_secs(5));
-        let answer =
-            timeout(query_timeout, channel.query(&query))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tunnel dns query timed out"))?
-                .inspect_err(|_| {
-                    self.stats.failures.fetch_add(1, Ordering::Relaxed);
-                })?;
+        // ⑥ 隧道查询的成败必须可见。这是「DNS 挂在隧道上还是挂在上游」的分水岭：
+        // 超时 = 隧道/服务端问题；拿到应答但长度不对 = 协议问题。
+        let started = Instant::now();
+        let answer = match timeout(query_timeout, channel.query(&query)).await {
+            Ok(Ok(a)) => {
+                info_throttled("dns-tunnel-ok", 2000, || {
+                    format!(
+                        "DNS tunnel query ok via {upstream}: {len}B in {:?}",
+                        started.elapsed(),
+                        len = a.len()
+                    )
+                });
+                a
+            }
+            Ok(Err(e)) => {
+                info_throttled("dns-tunnel-err", 1000, || {
+                    format!(
+                        "DNS tunnel query FAILED via {upstream} after {:?}: {e} \
+                         (builds={})",
+                        started.elapsed(),
+                        channel.tunnel_builds()
+                    )
+                });
+                self.stats.failures.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+            Err(_) => {
+                info_throttled("dns-tunnel-timeout", 1000, || {
+                    format!(
+                        "DNS tunnel query TIMEOUT via {upstream} after {:?} \
+                         (builds={})",
+                        started.elapsed(),
+                        channel.tunnel_builds()
+                    )
+                });
+                self.stats.failures.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "tunnel dns query timed out",
+                ));
+            }
+        };
 
         if answer.len() < 12 {
             self.stats.failures.fetch_add(1, Ordering::Relaxed);
@@ -366,23 +465,47 @@ impl LocalDnsRelay {
         // cns-client 以 root 运行，raw socket 可用；非 root 时回落到下面的
         // IP_TRANSPARENT 分支，再不行才降级成普通 send_to（会被多数解析器丢弃）。
         if self.ebpf.is_some() {
+            // ⑦ 回包方式决定 App 会不会收下。
+            // raw = 源地址伪造成功，App 认为是真 DNS 服务器回的；
+            // fallback = 源地址是 127.0.0.1:7753，**多数解析器会直接丢弃**。
+            // 后者正是「中继明明拿到应答，App 却说解析失败」的典型症状。
             #[cfg(any(target_os = "linux", target_os = "android"))]
             if let (SocketAddr::V4(peer_v4), SocketAddr::V4(orig_v4)) = (peer, orig_dst) {
                 match send_raw_dns_reply(peer_v4, orig_v4, payload) {
                     Ok(()) => {
                         self.stats.raw_replies.fetch_add(1, Ordering::Relaxed);
+                        info_throttled("dns-reply-raw", 2000, || {
+                            format!("DNS reply via raw socket: {} -> {peer}", orig_v4)
+                        });
                         return Ok(());
                     }
-                    Err(e) => trace!("eBPF path: raw DNS reply failed: {e}"),
+                    Err(e) => {
+                        info_throttled("dns-reply-raw-fail", 1000, || {
+                            format!("DNS raw reply FAILED ({} -> {peer}): {e}", orig_v4)
+                        });
+                    }
                 }
+            } else {
+                info_throttled("dns-reply-notv4", 2000, || {
+                    format!("DNS reply: peer/orig_dst 非 v4 组合，无法用 raw（peer={peer}, orig={orig_dst}）")
+                });
             }
             // IPv6 或 raw 失败的兜底：仍发出去，至少不丢包（可能被解析器丢弃）
             match relay_sock.send_to(payload, peer).await {
                 Ok(_) => {
                     self.stats.fallback_replies.fetch_add(1, Ordering::Relaxed);
+                    info_throttled("dns-reply-fallback-ebpf", 2000, || {
+                        format!(
+                            "DNS reply via relay socket (源=中继地址，多数解析器会丢弃): -> {peer}"
+                        )
+                    });
                     return Ok(());
                 }
-                Err(e) => trace!("eBPF-mediated DNS reply failed: {e}"),
+                Err(e) => {
+                    info_throttled("dns-reply-ebpf-fail", 1000, || {
+                        format!("DNS reply socket send FAILED -> {peer}: {e}")
+                    });
+                }
             }
         }
 
@@ -392,7 +515,9 @@ impl LocalDnsRelay {
                 return Ok(());
             }
             Err(e1) => {
-                trace!("transparent reply failed: {e1}");
+                info_throttled("dns-reply-transparent-fail", 1000, || {
+                    format!("DNS transparent reply failed ({} -> {peer}): {e1}", orig_dst)
+                });
             }
         }
 
@@ -404,7 +529,9 @@ impl LocalDnsRelay {
                     return Ok(());
                 }
                 Err(e2) => {
-                    debug!("raw ipv4 reply failed: {e2}");
+                    info_throttled("dns-reply-raw2-fail", 1000, || {
+                        format!("DNS raw ipv4 reply failed ({} -> {peer}): {e2}", orig_v4)
+                    });
                 }
             }
         }

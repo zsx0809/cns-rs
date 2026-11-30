@@ -24,7 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::codec::{Decoder, Encoder};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// 复用通道的协议形态
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,24 +193,60 @@ impl MuxTunnel {
             MuxKind::Udp => config.render_udp_header(),
         };
 
+        // ⑧ 拨号前先记一笔：这条日志是区分「连不上服务端」与「连上了但握手被拒」
+        // 的唯一线索。之前这里完全静默，隧道建不起来时日志里一行都没有，
+        // 只能看到上层 26 秒后超时。
+        let dial_started = std::time::Instant::now();
+        info!(
+            "tunnel open: kind={:?} dial {} (tfo={}, mtu={})",
+            kind, config.cns_server, config.enable_tfo, config.tun_mtu
+        );
+
         let mut stream = connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu)
             .await
-            .map_err(|e| io::Error::new(e.kind(), format!("dial {} : {e}", config.cns_server)))?;
+            .map_err(|e| {
+                warn!(
+                    "tunnel dial FAILED {} after {:?}: {e}",
+                    config.cns_server,
+                    dial_started.elapsed()
+                );
+                io::Error::new(e.kind(), format!("dial {} : {e}", config.cns_server))
+            })?;
+
+        info!(
+            "tunnel dial ok {} in {:?}, sending handshake header ({}B)",
+            config.cns_server,
+            dial_started.elapsed(),
+            header.len()
+        );
         // 同 tunnel.rs：TFO_CONNECT 下建连推迟到首写，首写必须有超时。
         timeout(config.timeout(), stream.write_all(&header))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake write timed out"))??;
+            .map_err(|_| {
+                warn!("tunnel handshake write TIMEOUT after {:?}", dial_started.elapsed());
+                io::Error::new(io::ErrorKind::TimedOut, "handshake write timed out")
+            })??;
 
         let (head, sticky) =
             read_response_head(&mut stream, config.timeout(), config.max_handshake_response())
                 .await?;
         if !response_is_ok(&head) {
             let text = String::from_utf8_lossy(&head).to_string();
+            warn!(
+                "tunnel handshake REJECTED by {}: {}",
+                config.cns_server,
+                text.trim()
+            );
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("CNS handshake rejected by {}: {}", config.cns_server, text.trim()),
             ));
         }
+        info!(
+            "tunnel handshake ok in {:?} (kind={:?}), tunnel ready",
+            dial_started.elapsed(),
+            kind
+        );
 
         let label: Arc<str> = match kind {
             MuxKind::Dns => format!("tcpDNS->{target_for_header}").into(),
@@ -571,7 +607,14 @@ impl DnsChannel {
                 Ok(t) => match t.dns_query(msg, wait).await {
                     Ok(ans) => return Ok(ans),
                     Err(e) => {
-                        debug!("dns query attempt {attempt} failed on {}: {e}", t.label());
+                        info!(
+                            "dns query attempt {attempt} FAILED on {} (wait={wait:?}): {e} (fatal={})",
+                            t.label(),
+                            !matches!(
+                                e.kind(),
+                                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                            )
+                        );
                         // 只有「隧道真的坏了」才拆它。单个查询超时不能杀掉承载着
                         // 另外几十个并发查询的共享隧道——否则一次慢查询会级联重建，
                         // 把整条 DNS 瀑布拖垮（默认 60 s 下这是最常见的抖动源）。

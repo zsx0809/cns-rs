@@ -397,9 +397,17 @@ start_rules() {
         fi
     fi
 
-    # RUST_LOG=info 是刻意的：eBPF 的放行白名单、钩子挂载结果、DNS 中继
-    # 全部走 info 级。默认 warn 会让 client.log 一片空白，出问题时无从下手
-    # （之前排查「钩子没挂上」时就吃过这个亏：日志空 ≠ 一切正常）。
+    # RUST_LOG=info 是刻意的：eBPF 的放行白名单、钩子挂载结果、隧道建立、
+    # DNS 收包/上游/回包全都走 info 级且按标签限流。默认 warn 会让 client.log
+    # 一片空白，出问题时无从下手（之前排查「钩子没挂上」时就吃过这个亏：
+    # 日志空 ≠ 一切正常）。
+    #
+    # 排查更细的问题时用：CNS_LOG_LEVEL=debug ./开启.sh
+    # debug 会额外打出每个 DNS 包、每次 map 查询、隧道帧收发。
+    #
+    # 日志先轮转：手机存储有限，反复开关很容易把 client.log 撑到几十 MB，
+    # 而真正有用的是**最近一次**启动的记录。
+    [ -f client.log ] && mv -f client.log client.log.prev 2>/dev/null
     RUST_LOG="${CNS_LOG_LEVEL:-info}" \
     ./cns-client -c "$CONF" -g "$GID_OWNER" -t "$tproxy_port" \
         --dns-listen "0.0.0.0:$DNS_PORT" \
