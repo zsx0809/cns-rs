@@ -156,12 +156,32 @@ impl AllowIpKey {
         }
     }
 
+    /// 把 packed 结构整体复制后取值。
+    ///
+    /// `#[repr(C, packed)]` 的字段**不能取引用**（E0793：1 字节对齐的结构上
+    /// 建立 `&u16` 是 UB，哪怕不解引用）。`assert_eq!` 内部会取引用，所以测试里
+    /// 直接 `assert_eq!(k.family, 2)` 编译不过。
+    ///
+    /// 修法是**按值读出**字段（`let f = self.family;`），而不是整体 Copy：
+    /// 值读取由编译器生成对齐安全的 load，无需中间变量。
+    /// 这个函数把这件事收在一处，避免每个测试各写一遍容易漏。
+    fn unpack(&self) -> (u16, [u8; 16]) {
+        // 两次都是**值拷贝**（字段读取），不是引用 —— 这正是 E0793 提示的修法。
+        // `self.family` 直接当右值时 rustc 会生成一次按对齐要求的 load，安全。
+        let family = self.family;
+        let ip_raw = self.ip_raw;
+        (family, ip_raw)
+    }
+
     /// 日志用的可读形态（`4:1.2.3.4` / `6:[::ffff:1.2.3.4]`）。
     ///
     /// 刻意标出 family 而不只是地址：v4-mapped 记录和原生 v6 记录打印出来可能
     /// 长得一样，混在一起就分不清「这条是 v4 的原生判据还是映射判据」。
     fn display(&self) -> String {
-        match self.family {
+        // 按值取出 family（不取引用）：`&self.family` 会是 E0793。
+        // `ip_raw` 是 [u8;16]，只需 1 字节对齐，可以直接切片。
+        let family = self.family;
+        match family {
             2 => {
                 let mut oct = [0u8; 4];
                 oct.copy_from_slice(&self.ip_raw[0..4]);
@@ -214,8 +234,13 @@ fn build_allow_keys(server_ips: &[IpAddr]) -> Vec<AllowIpKey> {
             keys.push(mapped);
         }
     }
-    keys.sort_by_key(|k| (k.family, k.ip_raw));
-    keys.dedup_by(|a, b| a.family == b.family && a.ip_raw == b.ip_raw);
+    // 比较/排序键必须先「按值取出」再比较。
+    //
+    // 直接写 `|k| (k.family, k.ip_raw)` 编译不过：`sort_by_key` 的闭包参数是
+    // `&AllowIpKey`，读 `k.family` 等于对 packed 字段取引用（E0793）。
+    // `unpack()` 内部是值读取，返回的元组已对齐，之后怎么比较都安全。
+    keys.sort_by_key(|k| k.unpack());
+    keys.dedup_by(|a, b| a.unpack() == b.unpack());
     keys
 }
 
@@ -928,12 +953,14 @@ mod tests {
         let keys = build_allow_keys(&[ip]);
         assert_eq!(keys.len(), 2, "v4 服务端必须有原生 + mapped 两条");
 
-        let native = keys.iter().find(|k| k.family == 2).expect("缺 family=2 记录");
-        assert_eq!(&native.ip_raw[0..4], &[163, 177, 17, 189]);
+        let native = keys.iter().find(|k| k.unpack().0 == 2).expect("缺 family=2 记录");
+        let (_, native_raw) = native.unpack();
+        assert_eq!(&native_raw[0..4], &[163, 177, 17, 189]);
 
-        let mapped = keys.iter().find(|k| k.family == 10).expect("缺 family=10 记录");
-        assert_eq!(&mapped.ip_raw[10..12], &[0xff, 0xff], "必须是 ::ffff: 前缀");
-        assert_eq!(&mapped.ip_raw[12..16], &[163, 177, 17, 189]);
+        let mapped = keys.iter().find(|k| k.unpack().0 == 10).expect("缺 family=10 记录");
+        let (_, mapped_raw) = mapped.unpack();
+        assert_eq!(&mapped_raw[10..12], &[0xff, 0xff], "必须是 ::ffff: 前缀");
+        assert_eq!(&mapped_raw[12..16], &[163, 177, 17, 189]);
     }
 
     /// 纯 v6 服务端只登记一条 family=10，不能凭空造出 v4 记录
@@ -942,8 +969,10 @@ mod tests {
         let ip: IpAddr = "2a10:e780:11:13::1b4".parse().unwrap();
         let keys = build_allow_keys(&[ip]);
         assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].family, 10);
-        assert_eq!(keys[0].ip_raw, ip.to_string().parse::<std::net::Ipv6Addr>().unwrap().octets());
+        let (family, raw) = keys[0].unpack();
+        assert_eq!(family, 10);
+        let expect = "2a10:e780:11:13::1b4".parse::<std::net::Ipv6Addr>().unwrap();
+        assert_eq!(raw, expect.octets());
     }
 
     /// `::ffff:a.b.c.d` 字面量必须先塌回 v4，再按 v4 规则登记两条。
@@ -953,8 +982,9 @@ mod tests {
         let ip: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
         assert!(ip.is_ipv6(), "前提：字面量本身是 v6 形态");
         let keys = build_allow_keys(&[ip]);
-        let native = keys.iter().find(|k| k.family == 2).expect("未归一成 v4，缺 family=2");
-        assert_eq!(&native.ip_raw[0..4], &[1, 2, 3, 4]);
+        let native = keys.iter().find(|k| k.unpack().0 == 2).expect("未归一成 v4，缺 family=2");
+        let (_, raw) = native.unpack();
+        assert_eq!(&raw[0..4], &[1, 2, 3, 4]);
         assert_eq!(keys.len(), 2, "归一后应按 v4 处理：两条");
     }
 
@@ -971,10 +1001,20 @@ mod tests {
         assert_eq!(keys.len(), 5);
         for ip in &ips {
             let present = match ip {
-                IpAddr::V4(v4) => keys
-                    .iter()
-                    .any(|k| k.family == 2 && &k.ip_raw[0..4] == v4.octets().as_slice()),
-                IpAddr::V6(v6) => keys.iter().any(|k| k.family == 10 && k.ip_raw == v6.octets()),
+                IpAddr::V4(v4) => {
+                    let want = v4.octets();
+                    keys.iter().any(|k| {
+                        let (f, raw) = k.unpack();
+                        f == 2 && raw[0..4] == want
+                    })
+                }
+                IpAddr::V6(v6) => {
+                    let want = v6.octets();
+                    keys.iter().any(|k| {
+                        let (f, raw) = k.unpack();
+                        f == 10 && raw == want
+                    })
+                }
             };
             assert!(present, "{ip} 不在白名单里，这条连接会成环");
         }
