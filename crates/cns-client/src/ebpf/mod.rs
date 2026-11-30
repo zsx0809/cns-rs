@@ -52,8 +52,10 @@ const BPF_CGROUP_SOCK_OPS: u32 = 3;
 //    正确做法是用脚本从 bpf.h 里枚举，别手数。
 const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
 const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
-const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
-const BPF_CGROUP_UDP6_RECVMSG: u32 = 20;
+// 19/20 是 UDP4/6_RECVMSG，**本项目刻意不用**：这台内核不允许在 recvmsg 钩子
+// 里读 `ctx->msg_src_ip4`（只读即 EACCES，无 verifier 日志），因此拿不到
+// 「谁在收包」，无法按 socket 还原回包来源。回包改走 raw socket。
+// 常量不定义，避免以后有人顺手加回来又撞同一堵墙。
 
 /// `BPF_F_ALLOW_MULTI`（内核 `include/uapi/linux/bpf.h`）。
 ///
@@ -259,11 +261,9 @@ pub struct EbpfManager {
     /// 必须持有 fd：recvmsg 钩子在回包时查这张表，提前 close 会让内核里的
     /// 引用悬空（表现是 DNS 回包源地址改不回去，App 认为包是伪造的而丢弃）。
     udp_dst_map_fd: RawFd,
-    /// 四个 UDP 钩子程序的 fd（sendmsg×2 + recvmsg×2），Drop 时逐个 detach。
+    /// UDP/53 劫持的两个 sendmsg 钩子（v4 + v6），Drop 时逐个 detach。
     prog_udp4_send: RawFd,
     prog_udp6_send: RawFd,
-    prog_udp4_recv: RawFd,
-    prog_udp6_recv: RawFd,
     /// 「直连放行」IP 白名单（服务端自身地址）。
     ///
     /// 必须持有 fd：BPF 程序在 attach 后仍然查这张表，提前 close 会让内核里的
@@ -570,15 +570,11 @@ impl EbpfManager {
         // 所以这里的错误只 warn，不 abort —— 老设备/受限内核上仍然可用。
         let mut prog_udp4_send: RawFd = -1;
         let mut prog_udp6_send: RawFd = -1;
-        let mut prog_udp4_recv: RawFd = -1;
-        let mut prog_udp6_recv: RawFd = -1;
         let mut udp_hooks: Vec<(RawFd, u32, &'static str)> = Vec::new();
 
         for (sec, rel, atype, label) in [
             ("cgroup/udp4_sendmsg", ".relcgroup/udp4_sendmsg", BPF_CGROUP_UDP4_SENDMSG, "udp4_sendmsg"),
             ("cgroup/udp6_sendmsg", ".relcgroup/udp6_sendmsg", BPF_CGROUP_UDP6_SENDMSG, "udp6_sendmsg"),
-            ("cgroup/udp4_recvmsg", ".relcgroup/udp4_recvmsg", BPF_CGROUP_UDP4_RECVMSG, "udp4_recvmsg"),
-            ("cgroup/udp6_recvmsg", ".relcgroup/udp6_recvmsg", BPF_CGROUP_UDP6_RECVMSG, "udp6_recvmsg"),
         ] {
             match Self::load_elf_prog(
                 elf,
@@ -592,9 +588,7 @@ impl EbpfManager {
                     udp_hooks.push((fd, atype, label));
                     match label {
                         "udp4_sendmsg" => prog_udp4_send = fd,
-                        "udp6_sendmsg" => prog_udp6_send = fd,
-                        "udp4_recvmsg" => prog_udp4_recv = fd,
-                        _ => prog_udp6_recv = fd,
+                        _ => prog_udp6_send = fd,
                     }
                 }
                 Err(e) => {
@@ -678,8 +672,6 @@ impl EbpfManager {
             ("sock_ops", prog_so),
             ("udp4_send", prog_udp4_send),
             ("udp6_send", prog_udp6_send),
-            ("udp4_recv", prog_udp4_recv),
-            ("udp6_recv", prog_udp6_recv),
         ] {
             match Self::read_prog_id(fd) {
                 Ok(id) => state.push_str(&format!("{label}={id}\n")),
@@ -719,8 +711,6 @@ impl EbpfManager {
             udp_dst_map_fd,
             prog_udp4_send,
             prog_udp6_send,
-            prog_udp4_recv,
-            prog_udp6_recv,
             allow_ip_map_fd,
             cookie_dst_map_fd,
             tuple_dst_map_fd,
@@ -1168,8 +1158,6 @@ impl Drop for EbpfManager {
         // 是因为「加载成功但 attach 失败」的 fd 仍然需要关闭。
         let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp4_send, BPF_CGROUP_UDP4_SENDMSG);
         let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp6_send, BPF_CGROUP_UDP6_SENDMSG);
-        let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp4_recv, BPF_CGROUP_UDP4_RECVMSG);
-        let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp6_recv, BPF_CGROUP_UDP6_RECVMSG);
 
         Self::cleanup_fds(&[
             self.cgroup_fd,
@@ -1178,8 +1166,6 @@ impl Drop for EbpfManager {
             self.prog_so,
             self.prog_udp4_send,
             self.prog_udp6_send,
-            self.prog_udp4_recv,
-            self.prog_udp6_recv,
             self.cfg_map_fd,
             self.udp_dst_map_fd,
             self.allow_ip_map_fd,

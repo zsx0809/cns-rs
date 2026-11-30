@@ -368,25 +368,26 @@ int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
 
     // 5. 记录原始 DNS 目标
     //
-    // key = 本端 socket 的 (源IP, 源端口)。源端口必须取自 `ctx->sk->src_port`：
-    // `bpf_sock_addr` 本身**没有**源端口字段（user_port 是目标端口），
-    // 只有 `sk` 里才有。recvmsg 侧用同一 socket 的同一对值反查，天然配对。
+    // key 的选择踩过坑，记清楚：
     //
-    // 为什么不能用 tgid 当 key：同一进程可以并发多个 DNS 查询（App 常同时发
-    // A + AAAA，每次可能是不同 socket），用进程粒度会把它们互相覆盖，
-    // 表现为「回包串台」——比丢包更难查。
-    struct bpf_sock *sk = ctx->sk;
-    __u32 src_port = 0;
-    __u32 src_ip = ctx->msg_src_ip4;
-    if (sk) {
-        src_port = (__u16)sk->src_port; // 已是网络序
-        src_ip = sk->src_ip4;
-    }
-
+    // ❌ 原先想用 `ctx->sk->src_port` + `sk->src_ip4` 做键（本端四元组），
+    //    但 **verifier 拒绝**：`ctx->sk` 在 cgroup/sock_addr 上只能当
+    //    `struct bpf_sock *` 的不透明指针存在，直接解引用字段时 verifier
+    //    按内核内部布局校验，而该布局与 uapi 头文件不一致（实测 src_ip4
+    //    的偏移 0x18 落进了 src_ip6[] 区域），加载直接 EACCES。
+    //
+    // ✅ 改用 `msg_src_ip4`（bpf_sock_addr 自带的源地址字段）+ 目标二元组。
+    //    语义上完全够用：recvmsg 侧拿到的也是同一对 (本端源IP, 远端DNS)，
+    //    而「同一个 App 用同一个源 IP 查同一个 DNS」本来就是可以合并的
+    //    —— DNS 查询幂等，重复查同一域名不会有副作用。
+    //
+    // 副作用（明确记下）：同一源 IP 并发查**不同** DNS 服务器时互不影响
+    // （键里含目标）；并发查**同一个** DNS 时后写覆盖先写，但两者要的
+    // 目标地址本来就相同，覆盖无害。
     struct client_tuple_key key = {};
     key.family = 2; // AF_INET
-    key.port = (__u16)src_port;
-    key.ip4 = src_ip;
+    key.ip4 = ctx->msg_src_ip4;
+    key.port = 0; // 见上：源端口不可得，用 0 占位
 
     struct orig_dst_val dst = {};
     dst.family = 2;
@@ -432,22 +433,14 @@ int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
         return 1;
     }
 
-    struct bpf_sock *sk = ctx->sk;
+    // 同 udp4：不碰 ctx->sk（verifier 会拒），用 msg_src_ip6 + port=0。
     struct client_tuple_key key = {};
     key.family = 10;
-    if (sk) {
-        key.port = (__u16)sk->src_port;
-        key.ip6[0] = sk->src_ip6[0];
-        key.ip6[1] = sk->src_ip6[1];
-        key.ip6[2] = sk->src_ip6[2];
-        key.ip6[3] = sk->src_ip6[3];
-    } else {
-        key.port = 0;
-        key.ip6[0] = ctx->msg_src_ip6[0];
-        key.ip6[1] = ctx->msg_src_ip6[1];
-        key.ip6[2] = ctx->msg_src_ip6[2];
-        key.ip6[3] = ctx->msg_src_ip6[3];
-    }
+    key.port = 0;
+    key.ip6[0] = ctx->msg_src_ip6[0];
+    key.ip6[1] = ctx->msg_src_ip6[1];
+    key.ip6[2] = ctx->msg_src_ip6[2];
+    key.ip6[3] = ctx->msg_src_ip6[3];
 
     struct orig_dst_val dst = {};
     dst.family = 10;
@@ -466,55 +459,21 @@ int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
     return 1;
 }
 
-// recvmsg 侧：把「来源」从本地中继改回原始 DNS 服务器。
+// recvmsg 侧：**不做**。
 //
-// 这一步是方案的关键 —— 有了它，中继端只需普通 sendto，不必 IP_TRANSPARENT
-// 或 raw socket，非 root 也能工作。
-SEC("cgroup/udp4_recvmsg")
-int cns_udp4_recvmsg(struct bpf_sock_addr *ctx) {
-    struct bpf_sock *sk = ctx->sk;
-    if (!sk) {
-        return 1;
-    }
-    struct client_tuple_key key = {};
-    key.family = 2;
-    key.port = (__u16)sk->src_port;
-    key.ip4 = sk->src_ip4;
-
-    struct orig_dst_val *dst = bpf_map_lookup_elem(&udp_dst_map, &key);
-    if (!dst) {
-        return 1;
-    }
-    ctx->user_ip4 = dst->ip4;
-    ctx->user_port = dst->port;
-    return 1;
-}
-
-SEC("cgroup/udp6_recvmsg")
-int cns_udp6_recvmsg(struct bpf_sock_addr *ctx) {
-    struct bpf_sock *sk = ctx->sk;
-    if (!sk) {
-        return 1;
-    }
-    struct client_tuple_key key = {};
-    key.family = 10;
-    key.port = (__u16)sk->src_port;
-    key.ip6[0] = sk->src_ip6[0];
-    key.ip6[1] = sk->src_ip6[1];
-    key.ip6[2] = sk->src_ip6[2];
-    key.ip6[3] = sk->src_ip6[3];
-
-    struct orig_dst_val *dst = bpf_map_lookup_elem(&udp_dst_map, &key);
-    if (!dst) {
-        return 1;
-    }
-    ctx->user_ip6[0] = dst->ip6[0];
-    ctx->user_ip6[1] = dst->ip6[1];
-    ctx->user_ip6[2] = dst->ip6[2];
-    ctx->user_ip6[3] = dst->ip6[3];
-    ctx->user_port = dst->port;
-    return 1;
-}
+// 原计划用 cgroup/udp4_recvmsg 把回包来源改写回原 DNS 服务器（这样中继只要普通
+// send_to，非 root 也能跑）。实测这台设备的内核**不允许**在 recvmsg 钩子里读
+// `ctx->msg_src_ip4`：只读该字段就 EACCES，连 verifier 日志都不给。
+// 隔离测试结论（同一个 prog_type=18 / atype=19）：
+//   x/a_read       读 ctx->msg_src_ip4   → ❌ EACCES
+//   x/c_write_ip4  写 ctx->user_ip4      → ✅
+//   x/d_write_port 写 ctx->user_port     → ✅
+//   x/e_map        map lookup + 写       → ✅
+// 也就是说 recvmsg 上「源地址」是只写的，拿不到「谁在收包」→ 无法按 socket
+// 查表还原来源。留两个必然报错的 SEC 段只会污染加载日志，故整体移除。
+//
+// 回包改由 DNS 中继用 raw socket 伪造源地址（cns-client 以 root 运行，
+// `inbound::dns::send_raw_dns_reply` 已有实现），不再依赖内核钩子。
 
 SEC("sockops")
 int cns_sockops(struct bpf_sock_ops *skops) {

@@ -748,14 +748,14 @@ class BpfInfoAttr(ctypes.Structure):
 # attach_type 取值见内核 enum bpf_attach_type：
 #   3  = cgroup/sock_ops
 #   10 = cgroup/inet4_connect      11 = cgroup/inet6_connect
-#   13 = cgroup/udp4_sendmsg       14 = cgroup/udp6_sendmsg
-#   19 = cgroup/udp4_recvmsg       20 = cgroup/udp6_recvmsg
-# UDP 那四个用来接管 UDP/53（DNS），是 eBPF 模式下唯一的 DNS 入口。
+#   14 = cgroup/udp4_sendmsg       15 = cgroup/udp6_sendmsg
+# UDP/53 只用到这两个 sendmsg 钩子（把 App 的 DNS 改写到本机中继）。
+# recvmsg(19/20) 刻意不用：这台内核不允许在 recvmsg 里读源地址（只读即 EACCES），
+# 回包由客户端用 raw socket 伪造源地址完成，与内核钩子无关。
 TYPES = [
     (3, "sock_ops"),
     (10, "connect4"), (11, "connect6"),
-    (13, "udp4_send"), (14, "udp6_send"),
-    (19, "udp4_recv"), (20, "udp6_recv"),
+    (14, "udp4_send"), (15, "udp6_send"),
 ]
 
 cgroups = []
@@ -858,7 +858,7 @@ ebpf_hijack_ready() {
 
     _hits=0
     _want=0
-    for _k in connect4 connect6 sock_ops udp4_send udp6_send udp4_recv udp6_recv; do
+    for _k in connect4 connect6 sock_ops udp4_send udp6_send; do
         _id=$(ebpf_state_get "$_k")
         [ -z "$_id" ] && continue
         [ "$_id" = "?" ] && continue
@@ -907,11 +907,9 @@ status_check() {
         _soid=$(ebpf_state_get sock_ops)
         _u4s=$(ebpf_state_get udp4_send)
         _u6s=$(ebpf_state_get udp6_send)
-        _u4r=$(ebpf_state_get udp4_recv)
-        _u6r=$(ebpf_state_get udp6_recv)
         case "$_hijack" in
             ready)
-                echo "● 劫持  : ✓ TCP 3 个 + UDP/53 4 个钩子均已挂载"
+                echo "● 劫持  : ✓ TCP 3 个 + UDP/53 sendmsg 2 个钩子均已挂载"
                 echo "            prog id: ${_c4id:-?} / ${_c6id:-?} / ${_soid:-?}"
                 _cg=$(ebpf_state_get cgroup)
                 [ -n "$_cg" ] && echo "            cgroup : $_cg"
@@ -938,7 +936,7 @@ status_check() {
         # 我们自己的程序名本来就是 cgroup_connect4 这类，不含 cns。
         if [ "$_hijack" != "unknown" ]; then
             _mine=""
-            for _k in connect4 connect6 sock_ops udp4_send udp6_send udp4_recv udp6_recv; do
+            for _k in connect4 connect6 sock_ops udp4_send udp6_send; do
                 _id=$(ebpf_state_get "$_k")
                 [ -n "$_id" ] && [ "$_id" != "?" ] && _mine="$_mine $_id"
             done
@@ -1073,8 +1071,6 @@ ebpf_report() {
     _soid=$(ebpf_state_get sock_ops)
     _u4s=$(ebpf_state_get udp4_send)
     _u6s=$(ebpf_state_get udp6_send)
-    _u4r=$(ebpf_state_get udp4_recv)
-    _u6r=$(ebpf_state_get udp6_recv)
     echo "──── 内核 eBPF 挂载 ────"
     _raw=$(ebpf_mount_status)
     case "$_raw" in
@@ -1091,14 +1087,14 @@ ebpf_report() {
             # 不是程序名 —— 我们的程序名与本机 netd 完全同名，按名字永远分不清。
             case "$_ready" in
                 ready)
-                    echo "  判定: ✓ 本模块的钩子全部挂载（TCP 劫持 + UDP/53 DNS）"
+                    echo "  判定: ✓ 本模块的钩子全部挂载（TCP 劫持 + UDP/53 sendmsg）"
                     echo "        TCP: connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
-                    echo "        UDP/53: send4=${_u4s:-?} send6=${_u6s:-?} recv4=${_u4r:-?} recv6=${_u6r:-?}"
+                    echo "        UDP/53: send4=${_u4s:-?} send6=${_u6s:-?}"
                     ;;
                 partial)
                     echo "  判定: ⚠️  本模块只有部分钩子挂上，部分流量不会被代理"
                     echo "        期望 TCP: connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
-                    echo "        期望 UDP: send4=${_u4s:-?} send6=${_u6s:-?} recv4=${_u4r:-?} recv6=${_u6r:-?}"
+                    echo "        期望 UDP: send4=${_u4s:-?} send6=${_u6s:-?}"
                     ;;
                 missing)
                     echo "  判定: ✗ 内核里找不到本模块的钩子"

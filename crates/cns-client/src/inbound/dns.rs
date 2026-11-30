@@ -339,14 +339,29 @@ impl LocalDnsRelay {
         orig_dst: SocketAddr,
         payload: &[u8],
     ) -> io::Result<()> {
-        // eBPF 路径优先：recvmsg 钩子会在 App 侧把「来源」改写回原始 DNS 服务器，
-        // 所以中继只需普通 send_to，不需要 IP_TRANSPARENT / raw socket / root。
-        // 这比下面的 bind(orig_dst) 稳得多 —— 后者在非 root 下静默失败，
-        // 表现为「解析超时但日志干净」。
+        // eBPF 路径：App 的 DNS 已被 sendmsg 钩子改写到本机中继，回包必须让 App
+        // 看到「来自原 DNS 服务器」，否则解析器会当成伪造包丢弃。
+        //
+        // 原本打算用 cgroup/udp4_recvmsg 钩子做这件事，但该内核不允许在 recvmsg
+        // 里读源地址（只读即 EACCES），拿不到「谁在收包」→ 无法查表还原。
+        // 因此改为 raw socket 自造 IP/UDP 头，源地址直接写成 orig_dst。
+        // cns-client 以 root 运行，raw socket 可用；非 root 时回落到下面的
+        // IP_TRANSPARENT 分支，再不行才降级成普通 send_to（会被多数解析器丢弃）。
         if self.ebpf.is_some() {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let (SocketAddr::V4(peer_v4), SocketAddr::V4(orig_v4)) = (peer, orig_dst) {
+                match send_raw_dns_reply(peer_v4, orig_v4, payload) {
+                    Ok(()) => {
+                        self.stats.raw_replies.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(e) => trace!("eBPF path: raw DNS reply failed: {e}"),
+                }
+            }
+            // IPv6 或 raw 失败的兜底：仍发出去，至少不丢包（可能被解析器丢弃）
             match relay_sock.send_to(payload, peer).await {
                 Ok(_) => {
-                    self.stats.transparent_replies.fetch_add(1, Ordering::Relaxed);
+                    self.stats.fallback_replies.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
                 Err(e) => trace!("eBPF-mediated DNS reply failed: {e}"),
