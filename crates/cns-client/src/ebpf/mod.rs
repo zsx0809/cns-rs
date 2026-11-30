@@ -1115,8 +1115,7 @@ impl EbpfManager {
                 if let Some(v) = self.lookup_udp_dst_raw(&key) {
                     return Some(v);
                 }
-                let wild = ClientTupleKey::default(); // family=0, ip=0
-                let mut k2 = wild;
+                let mut k2 = ClientTupleKey::default(); // 全零 IP = 通配
                 k2.family = 2;
                 self.lookup_udp_dst_raw(&k2)
             }
