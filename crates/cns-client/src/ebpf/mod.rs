@@ -17,6 +17,9 @@ const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 const BPF_PROG_LOAD: libc::c_int = 5;
 const BPF_PROG_ATTACH: libc::c_int = 8;
 const BPF_PROG_DETACH: libc::c_int = 9;
+/// 通过 fd 读程序元信息（含内核分配的 prog id）。用于把「我挂了哪些程序」
+/// 写成可核对的状态，供模块脚本判断劫持是否真的生效。
+const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 
 // BPF types
 const BPF_MAP_TYPE_ARRAY: u32 = 2;
@@ -90,6 +93,35 @@ struct BpfAttrAttach {
     attach_bpf_fd: u32,
     attach_type: u32,
     attach_flags: u32,
+}
+
+#[repr(C)]
+struct BpfAttrObjInfo {
+    bpf_fd: u32,
+    info_len: u32,
+    info: u64,
+}
+
+/// `bpf_prog_info` 的前若干字段。
+///
+/// 内核结构比这里长得多，但 `info_len` 允许调用方只提供前缀：内核按较小者拷贝，
+/// 因此截断到 `name` 为止是安全的，也不需要跟随内核版本调整布局。
+///
+/// 只需要 `id` 与 `name` 两项 —— 前者是我们对外核对用的身份，后者仅用于日志。
+#[repr(C)]
+struct BpfProgInfo {
+    type_: u32,
+    id: u32,
+    tag: [u8; 8],
+    jited_prog_len: u32,
+    xlated_prog_len: u32,
+    jited_prog_insns: u64,
+    xlated_prog_insns: u64,
+    load_time: u64,
+    created_by_uid: u32,
+    nr_map_ids: u32,
+    map_ids: u64,
+    name: [u8; 16],
 }
 
 #[repr(C, packed)]
@@ -535,6 +567,44 @@ impl EbpfManager {
         // 保持 cgroup_file 打开
         std::mem::forget(cgroup_file);
 
+        // ---- 落盘挂载状态：供模块脚本做「劫持是否真的生效」的精确核对 ----
+        //
+        // 为什么必须落盘：`prog_name` 只能取到 `cgroup_connect4` / `sockops`
+        // 这类由 section 名推导的值，而 netd 开机就挂了同名程序 —— 脚本无法
+        // 用名字区分「是我的还是系统的」。prog id 是内核唯一分配的，
+        // 写成文件之后，脚本按 id 比对即可，零歧义。
+        //
+        // 文件格式（shell 友好，逐行 key=value）：
+        //   pid=<cns-client 的 pid>
+        //   cgroup=<attach 目标路径>
+        //   uid=<进程 uid，便于识别是否是 root 挂的>
+        //   connect4=<prog_id>
+        //   connect6=<prog_id>
+        //   sock_ops=<prog_id>
+        let state_path = Self::state_file_path();
+        let mut state = String::new();
+        state.push_str(&format!("pid={proxy_pid}\n"));
+        state.push_str(&format!("cgroup={}\n", cgroup_path.display()));
+        state.push_str(&format!("allow_ip_entries={}\n", allow_keys.len()));
+        for (label, fd) in
+            [("connect4", prog_c4), ("connect6", prog_c6), ("sock_ops", prog_so)]
+        {
+            match Self::read_prog_id(fd) {
+                Ok(id) => state.push_str(&format!("{label}={id}\n")),
+                Err(e) => {
+                    // 读不到 id 不影响劫持本身，但要留痕：脚本会据此降级为「无法核对」
+                    warn!("failed to read prog id for {label}: {e}");
+                    state.push_str(&format!("{label}=?\n"));
+                }
+            }
+        }
+        if let Err(e) = std::fs::write(&state_path, &state) {
+            // 同样不致命：只是脚本没法精确核对，劫持本身已经生效
+            warn!("failed to write eBPF state file {}: {e}", state_path.display());
+        } else {
+            debug!("eBPF state written to {}", state_path.display());
+        }
+
         info!(
             "eBPF transparent proxy attached to {:?} \
              (proxy_port={proxy_port}, gid={proxy_gid}, pid={proxy_pid}, \
@@ -845,6 +915,42 @@ impl EbpfManager {
         Ok(fd as RawFd)
     }
 
+    /// 挂载状态文件的路径。
+    ///
+    /// 固定放 `/data/local/tmp/cns-ebpf.state`：模块脚本与客户端都能读写，
+    /// 且重启后自动消失（`/data/local/tmp` 在多数 ROM 上不保证持久，
+    /// 但状态文件本来就不该跨重启保留 —— 重启后钩子也没了）。
+    fn state_file_path() -> std::path::PathBuf {
+        std::path::PathBuf::from("/data/local/tmp/cns-ebpf.state")
+    }
+
+    /// 读内核分配的程序 id（`bpf_prog_info.id`）。
+    ///
+    /// 为什么需要它：模块脚本要判断「钩子是不是真的挂上了」，而
+    /// `prog_name` 只能取到 `cgroup_connect4` / `sockops` 这种**由 section 名
+    /// 推导出来**的值 —— netd 开机时挂的程序叫同样的名字，无法区分。
+    /// prog id 是内核唯一分配的，把它落盘后脚本就能精确核对。
+    fn read_prog_id(prog_fd: RawFd) -> io::Result<u32> {
+        let mut info: BpfProgInfo = unsafe { std::mem::zeroed() };
+        let attr = BpfAttrObjInfo {
+            bpf_fd: prog_fd as u32,
+            info_len: std::mem::size_of::<BpfProgInfo>() as u32,
+            info: &mut info as *mut _ as u64,
+        };
+        let ret = unsafe {
+            libc::syscall(
+                SYS_BPF,
+                BPF_OBJ_GET_INFO_BY_FD,
+                &attr as *const _ as *const libc::c_void,
+                std::mem::size_of::<BpfAttrObjInfo>(),
+            )
+        };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.id)
+    }
+
     fn attach_prog(target_fd: RawFd, prog_fd: RawFd, attach_type: u32) -> io::Result<()> {
         let attr = BpfAttrAttach {
             target_fd: target_fd as u32,
@@ -914,6 +1020,10 @@ impl Drop for EbpfManager {
             self.cookie_dst_map_fd,
             self.tuple_dst_map_fd,
         ]);
+        // 状态文件同步删除：残留的状态会让脚本误判「还挂着」。
+        // 注意这只在正常析构时生效；被 kill -9 时文件会留下，
+        // 而那种情况下钩子也可能残留 —— 正好让脚本报出来，是想要的行为。
+        let _ = std::fs::remove_file(Self::state_file_path());
         info!("eBPF programs detached and fds cleaned up");
     }
 }

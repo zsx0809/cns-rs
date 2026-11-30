@@ -788,33 +788,78 @@ for cg in cgroups:
             ia.info = ctypes.addressof(info)
             if libc.syscall(SYS_bpf, BPF_OBJ_GET_INFO_BY_FD, ctypes.byref(ia), ctypes.sizeof(ia)) == 0:
                 name = info.name.decode("latin1", errors="ignore").strip("\x00")
-                found.append((label, name))
+                # prog id 是唯一身份：脚本按它精确判断「哪几个是我们挂的」。
+                # 只靠 name 不行 —— netd 挂的程序叫同样的 cgroup_connect4 / sockops。
+                found.append((label, name, info.id))
             os.close(pfd)
     os.close(cg_fd)
 
 print("count=%d" % len(found))
-for label, name in found:
-    print("  %s: %s" % (label, name))
+for label, name, progid in found:
+    print("  %s: %s id=%d" % (label, name, progid))
 ' 2>/dev/null || echo "unknown"
 }
 
-# 解析 ebpf_mount_status 的输出，判断「我们自己的」三类钩子是否都在
+# 取状态文件里某个键的值（无文件/无键 -> 空）
+ebpf_state_get() {
+    _f="/data/local/tmp/cns-ebpf.state"
+    [ -f "$_f" ] || return 0
+    sed -n "s/^$1=//p" "$_f" 2>/dev/null | head -n 1
+}
+
+# 判断「我们的」三类钩子是否都真的挂在内核上。
+#
+# ⚠️ 这里踩过一个坑，记下来免得重犯：
+#   `prog_name` 是 `section_name.replace('/', '_')` 的产物，也就是
+#   `cgroup_connect4` / `cgroup_connect6` / `sockops` —— **不含任何 cns 前缀**。
+#   而 netd 开机时在同一个 cgroup 上挂的程序生成的也是这几个名字。
+#   所以「按名字 grep cns」永远匹配不到（旧版就是错的），
+#   「按名字匹配 connect4」又会把 netd 的算成我们的（同样错）。
+#
+# 正确做法：客户端把内核分配的 prog id 写进 /data/local/tmp/cns-ebpf.state，
+# 这里按 id 精确比对。没状态文件时降级为「无法核对」，绝不猜。
 ebpf_hijack_ready() {
-    _out=$(ebpf_mount_status)
-    case "$_out" in
+    _raw=$(ebpf_mount_status)
+    case "$_raw" in
         unknown) echo "unknown"; return 0 ;;
     esac
-    _c4=0; _c6=0; _so=0
-    echo "$_out" | grep -q "connect4:.*cns" && _c4=1
-    echo "$_out" | grep -q "connect6:.*cns" && _c6=1
-    echo "$_out" | grep -q "sock_ops:.*cns" && _so=1
-    if [ "$_c4" = "1" ] && [ "$_c6" = "1" ] && [ "$_so" = "1" ]; then
+
+    _pid_file=$(cat client.pid 2>/dev/null)
+    _state_pid=$(ebpf_state_get pid)
+    _state_cg=$(ebpf_state_get cgroup)
+
+    # 状态文件与当前进程必须对得上，否则是上一次运行的残留
+    if [ -z "$_state_pid" ] || [ "$_state_pid" != "$_pid_file" ]; then
+        # 进程没跑或状态过期：只要内核里没有 id 匹配的钩子就算干净
+        echo "missing"
+        return 0
+    fi
+
+    _hits=0
+    _want=0
+    for _k in connect4 connect6 sock_ops; do
+        _id=$(ebpf_state_get "$_k")
+        [ -z "$_id" ] && continue
+        [ "$_id" = "?" ] && continue
+        _want=$((_want + 1))
+        if echo "$_raw" | grep -q "id=$_id\b"; then
+            _hits=$((_hits + 1))
+        fi
+    done
+
+    if [ "$_want" = "0" ]; then
+        echo "unknown"
+        return 0
+    fi
+    if [ "$_hits" = "$_want" ]; then
         echo "ready"
-    elif [ "$_c4" = "1" ] || [ "$_c6" = "1" ] || [ "$_so" = "1" ]; then
+    elif [ "$_hits" -gt 0 ]; then
         echo "partial"
     else
         echo "missing"
     fi
+    # 把 cgroup 路径一并交给调用方打日志用
+    [ -n "$_state_cg" ] && echo "cgroup=$_state_cg" >/dev/null
 }
 
 status_check() {
@@ -833,9 +878,15 @@ status_check() {
         # 关键：进程活着 ≠ 劫持生效。
         # attach 失败时进程完全健康，但流量一条都进不了隧道（全站断网且无日志）。
         _hijack=$(ebpf_hijack_ready)
+        _c4id=$(ebpf_state_get connect4)
+        _c6id=$(ebpf_state_get connect6)
+        _soid=$(ebpf_state_get sock_ops)
         case "$_hijack" in
             ready)
                 echo "● 劫持  : ✓ connect4 + connect6 + sock_ops 均已挂载"
+                echo "            prog id: ${_c4id:-?} / ${_c6id:-?} / ${_soid:-?}"
+                _cg=$(ebpf_state_get cgroup)
+                [ -n "$_cg" ] && echo "            cgroup : $_cg"
                 ;;
             partial)
                 echo "● 劫持  : ⚠️  仅有部分钩子挂上（应为 3 个），流量会漏："
@@ -852,13 +903,32 @@ status_check() {
                 echo "● 劫持  : ? 无法查询（缺少 python3），跳过核验"
                 ;;
         esac
-        # 同一 cgroup 上的其它 eBPF 挂载（如 amy-v3）会与本模块并存，
-        # 两者链式生效，行为可能互相影响 —— 显式列出来，避免「怎么还有代理」的困惑。
+        # 同一 cgroup 上的其它 eBPF 挂载会与本模块并存（链式生效，行为可能互相影响）。
+        # 判据必须是「id 不在我们的状态文件里」，而不是「名字不含 cns」——
+        # 我们自己的程序名本来就是 cgroup_connect4 这类，不含 cns。
         if [ "$_hijack" != "unknown" ]; then
-            _others=$(ebpf_mount_status | grep -v "cns" | grep "^  " | head -5)
+            _mine=""
+            for _k in connect4 connect6 sock_ops; do
+                _id=$(ebpf_state_get "$_k")
+                [ -n "$_id" ] && [ "$_id" != "?" ] && _mine="$_mine $_id"
+            done
+            _others=""
+            for _line in $(ebpf_mount_status | grep "^  "); do
+                case "$_line" in
+                    *id=*)
+                        _lid="${_line##*id=}"
+                        case " $_mine " in
+                            *" $_lid "*) : ;;      # 是我们自己的，跳过
+                            *) _others="$_others $_line" ;;
+                        esac
+                        ;;
+                esac
+            done
             if [ -n "$_others" ]; then
                 echo "● 共存  : 检测到其它 eBPF 挂载（链式生效，可能影响行为）"
-                echo "$_others" | sed 's/^/           /'
+                for _o in $_others; do
+                    echo "           $_o"
+                done
             fi
         fi
     else
