@@ -166,7 +166,7 @@ async fn main() -> anyhow::Result<()> {
     info!(
         "effective config: tproxy={}, dns_listen={}, socks5={}, gid={}, \
          dns_mode={}, dns_upstream={:?}, block_ipv6={}, udp_tunnel={}, outbound_mode={}",
-        config.tproxy_listen,
+        config.tproxy_listen.as_deref().unwrap_or("-"),
         dns_listen,
         config.socks5_listen,
         config.gid.map(|g| g.to_string()).unwrap_or_else(|| "-".into()),

@@ -170,6 +170,11 @@ impl ClientTupleKey {
     ///
     /// `port` 原样返回网络序，方便与 BPF 侧写表值逐字节比对 ——
     /// 测试里换成主机序比较就会掩盖「BPF 写 0、Rust 查真实端口」这类键错位故障。
+    ///
+    /// 目前只有测试用它。标 `cfg(test)` 而不是 `#[allow(dead_code)]`：
+    /// 后者会让「生产代码里本该用它却没用」的情况也静默通过，而这条辅助函数
+    /// 的唯一价值就是钉住键的字节布局，不该在发布构建里占位置。
+    #[cfg(test)]
     fn unpack_tuple(&self) -> (u16, u16, [u8; 16]) {
         let family = self.family;
         let port = self.port;
