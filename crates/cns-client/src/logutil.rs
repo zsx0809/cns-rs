@@ -98,28 +98,38 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Once};
 
-    /// 用 AtomicU64 + Arc 而不是可变借用：`make_msg` 在限流器里是 FnOnce，
-    /// 但调用点可能在高并发下被多次创建 —— 用原子量才能真实反映「被调用了几次」，
-    /// 也避免 `count += 1` 的借用与闭包生命周期打架。
+    /// 装一个最小 subscriber。
     ///
-    /// 每个测试用**独立的 tag**：限流状态是进程级全局的，测试并行跑，
-    /// 共用 tag 会互相压制（这正是第一版测试三连红的根因）。
+    /// **这一步不能省**：`tracing` 在没有 subscriber 时会让 `info!` 直接返回，
+    /// 连字段和参数都不求值 —— 于是 `make_msg` 闭包永远不执行。
+    /// 第一版测试三连红就是因为这个：断言看到计数恒 0，看起来像限流器坏了，
+    /// 实际是「没有接收端，日志宏整体空转」。
+    ///
+    /// 用 `Once` 保证只装一次（全局只能有一个 subscriber，重复 set 会 panic）。
+    fn init_tracing() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_test_writer()
+                .try_init();
+        });
+    }
+
+    /// 同一标签连续调用只应输出一次（窗口内其余被抑制）
     #[test]
     fn throttles_repeated_calls() {
+        init_tracing();
         let hits = Arc::new(AtomicU64::new(0));
         let h = Arc::clone(&hits);
-        // 直接用标量探针：不经过 Arc/原子量，排除测试脚手架本身的干扰。
-        let mut raw_calls = 0usize;
         for _ in 0..50 {
             info_throttled("unit-throttle-repeat", 10_000, || {
-                raw_calls += 1;
                 h.fetch_add(1, Ordering::Relaxed);
                 "x".to_string()
             });
         }
-        eprintln!("DIAG raw_calls={raw_calls} hits={}", hits.load(Ordering::Relaxed));
         assert_eq!(
             hits.load(Ordering::Relaxed),
             1,
@@ -130,6 +140,7 @@ mod tests {
     /// 不同标签互不影响
     #[test]
     fn independent_tags() {
+        init_tracing();
         let a = Arc::new(AtomicU64::new(0));
         let b = Arc::new(AtomicU64::new(0));
         let (ai, bi) = (Arc::clone(&a), Arc::clone(&b));
@@ -148,6 +159,7 @@ mod tests {
     /// 窗口过期后应重新输出
     #[test]
     fn emits_again_after_window() {
+        init_tracing();
         let hits = Arc::new(AtomicU64::new(0));
         let h = Arc::clone(&hits);
         info_throttled("unit-throttle-window", 1, || {
@@ -169,6 +181,7 @@ mod tests {
     /// 升到 warn 的那条会被前面的 info 压掉，正好错过最该看到的那行。
     #[test]
     fn warn_and_info_have_separate_state() {
+        init_tracing();
         let i = Arc::new(AtomicU64::new(0));
         let w = Arc::new(AtomicU64::new(0));
         let (ii, ww) = (Arc::clone(&i), Arc::clone(&w));
