@@ -110,12 +110,16 @@ mod tests {
     fn throttles_repeated_calls() {
         let hits = Arc::new(AtomicU64::new(0));
         let h = Arc::clone(&hits);
+        // 直接用标量探针：不经过 Arc/原子量，排除测试脚手架本身的干扰。
+        let mut raw_calls = 0usize;
         for _ in 0..50 {
             info_throttled("unit-throttle-repeat", 10_000, || {
+                raw_calls += 1;
                 h.fetch_add(1, Ordering::Relaxed);
                 "x".to_string()
             });
         }
+        eprintln!("DIAG raw_calls={raw_calls} hits={}", hits.load(Ordering::Relaxed));
         assert_eq!(
             hits.load(Ordering::Relaxed),
             1,
