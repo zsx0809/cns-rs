@@ -160,15 +160,40 @@ else
 fi
 
 # 7. 内核能力探测（只提示，不阻断）
-if [ -e "/proc/net/xt_recent" ] || iptables -w -t nat -L >/dev/null 2>&1; then
-    ui_print "- ✓ nat 表可用（REDIRECT 模式）"
+#
+# 劫持方式自 v0.3.2 起固定为 eBPF（cgroup/connect4 + connect6），
+# iptables REDIRECT / TPROXY 两条路径已从代码中整体删除。
+# 因此这里不再检测 nattable / xt_REDIRECT，改为检测 eBPF 真正依赖的三件事：
+#   a) cgroup v2 已挂载且可写（attach 目标）
+#   b) 内核编译了 CONFIG_CGROUP_BPF（否则 BPF_PROG_ATTACH 返回 EINVAL）
+#   c) 能拿到 bpf 系统调用（SELinux 极严的 ROM 会拦截）
+CGROUP_OK=0
+if [ -d /sys/fs/cgroup ]; then
+    if [ -f /sys/fs/cgroup/cgroup.controllers ] || [ -f /sys/fs/cgroup/cgroup.procs ]; then
+        if [ -w /sys/fs/cgroup ]; then
+            ui_print "- ✓ cgroup v2 已挂载且可写（eBPF attach 目标）"
+            CGROUP_OK=1
+        else
+            ui_print "- ! cgroup v2 存在但不可写（权限/SELinux），eBPF 可能无法 attach"
+            CGROUP_OK=1
+        fi
+    else
+        ui_print "- ! /sys/fs/cgroup 存在但不是 cgroup v2 布局（缺 cgroup.controllers）"
+        ui_print "  多数现代 Android 内核是 v2；若确认是 v1 混合挂载，eBPF 模式不可用"
+    fi
 else
-    ui_print "- ! iptables nat 不可用，请确认内核带 xt_REDIRECT"
+    ui_print "- ! 找不到 /sys/fs/cgroup，eBPF 模式无法工作"
 fi
-if ip6tables -w -t nat -L >/dev/null 2>&1; then
-    ui_print "- ✓ IPv6 nat 可用"
+
+if [ -f /proc/kallsyms ] && grep -q "bpf_prog_attach\|__cgroup_bpf_attach" /proc/kallsyms 2>/dev/null; then
+    ui_print "- ✓ 内核含 cgroup BPF 支持"
 else
-    ui_print "- ! IPv6 nat 不可用（多数 ROM 正常，脚本会自动跳过 v6）"
+    # kallsyms 常被 kptr_restrict 屏蔽成全 0，此结果仅供参考，不阻断
+    ui_print "- ? 无法确认 CONFIG_CGROUP_BPF（kallsyms 可能被 kptr_restrict 屏蔽）"
+fi
+
+if [ "$CGROUP_OK" = "1" ]; then
+    ui_print "- ℹ️  反查挂载状态：刷完后执行 检测.sh，会显示内核里实际挂了哪些钩子"
 fi
 
 ui_print "==============================================="
@@ -183,7 +208,11 @@ ui_print "2) 开关（Termux / 终端模拟器）:"
 ui_print "   su -c /data/adb/modules/cns_rs/开启.sh"
 ui_print "   su -c /data/adb/modules/cns_rs/关闭.sh"
 ui_print "   su -c /data/adb/modules/cns_rs/检测.sh"
+ui_print "   su -c /data/adb/modules/cns_rs/检测.sh -q   # 跳过联网探测，只看内核状态"
 ui_print "   （ASCII 别名 start.sh / stop.sh / status.sh 等价）"
 ui_print ""
 ui_print "3) KSU / APatch 可直接点模块列表里的【操作】一键开关。"
+ui_print ""
+ui_print "4) 排障：进程活着但上不了网 → 执行 检测.sh，看「劫持」那一行。"
+ui_print "   ✗ 表示 eBPF 没挂上；⚠️  表示钩子不全；两者都请查 Core/client.log。"
 ui_print "==============================================="

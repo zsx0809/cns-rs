@@ -675,6 +675,148 @@ stop_rules() {
     fi
 }
 
+# ---------- eBPF 挂载状态查询 ----------
+# 进程活着 ≠ 劫持生效。cns-client 可能起来但 attach 失败（cgroup 路径不对、
+# CONFIG_CGROUP_BPF 关闭、被别的程序独占），此时进程健康而全站断网。
+# 这个函数直接问内核「cgroup 上到底挂了什么」，是唯一可信的判据。
+#
+# 输出两行：`count=<n>` 与每行 `  <attach_type>: <prog_name>`
+# 没有 python3 时输出 `unknown`，不猜测。
+ebpf_mount_status() {
+    _py=""
+    if command -v python3 >/dev/null 2>&1; then
+        _py="python3"
+    elif [ -x "/data/data/com.termux/files/usr/bin/python3" ]; then
+        _py="/data/data/com.termux/files/usr/bin/python3"
+    fi
+    if [ -z "$_py" ]; then
+        echo "unknown"
+        return 0
+    fi
+
+    "$_py" -c '
+import ctypes, os, sys
+SYS_bpf = 280
+BPF_PROG_QUERY = 16
+BPF_PROG_GET_FD_BY_ID = 13
+BPF_OBJ_GET_INFO_BY_FD = 15
+
+libc = ctypes.CDLL(None)
+
+class BpfQueryAttr(ctypes.Structure):
+    _fields_ = [
+        ("target_fd", ctypes.c_uint32),
+        ("attach_type", ctypes.c_uint32),
+        ("query_flags", ctypes.c_uint32),
+        ("attach_flags", ctypes.c_uint32),
+        ("prog_ids", ctypes.c_uint64),
+        ("prog_cnt", ctypes.c_uint32),
+    ]
+
+class BpfGetFdAttr(ctypes.Structure):
+    _fields_ = [
+        ("prog_id", ctypes.c_uint32),
+        ("next_id", ctypes.c_uint32),
+        ("open_flags", ctypes.c_uint32),
+    ]
+
+class BpfProgInfo(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("id", ctypes.c_uint32),
+        ("tag", ctypes.c_uint8 * 8),
+        ("jited_prog_len", ctypes.c_uint32),
+        ("xlated_prog_len", ctypes.c_uint32),
+        ("jited_prog_insns", ctypes.c_uint64),
+        ("xlated_prog_insns", ctypes.c_uint64),
+        ("load_time", ctypes.c_uint64),
+        ("created_by_uid", ctypes.c_uint32),
+        ("nr_map_ids", ctypes.c_uint32),
+        ("map_ids", ctypes.c_uint64),
+        ("name", ctypes.c_char * 16),
+    ]
+
+class BpfInfoAttr(ctypes.Structure):
+    _fields_ = [
+        ("bpf_fd", ctypes.c_uint32),
+        ("info_len", ctypes.c_uint32),
+        ("info", ctypes.c_uint64),
+    ]
+
+# attach_type: 3 = sock_ops, 10 = cgroup_inet4_connect, 11 = cgroup_inet6_connect
+TYPES = [(3, "sock_ops"), (10, "connect4"), (11, "connect6")]
+
+cgroups = []
+if os.path.exists("/proc/mounts"):
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] == "cgroup2" and os.path.isdir(parts[1]):
+                    cgroups.append(parts[1])
+    except Exception:
+        pass
+if not cgroups:
+    print("unknown")
+    sys.exit(0)
+
+found = []
+for cg in cgroups:
+    try:
+        cg_fd = os.open(cg, os.O_RDONLY)
+    except Exception:
+        continue
+    for atype, label in TYPES:
+        ids = (ctypes.c_uint32 * 32)()
+        q = BpfQueryAttr()
+        q.target_fd = cg_fd
+        q.attach_type = atype
+        q.prog_cnt = 32
+        q.prog_ids = ctypes.addressof(ids)
+        if libc.syscall(SYS_bpf, BPF_PROG_QUERY, ctypes.byref(q), ctypes.sizeof(q)) != 0:
+            continue
+        for i in range(q.prog_cnt):
+            g = BpfGetFdAttr()
+            g.prog_id = ids[i]
+            pfd = libc.syscall(SYS_bpf, BPF_PROG_GET_FD_BY_ID, ctypes.byref(g), ctypes.sizeof(g))
+            if pfd < 0:
+                continue
+            info = BpfProgInfo()
+            ia = BpfInfoAttr()
+            ia.bpf_fd = pfd
+            ia.info_len = ctypes.sizeof(info)
+            ia.info = ctypes.addressof(info)
+            if libc.syscall(SYS_bpf, BPF_OBJ_GET_INFO_BY_FD, ctypes.byref(ia), ctypes.sizeof(ia)) == 0:
+                name = info.name.decode("latin1", errors="ignore").strip("\x00")
+                found.append((label, name))
+            os.close(pfd)
+    os.close(cg_fd)
+
+print("count=%d" % len(found))
+for label, name in found:
+    print("  %s: %s" % (label, name))
+' 2>/dev/null || echo "unknown"
+}
+
+# 解析 ebpf_mount_status 的输出，判断「我们自己的」三类钩子是否都在
+ebpf_hijack_ready() {
+    _out=$(ebpf_mount_status)
+    case "$_out" in
+        unknown) echo "unknown"; return 0 ;;
+    esac
+    _c4=0; _c6=0; _so=0
+    echo "$_out" | grep -q "connect4:.*cns" && _c4=1
+    echo "$_out" | grep -q "connect6:.*cns" && _c6=1
+    echo "$_out" | grep -q "sock_ops:.*cns" && _so=1
+    if [ "$_c4" = "1" ] && [ "$_c6" = "1" ] && [ "$_so" = "1" ]; then
+        echo "ready"
+    elif [ "$_c4" = "1" ] || [ "$_c6" = "1" ] || [ "$_so" = "1" ]; then
+        echo "partial"
+    else
+        echo "missing"
+    fi
+}
+
 status_check() {
     echo "═════════════════════════════════════"
     PID=$(cat client.pid 2>/dev/null)
@@ -687,8 +829,49 @@ status_check() {
         echo "● 内存  : $RSS"
         echo "● 服务端: ${SERVER_HOST:-未解析}:${SERVER_PORT:-未解析}"
         echo "● 端口  : TCP $tproxy_port / DNS $DNS_PORT"
+
+        # 关键：进程活着 ≠ 劫持生效。
+        # attach 失败时进程完全健康，但流量一条都进不了隧道（全站断网且无日志）。
+        _hijack=$(ebpf_hijack_ready)
+        case "$_hijack" in
+            ready)
+                echo "● 劫持  : ✓ connect4 + connect6 + sock_ops 均已挂载"
+                ;;
+            partial)
+                echo "● 劫持  : ⚠️  仅有部分钩子挂上（应为 3 个），流量会漏："
+                ebpf_mount_status | sed 's/^/           /'
+                echo "           → 执行「关闭」再「开启」重建；若反复出现请查 client.log"
+                ;;
+            missing)
+                echo "● 劫持  : ✗ 没有任何 cns 钩子挂在内核上！"
+                echo "           进程虽在跑，但流量不会进隧道（= 完全没代理）。"
+                echo "           → 多半是 attach 失败：检查 /sys/fs/cgroup 是否可写、"
+                echo "             内核是否有 CONFIG_CGROUP_BPF、是否有别的程序独占该 attach_type。"
+                ;;
+            *)
+                echo "● 劫持  : ? 无法查询（缺少 python3），跳过核验"
+                ;;
+        esac
+        # 同一 cgroup 上的其它 eBPF 挂载（如 amy-v3）会与本模块并存，
+        # 两者链式生效，行为可能互相影响 —— 显式列出来，避免「怎么还有代理」的困惑。
+        if [ "$_hijack" != "unknown" ]; then
+            _others=$(ebpf_mount_status | grep -v "cns" | grep "^  " | head -5)
+            if [ -n "$_others" ]; then
+                echo "● 共存  : 检测到其它 eBPF 挂载（链式生效，可能影响行为）"
+                echo "$_others" | sed 's/^/           /'
+            fi
+        fi
     else
         echo "● 状态  : × 未运行"
+        # 未运行时残留挂载是更危险的状态：进程没了但内核还在劫持 → 全站断网。
+        _resid=$(ebpf_hijack_ready)
+        case "$_resid" in
+            ready|partial)
+                echo "● 残留  : ⚠️  进程已退出，但内核仍有 cns 钩子挂在 cgroup 上！"
+                echo "           这会导致「没开代理却上不了网」。执行一次「关闭」清理。"
+                ebpf_mount_status | sed 's/^/           /'
+                ;;
+        esac
     fi
     echo "═════════════════════════════════════"
 }
@@ -779,14 +962,69 @@ resolve_mode_soft() {
     return 0
 }
 
+# ---------- ebpf 子命令：内核挂载与白名单详情 ----------
+# 专治两类玄学故障：
+#   a) 进程活着但 attach 失败 → 全站断网、无日志
+#   b) 强杀后内核残留钩子 → 「关了代理还是上不了网」
+# 输出全部来自内核查询，不读本地文件，因此不受「pid 文件过期」误导。
+ebpf_report() {
+    echo "──── 内核 eBPF 挂载 ────"
+    _raw=$(ebpf_mount_status)
+    case "$_raw" in
+        unknown)
+            echo "  无法查询（缺少 python3）"
+            echo "  → Termux 里 pkg install python 后重试；或用 root shell 执行："
+            echo "    ls /sys/fs/bpf  # 仅 bpf fs 挂载时可见"
+            ;;
+        *)
+            echo "$_raw"
+            echo ""
+            _ready=$(ebpf_hijack_ready)
+            case "$_ready" in
+                ready)   echo "  判定: ✓ 三个钩子齐全（connect4 / connect6 / sock_ops）" ;;
+                partial) echo "  判定: ⚠️  钩子不全，部分流量不会被代理" ;;
+                missing) echo "  判定: ✗ 没有 cns 钩子（代理未生效或已退出）" ;;
+            esac
+            ;;
+    esac
+
+    echo ""
+    echo "──── 服务端直连白名单（权威方：client.log）────"
+    if [ -n "$SERVER_IPS" ]; then
+        echo "  本机解析结果: $SERVER_IPS"
+    else
+        echo "  本机解析结果: （未解析，可能 cns_server 缺失）"
+    fi
+    PID=$(cat client.pid 2>/dev/null)
+    if [ -n "$PID" ] && [ -d "/proc/$PID" ]; then
+        _allow=$(grep -a "eBPF direct-allow" client.log 2>/dev/null | sed 's/.*eBPF direct-allow: //' | head -10)
+        if [ -n "$_allow" ]; then
+            echo "  客户端实际写入的白名单:"
+            echo "$_allow" | sed 's/^/    /'
+            echo "  （以这一份为准。若某条隧道连接反复超时且 CPU 飙高，就是它不在上面）"
+        else
+            echo "  客户端白名单: 未在日志中找到（启动时日志级别可能是 warn）"
+            echo "  → 想看白名单，启动前设 RUST_LOG=info 再开启一次"
+        fi
+    else
+        echo "  客户端白名单: 进程未运行，无法核对（下次启动会打 info 日志）"
+    fi
+}
+
 case "$1" in
     start)  start_rules ;;
     stop)   stop_rules ;;
     status) derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; status_check ;;
+    ebpf)   derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; ebpf_report ;;
     test)   derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; run_tests ;;
     restart) stop_rules >/dev/null 2>&1; start_rules ;;
     *)
-        echo "用法: $0 {start|stop|restart|status|test}"
+        echo "用法: $0 {start|stop|restart|status|ebpf|test}"
+        echo "  start    开启代理（含一致性自检 + 连通性检测）"
+        echo "  stop     关闭代理并清理内核残留"
+        echo "  status   进程状态 + 内核劫持状态"
+        echo "  ebpf     内核 eBPF 挂载与白名单详情"
+        echo "  test     仅跑连通性检测"
         exit 1
         ;;
 esac
