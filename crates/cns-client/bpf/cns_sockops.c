@@ -50,17 +50,12 @@ struct client_tuple_key {
 // key 3 -> proxy_pid     (__u32)
 // key 4 -> dns_port      (__u32) 本地 DNS 中继端口（udp4/6_sendmsg 无连接发包的改写目标）
 // key 5 -> dns_v6_on     (__u32) key 4 对应的中继是否监听 IPv6（1 是 / 0 否）
-// key 6 -> dns_conn_port (__u32) 已连接 UDP/53（SOCK_DGRAM connect4/6）的改写目标端口
-// key 7 -> dns_conn_v6_on(__u32) key 6 对应的中继是否监听 IPv6（1 是 / 0 否）
 //
-// ⚠️ key 0、key 4、key 6 **不能混用**：
+// ⚠️ key 0 与 key 4 **不能混用**：
 //   - key 0（7750）只有 TCP 监听，仅用于 SOCK_STREAM；
-//   - key 4（7753）用于无连接 sendto()，中继必须用 raw/IP_TRANSPARENT 伪造原 DNS 源地址回包；
-//   - key 6（内部双栈 UDP 口）用于 Android netd 等先 connect() 再 send() 的 UDP/53：
-//     内核已把该 socket 的对端钉死为 127.0.0.1:key6（或 [::1]:key6），伪造原源地址回包会被内核丢弃，
-//     必须由 key 6 的中继 socket 直接 send_to 回包。
+//   - key 4（7753）用于无连接 UDP/53 sendto()，中继用 raw/IP_TRANSPARENT 伪造原 DNS 源地址回包。
 //
-// key 8..15 预留（ARRAY 大小必须与 Rust 侧 `create_map(..., 16, ...)` 一致，
+// key 6..15 预留（ARRAY 大小必须与 Rust 侧 `create_map(..., 16, ...)` 一致，
 // 否则 BPF verifier 会以「map 大小不匹配」拒绝加载）。
 //
 // ⚠️ 这里**没有**服务端 IP 槽位。服务端地址是多值的（一个域名可以解析出十几个
@@ -186,9 +181,7 @@ struct {
 #define STAT_UDP6_SELF_GID      12
 #define STAT_UDP6_V6_OFF        13  // 中继不监听 v6，v6 钩子放行
 #define STAT_UDP6_HIJACKED      14
-#define STAT_UDP4_CONN_HIJACKED 15  // connect4 劫持已连接 UDP/53 的次数（netd 走这条）
-#define STAT_UDP6_CONN_HIJACKED 16  // connect6 劫持已连接 UDP/53 的次数
-#define STAT_DGRAM_CONNECT_PASS 17  // connect4/6 放行非 53 UDP（如 QUIC/443）的次数
+#define STAT_DGRAM_CONNECT_PASS 15  // connect4/6 放行 SOCK_DGRAM（netd UDP/53 直连 & QUIC 放行由 iptables 控制）
 #define STAT_MAX                24
 
 struct {
@@ -302,30 +295,15 @@ static __attribute__((always_inline)) inline void record_udp6_orig_dst(
 
 SEC("cgroup/connect4")
 int cns_connect4(struct bpf_sock_addr *ctx) {
-    // 0. 必须按 socket 类型分流：cgroup/connect4 对 SOCK_STREAM (TCP) 与 SOCK_DGRAM (UDP)
-    //    都会触发。之前未检查 ctx->type，导致 Android netd 对 UDP/53 调 connect()、
-    //    Bilibili/Chrome 对 QUIC UDP/443 调 connect() 时全被改写成 127.0.0.1:7750（纯 TCP
-    //    监听口），且已连接的 UDP socket 不会再触发 udp4_sendmsg，造成 DNS 全挂 + QUIC 异常。
-    if (ctx->type == CNS_SOCK_DGRAM) {
-        if (ctx->user_port != bpf_htons(53)) {
-            stat_inc(STAT_DGRAM_CONNECT_PASS);
-            return 1;
-        }
-        if (is_v4_local(ctx->user_ip4) || check_self_pid_gid() != 0) {
-            return 1;
-        }
-        __u32 k_conn_port = 6;
-        __u32 *pdport = bpf_map_lookup_elem(&cns_config_map, &k_conn_port);
-        if (!pdport || *pdport == 0) {
-            return 1;
-        }
-        record_udp4_orig_dst(ctx->user_ip4, ctx->user_port, 0);
-        ctx->user_ip4 = 0x0100007f;
-        ctx->user_port = bpf_htons((__u16)*pdport);
-        stat_inc(STAT_UDP4_CONN_HIJACKED);
-        return 1;
-    }
+    // 0. 仅拦截 SOCK_STREAM (TCP)：
+    //    - Android netd 对 UDP/53 使用 connect()+send()+recvfrom(&from) 且校验 from == nsap，
+    //      若在 connect4 里改写为 127.0.0.1，netd 会丢弃全部回包并超时 5s（本内核又禁用了 recvmsg 钩子）；
+    //      与 v0.3.1 (14f5d78) 一致：connect4 直接放行 UDP/53，让 netd 直通运营商内网 DNS（~30ms）。
+    //    - 非 53 的 SOCK_DGRAM（如 QUIC/443）同样不在 connect4 误改写到 TCP 7750，由 blockQuic 规则处理。
     if (ctx->type != CNS_SOCK_STREAM) {
+        if (ctx->type == CNS_SOCK_DGRAM) {
+            stat_inc(STAT_DGRAM_CONNECT_PASS);
+        }
         return 1;
     }
 
@@ -365,35 +343,11 @@ int cns_connect4(struct bpf_sock_addr *ctx) {
 
 SEC("cgroup/connect6")
 int cns_connect6(struct bpf_sock_addr *ctx) {
-    // 0. 同 connect4：仅 SOCK_STREAM 进 TCP 透明代理；SOCK_DGRAM:53 进连接态 DNS 中继。
-    if (ctx->type == CNS_SOCK_DGRAM) {
-        if (ctx->user_port != bpf_htons(53)) {
-            stat_inc(STAT_DGRAM_CONNECT_PASS);
-            return 1;
-        }
-        if (is_v6_local(ctx->user_ip6) || check_self_pid_gid() != 0) {
-            return 1;
-        }
-        __u32 k_conn_v6 = 7;
-        __u32 *pv6 = bpf_map_lookup_elem(&cns_config_map, &k_conn_v6);
-        if (!pv6 || *pv6 == 0) {
-            return 1;
-        }
-        __u32 k_conn_port = 6;
-        __u32 *pdport = bpf_map_lookup_elem(&cns_config_map, &k_conn_port);
-        if (!pdport || *pdport == 0) {
-            return 1;
-        }
-        record_udp6_orig_dst(ctx->user_ip6, ctx->user_port, 0);
-        ctx->user_ip6[0] = 0;
-        ctx->user_ip6[1] = 0;
-        ctx->user_ip6[2] = 0;
-        ctx->user_ip6[3] = bpf_htonl(1);
-        ctx->user_port = bpf_htons((__u16)*pdport);
-        stat_inc(STAT_UDP6_CONN_HIJACKED);
-        return 1;
-    }
+    // 0. 同 connect4：仅拦截 SOCK_STREAM，放行 SOCK_DGRAM（含 netd UDP/53 与 QUIC/443）。
     if (ctx->type != CNS_SOCK_STREAM) {
+        if (ctx->type == CNS_SOCK_DGRAM) {
+            stat_inc(STAT_DGRAM_CONNECT_PASS);
+        }
         return 1;
     }
 

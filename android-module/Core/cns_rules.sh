@@ -475,6 +475,7 @@ start_rules() {
             ;;
         *)
             echo "🚧 QUIC 拦截: 关闭（blockQuic=$blockQuic，UDP/443 直连放行）"
+            echo "   ⚠️  eBPF 模式不转发 UDP/443；若运营商卡拦截 UDP/443，B 站等 QUIC 应用会卡顿/打不开，请设 blockQuic='1'"
             ;;
     esac
 
@@ -998,14 +999,11 @@ status_check() {
             if [ -n "$_el" ]; then
                 _calls=$(printf '%s' "$_el" | sed -n 's/.*udp4: calls=\([0-9]*\).*/\1/p')
                 _hij=$(printf '%s' "$_el" | sed -n 's/.*udp4:.*hijacked=\([0-9]*\).*/\1/p')
-                _conn4=$(printf '%s' "$_el" | sed -n 's/.*udp4:.*conn=\([0-9]*\).*/\1/p')
-                _conn6=$(printf '%s' "$_el" | sed -n 's/.*udp6:.*conn=\([0-9]*\).*/\1/p')
-                _tot_dns=$(( ${_hij:-0} + ${_conn4:-0} + ${_conn6:-0} ))
                 if [ -n "$_calls" ]; then
-                    if [ "$_tot_dns" -gt 0 ]; then
-                        echo "● UDP53 : ✓ 已劫持 $_tot_dns 次 (sendmsg=${_hij:-0}, connect4=${_conn4:-0}, connect6=${_conn6:-0})"
+                    if [ "${_hij:-0}" -gt 0 ]; then
+                        echo "● UDP53 : ✓ sendmsg 已劫持 ${_hij} 次 (共调用 $_calls 次；netd 已连接查询按直连放行)"
                     elif [ "$_calls" = "0" ]; then
-                        echo "● UDP53 : ⚠ 暂无 DNS 劫持记录 (sendmsg calls=0, connect=0)"
+                        echo "● UDP53 : ⚠ 暂无无连接 UDP/53 劫持记录 (calls=0；netd 已连接 DNS 直连放行)"
                     else
                         echo "● UDP53 : ⚠ sendmsg 调用 $_calls 次但 0 次劫持（看 not53/loopback/self_gid）"
                     fi

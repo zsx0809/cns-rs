@@ -492,7 +492,6 @@ impl EbpfManager {
         server_port: u16,
         proxy_pid: u32,
         dns_listen: Option<SocketAddr>,
-        dns_conn_listen: Option<SocketAddr>,
     ) -> io::Result<Self> {
         let elf = CNS_BPF_ELF;
         let cgroup_file = File::open(cgroup_path)?;
@@ -545,18 +544,6 @@ impl EbpfManager {
             _ => 0,
         };
         Self::map_update(cfg_map_fd, &k_dns_v6, &v_dns_v6)?;
-
-        // key 6 = 已连接 UDP/53 (connect4/6 SOCK_DGRAM) 目标端口；key 7 = 该端口是否监听 IPv6
-        let k_dns_conn: u32 = 6;
-        let v_dns_conn: u32 = dns_conn_listen.map(|a| a.port() as u32).unwrap_or(0);
-        Self::map_update(cfg_map_fd, &k_dns_conn, &v_dns_conn)?;
-
-        let k_dns_conn_v6: u32 = 7;
-        let v_dns_conn_v6: u32 = match dns_conn_listen {
-            Some(SocketAddr::V6(_)) => 1,
-            _ => 0,
-        };
-        Self::map_update(cfg_map_fd, &k_dns_conn_v6, &v_dns_conn_v6)?;
 
         // ---- 服务端地址白名单 ----
         let allow_keys = build_allow_keys(server_ips, server_port);
@@ -802,11 +789,9 @@ impl EbpfManager {
             debug!("eBPF state written to {}", state_path.display());
         }
 
-        let dns_desc = match (dns_listen, dns_conn_listen) {
-            (Some(a), Some(c)) => format!("{a} (conn={c})"),
-            (Some(a), None) => format!("{a}"),
-            (None, Some(c)) => format!("conn={c}"),
-            (None, None) => "off".to_string(),
+        let dns_desc = match dns_listen {
+            Some(a) => format!("{a}"),
+            None => "off".to_string(),
         };
         info!(
             "eBPF transparent proxy attached to {:?} \
@@ -1268,10 +1253,10 @@ impl EbpfManager {
     fn format_stats_by_fd(map_fd: RawFd) -> String {
         let s = Self::read_stats_by_fd(map_fd);
         format!(
-            "udp4: calls={} hijacked={} conn={} not53={} loopback={} self_pid={} self_gid={} no_dnsport={} | \
-             udp6: calls={} hijacked={} conn={} not53={} loopback={} self_pid={} self_gid={} v6_off={} no_dnsport={} | dgram_pass={}",
-            s[0], s[6], s[15], s[1], s[3], s[4], s[5], s[2],
-            s[7], s[14], s[16], s[8], s[10], s[11], s[12], s[13], s[9], s[17]
+            "udp4: calls={} hijacked={} not53={} loopback={} self_pid={} self_gid={} no_dnsport={} | \
+             udp6: calls={} hijacked={} not53={} loopback={} self_pid={} self_gid={} v6_off={} no_dnsport={} | dgram_pass={}",
+            s[0], s[6], s[1], s[3], s[4], s[5], s[2],
+            s[7], s[14], s[8], s[10], s[11], s[12], s[13], s[9], s[15]
         )
     }
 

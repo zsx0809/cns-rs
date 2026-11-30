@@ -162,38 +162,12 @@ impl LocalDnsRelay {
 
     /// 用外部已绑定的 socket 跑主循环（便于先建监听、后切 GID）
     pub async fn run_loop_with_socket(self: Arc<Self>, socket: Arc<UdpSocket>) -> io::Result<()> {
-        self.run_loop_with_sockets(socket, None).await
-    }
-
-    /// 双入口主循环：
-    /// * `sendmsg_sock`：无连接 `udp4/6_sendmsg` 劫持入口（必须用 raw/transparent 伪造原 DNS 源地址回包）；
-    /// * `connected_sock`：已连接 `SOCK_DGRAM` `connect4/6` 劫持入口（如 Android `netd`，必须由本 socket 直接回包）。
-    pub async fn run_loop_with_sockets(
-        self: Arc<Self>,
-        sendmsg_sock: Arc<UdpSocket>,
-        connected_sock: Option<Arc<UdpSocket>>,
-    ) -> io::Result<()> {
-        match connected_sock {
-            Some(conn_sock) => {
-                let r1 = Arc::clone(&self).serve_dns_socket(sendmsg_sock, false);
-                let r2 = self.serve_dns_socket(conn_sock, true);
-                tokio::try_join!(r1, r2).map(|((), ())| ())
-            }
-            None => self.serve_dns_socket(sendmsg_sock, false).await,
-        }
-    }
-
-    async fn serve_dns_socket(
-        self: Arc<Self>,
-        socket: Arc<UdpSocket>,
-        is_connected: bool,
-    ) -> io::Result<()> {
         let listen_addr = socket.local_addr()?;
         debug!(
-            "local DNS relay listening on UDP {listen_addr} (connected={is_connected}, AAAA filter={})",
+            "local DNS relay listening on UDP {listen_addr} (AAAA filter={})",
             self.config.block_ipv6
         );
-        if !is_connected && self.config.block_ipv6 {
+        if self.config.block_ipv6 {
             if let Some(w) = ipv6_availability_warning().await {
                 warn!("{w}");
             }
@@ -226,7 +200,7 @@ impl LocalDnsRelay {
 
             let total = self.stats.queries.fetch_add(1, Ordering::Relaxed) + 1;
             info_throttled("dns-recv", 1000, || {
-                format!("DNS rx {len}B from {peer} (connected={is_connected}, orig_dst hint {orig_dst}) total={total}")
+                format!("DNS rx {len}B from {peer} (orig_dst hint {orig_dst}) total={total}")
             });
 
             let query = buf[..len].to_vec();
@@ -234,7 +208,7 @@ impl LocalDnsRelay {
             let sock = Arc::clone(&socket);
 
             tokio::spawn(async move {
-                if let Err(e) = relay.handle_one(sock, peer, orig_dst, query, is_connected).await {
+                if let Err(e) = relay.handle_one(sock, peer, orig_dst, query).await {
                     info_throttled("dns-fail-outer", 1000, || {
                         format!("DNS query {peer} -> {orig_dst} failed: {e}")
                     });
@@ -249,7 +223,6 @@ impl LocalDnsRelay {
         peer: SocketAddr,
         orig_dst: SocketAddr,
         query: Vec<u8>,
-        is_connected: bool,
     ) -> io::Result<()> {
         // 失败计数与日志统一在这里收口。
         //
@@ -324,7 +297,7 @@ impl LocalDnsRelay {
                 if let Some((key, ttl)) = cache_key_of(&query) {
                     self.put_cache(key, nodata.clone(), ttl.max(5));
                 }
-                return self.reply(relay_sock, peer, orig_dst, &nodata, is_connected).await;
+                return self.reply(relay_sock, peer, orig_dst, &nodata).await;
             }
         }
 
@@ -339,7 +312,7 @@ impl LocalDnsRelay {
                 }
                 self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.served.fetch_add(1, Ordering::Relaxed);
-                return self.reply(relay_sock, peer, orig_dst, &msg, is_connected).await;
+                return self.reply(relay_sock, peer, orig_dst, &msg).await;
             }
         }
 
@@ -428,7 +401,7 @@ impl LocalDnsRelay {
         }
         self.stats.served.fetch_add(1, Ordering::Relaxed);
 
-        self.reply(relay_sock, peer, orig_dst, &answer, is_connected).await
+        self.reply(relay_sock, peer, orig_dst, &answer).await
     }
 
     /// `orig` 模式沿用 App 原本的目标 DNS；`fixed` 模式恒用配置列表。
@@ -482,28 +455,15 @@ impl LocalDnsRelay {
         g.insert(key, CachedAnswer { msg, expires: Instant::now() + Duration::from_secs(ttl) });
     }
 
-    /// 源地址镜像回包：
-    /// * 已连接 UDP socket (`is_connected=true`，如 `netd`)：内核已将该 socket 的对端钉死为本中继，
-    ///   必须直接用 `relay_sock.send_to` 回包（伪造原 DNS 源地址会被内核丢弃）；
-    /// * 无连接 UDP socket (`is_connected=false`)：优先 raw socket (v4) / `IP_TRANSPARENT` (v4/v6)
-    ///   伪造原目标源地址，最后才退化回 relay socket。
+    /// 源地址镜像回包：优先 raw socket (v4) / `IP_TRANSPARENT` (v4/v6) 伪造原目标源地址，
+    /// 最后退化回 relay socket。
     async fn reply(
         &self,
         relay_sock: Arc<UdpSocket>,
         peer: SocketAddr,
         orig_dst: SocketAddr,
         payload: &[u8],
-        is_connected: bool,
     ) -> io::Result<()> {
-        if is_connected {
-            relay_sock.send_to(payload, peer).await?;
-            self.stats.transparent_replies.fetch_add(1, Ordering::Relaxed);
-            info_throttled("dns-reply-conn", 2000, || {
-                format!("DNS reply to connected socket -> {peer} (orig={orig_dst})")
-            });
-            return Ok(());
-        }
-
         let canon_peer = cns_core::net_addr::canonicalize_addr(peer);
         let canon_orig = cns_core::net_addr::canonicalize_addr(orig_dst);
 
