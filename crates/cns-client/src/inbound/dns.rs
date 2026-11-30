@@ -12,7 +12,7 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use crate::logutil::{info_throttled, warn_throttled};
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
 /// 本地 DNS 中继。
 ///
@@ -213,14 +213,15 @@ impl LocalDnsRelay {
             let sock = Arc::clone(&socket);
 
             tokio::spawn(async move {
+                // `handle_one` 取走 self（Arc），所以失败计数与日志都在它内部做，
+                // 这里只保留调用。早期版本在这里再摸 relay.stats 会 E0382
+                // （borrow of moved value）—— 编译期就挡住了，不会带到设备上。
                 if let Err(e) = relay.handle_one(sock, peer, orig_dst, query).await {
-                    // ② 这条以前是 trace，info 级别下**完全静默** ——
-                    // 「DNS 全挂但日志一行没有」的根因就在这。提到 info
-                    // （仍限流），失败一定有痕迹。
-                    info_throttled("dns-fail", 1000, || {
+                    // ② 兜底日志：handle_one 内部的行如果因为提前 return 没打，
+                    // 至少这里还有一条。以前这里完全没有痕迹。
+                    info_throttled("dns-fail-outer", 1000, || {
                         format!("DNS query {peer} -> {orig_dst} failed: {e}")
                     });
-                    relay.stats.failures.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
@@ -233,8 +234,28 @@ impl LocalDnsRelay {
         orig_dst: SocketAddr,
         query: Vec<u8>,
     ) -> io::Result<()> {
+        // 失败计数与日志统一在这里收口。
+        //
+        // 为什么不在调用点做：`handle_one` 取走 Arc<Self>，调用点再访问
+        // `relay.stats` 就是 E0382（编译期挡住）。把收口放在函数内部，
+        // 还顺带解决了「多处 return Err 时漏计数」的问题 —— 每个失败出口
+        // 都经过 `fail()`。
+        macro_rules! fail {
+            ($stage:expr, $err:expr) => {{
+                let e = $err;
+                self.stats.failures.fetch_add(1, Ordering::Relaxed);
+                // 各出口自己已有更具体的日志时不重复打；
+                // 这个宏保证「计数」不会因为新增 return 路径而漏掉。
+                let _ = $stage;
+                return Err(e);
+            }};
+        }
+
         if query.len() < 12 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "short DNS message"));
+            fail!(
+                "parse",
+                io::Error::new(io::ErrorKind::InvalidData, "short DNS message")
+            );
         }
 
         // 0. 取回「App 原本要查的 DNS 服务器」。
@@ -267,7 +288,7 @@ impl LocalDnsRelay {
                     // ④ map miss = 钩子没记账或键对不上。
                     // 此时用的是 cmsg/兜底值，dns_mode=orig 的分流已失效 ——
                     // 必须可见，否则「能解析但走错上游」无从发现。
-                    info_throttled("dns-origdst-miss", 1000, || {
+                    warn_throttled("dns-origdst-miss", 1000, || {
                         format!(
                             "DNS udp_dst_map MISS for peer {peer}; fallback orig_dst={orig_dst} \
                              (sendmsg 钩子未记账，或键不一致)"
@@ -318,11 +339,10 @@ impl LocalDnsRelay {
                          dns_upstream 也为空）——请检查 dns_mode 与 dns_upstream 配置"
                     ),
                 );
-                self.stats.failures.fetch_add(1, Ordering::Relaxed);
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "no usable DNS upstream",
-                ));
+                fail!(
+                    "pick-upstream",
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no usable DNS upstream")
+                );
             }
         };
 
@@ -360,8 +380,7 @@ impl LocalDnsRelay {
                         channel.tunnel_builds()
                     )
                 });
-                self.stats.failures.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
+                fail!("tunnel-err", e);
             }
             Err(_) => {
                 info_throttled("dns-tunnel-timeout", 1000, || {
@@ -372,20 +391,18 @@ impl LocalDnsRelay {
                         channel.tunnel_builds()
                     )
                 });
-                self.stats.failures.fetch_add(1, Ordering::Relaxed);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "tunnel dns query timed out",
-                ));
+                fail!(
+                    "tunnel-timeout",
+                    io::Error::new(io::ErrorKind::TimedOut, "tunnel dns query timed out")
+                );
             }
         };
 
         if answer.len() < 12 {
-            self.stats.failures.fetch_add(1, Ordering::Relaxed);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "upstream DNS answer too short",
-            ));
+            fail!(
+                "short-answer",
+                io::Error::new(io::ErrorKind::InvalidData, "upstream DNS answer too short")
+            );
         }
 
         // 5. 写缓存（按应答里的真实 TTL）
@@ -486,7 +503,7 @@ impl LocalDnsRelay {
                     }
                 }
             } else {
-                info_throttled("dns-reply-notv4", 2000, || {
+                warn_throttled("dns-reply-notv4", 2000, || {
                     format!("DNS reply: peer/orig_dst 非 v4 组合，无法用 raw（peer={peer}, orig={orig_dst}）")
                 });
             }
@@ -494,7 +511,7 @@ impl LocalDnsRelay {
             match relay_sock.send_to(payload, peer).await {
                 Ok(_) => {
                     self.stats.fallback_replies.fetch_add(1, Ordering::Relaxed);
-                    info_throttled("dns-reply-fallback-ebpf", 2000, || {
+                    warn_throttled("dns-reply-fallback-ebpf", 2000, || {
                         format!(
                             "DNS reply via relay socket (源=中继地址，多数解析器会丢弃): -> {peer}"
                         )
