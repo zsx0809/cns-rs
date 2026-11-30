@@ -308,6 +308,9 @@ pub struct EbpfManager {
     allow_ip_map_fd: RawFd,
     cookie_dst_map_fd: RawFd,
     tuple_dst_map_fd: RawFd,
+    /// eBPF 侧诊断计数器。用于回答「UDP/53 钩子到底有没有被内核调用过」——
+    /// 这个问题从用户态日志完全看不出来，而它决定了下一步该修钩子还是修中继。
+    stats_map_fd: RawFd,
 }
 
 /// 由服务端地址列表构造 `allow_ip_map` 的全部键。
@@ -497,6 +500,11 @@ impl EbpfManager {
         let udp_dst_map_fd =
             Self::create_map(BPF_MAP_TYPE_LRU_HASH, 20, 20, 8192, "udp_dst")?;
 
+        // 诊断计数器（key=u32 槽位，value=u64）。见 cns_sockops.c 的 STAT_* 定义。
+        // 这是判断「UDP/53 钩子到底有没有被调用」的唯一可靠手段：
+        // 用户态日志看不到内核里发生的事情。
+        let stats_map_fd = Self::create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 16, "cns_stats")?;
+
         let cookie_dst_map_fd =
             Self::create_map(BPF_MAP_TYPE_LRU_HASH, 8, 20, 65536, "cookie_dst")?;
         let tuple_dst_map_fd =
@@ -552,7 +560,7 @@ impl EbpfManager {
         if allow_keys.is_empty() {
             // 空白名单 = 完全没有防自连判据，隧道连接必然成环。
             // 这是装配错误，不能带着跑。
-            Self::cleanup_fds(&[cfg_map_fd, allow_ip_map_fd, cookie_dst_map_fd]);
+            Self::cleanup_fds(&[cfg_map_fd, allow_ip_map_fd, stats_map_fd, cookie_dst_map_fd]);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "server_ips is empty: eBPF anti-loop whitelist would be empty; \
@@ -571,6 +579,7 @@ impl EbpfManager {
         map_table.insert("cns_config_map".to_string(), cfg_map_fd);
         map_table.insert("allow_ip_map".to_string(), allow_ip_map_fd);
         map_table.insert("udp_dst_map".to_string(), udp_dst_map_fd);
+        map_table.insert("cns_stats_map".to_string(), stats_map_fd);
         map_table.insert("cookie_dst_map".to_string(), cookie_dst_map_fd);
         map_table.insert("tuple_dst_map".to_string(), tuple_dst_map_fd);
 
@@ -587,6 +596,7 @@ impl EbpfManager {
                 Self::cleanup_fds(&[
                     cfg_map_fd,
                     allow_ip_map_fd,
+                    stats_map_fd,
                     cookie_dst_map_fd,
                     tuple_dst_map_fd,
                 ]);
@@ -607,6 +617,7 @@ impl EbpfManager {
                 Self::cleanup_fds(&[
                     cfg_map_fd,
                     allow_ip_map_fd,
+                    stats_map_fd,
                     cookie_dst_map_fd,
                     tuple_dst_map_fd,
                     prog_c4,
@@ -628,6 +639,7 @@ impl EbpfManager {
                 Self::cleanup_fds(&[
                     cfg_map_fd,
                     allow_ip_map_fd,
+                    stats_map_fd,
                     cookie_dst_map_fd,
                     tuple_dst_map_fd,
                     prog_c4,
@@ -742,6 +754,10 @@ impl EbpfManager {
         state.push_str(&format!("pid={proxy_pid}\n"));
         state.push_str(&format!("cgroup={}\n", cgroup_path.display()));
         state.push_str(&format!("allow_ip_entries={}\n", allow_keys.len()));
+        // 刻意**不**把内核计数器写进状态文件：
+        // 这张表只在 attach 时写一次，那一刻计数器必然全 0（还没流量）。
+        // 写进去只会让人误读成「钩子一次都没被调用」——比没有更糟。
+        // 实时值走定期日志（`ebpf udp4: calls=...` 那行），脚本从 client.log 取。
         for (label, fd) in [
             ("connect4", prog_c4),
             ("connect6", prog_c6),
@@ -796,6 +812,7 @@ impl EbpfManager {
             allow_ip_map_fd,
             cookie_dst_map_fd,
             tuple_dst_map_fd,
+            stats_map_fd,
         })
     }
 
@@ -1175,6 +1192,69 @@ impl EbpfManager {
             }
             _ => None,
         }
+    }
+
+    /// 读 eBPF 诊断计数器。
+    ///
+    /// 返回值的语义（顺序与 C 侧 STAT_* 宏一致）：
+    /// `[udp4_calls, udp4_not53, udp4_no_dnsport, udp4_loopback, udp4_self_pid,
+    ///   udp4_self_gid, udp4_hijacked, udp6_calls, udp6_not53, udp6_no_dnsport,
+    ///   udp6_loopback, udp6_self_pid, udp6_self_gid, udp6_v6_off, udp6_hijacked, _]`
+    ///
+    /// **为什么必须有这个**：UDP/53 钩子是否真的被内核调用过，从用户态
+    /// 完全观察不到。日志里没有 DNS 包时只有两种可能，且修法完全相反：
+    ///   * `udp4_calls == 0` —— 钩子压根没被调用（不在调用路径上 / attach 无效）
+    ///   * `udp4_calls > 0` 但 `udp4_hijacked == 0` —— 被某条放行判据弹回了
+    /// 有了计数就能一次判断，不用再靠猜。
+    pub fn read_stats(&self) -> Vec<u64> {
+        Self::read_stats_by_fd(self.stats_map_fd)
+    }
+
+    /// 按裸 fd 读统计（结构体构造**之前**也能用 —— 状态文件写入就在那时）。
+    fn read_stats_by_fd(map_fd: RawFd) -> Vec<u64> {
+        let mut out = vec![0u64; 16];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let key = i as u32;
+            let mut val: u64 = 0;
+            let attr = BpfAttrMapOp {
+                map_fd: map_fd as u32,
+                pad0: 0,
+                key: &key as *const _ as u64,
+                value_or_next_key: &mut val as *mut _ as u64,
+                flags: 0,
+            };
+            let ret = unsafe {
+                libc::syscall(
+                    SYS_BPF,
+                    BPF_MAP_LOOKUP_ELEM,
+                    &attr as *const _ as *const libc::c_void,
+                    std::mem::size_of::<BpfAttrMapOp>(),
+                )
+            };
+            // 读不到就当 0：诊断数据缺失不该影响主流程
+            if ret == 0 {
+                *slot = val;
+            }
+        }
+        out
+    }
+
+    /// 把诊断计数器格式化成一行人类可读的摘要，供定期日志与状态文件使用。
+    ///
+    /// 只打印**有意义**的部分：`not53` 是绝大多数（每个普通 UDP 包都会进来一次），
+    /// 全打出来只会淹没关键信息。
+    pub fn format_stats(&self) -> String {
+        Self::format_stats_by_fd(self.stats_map_fd)
+    }
+
+    fn format_stats_by_fd(map_fd: RawFd) -> String {
+        let s = Self::read_stats_by_fd(map_fd);
+        format!(
+            "udp4: calls={} hijacked={} not53={} loopback={} self_pid={} self_gid={} no_dnsport={} | \
+             udp6: calls={} hijacked={} not53={} loopback={} self_pid={} self_gid={} v6_off={} no_dnsport={}",
+            s[0], s[6], s[1], s[3], s[4], s[5], s[2],
+            s[7], s[14], s[8], s[10], s[11], s[12], s[13], s[9]
+        )
     }
 
     /// 读内核分配的程序 id（`bpf_prog_info.id`）。

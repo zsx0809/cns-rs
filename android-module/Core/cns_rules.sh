@@ -947,6 +947,34 @@ status_check() {
                 echo "● 劫持  : ? 无法查询（缺少 python3），跳过核验"
                 ;;
         esac
+        # 内核侧 UDP/53 计数器：判断「sendmsg 钩子到底有没有被调用过」。
+        #
+        # 这是 DNS 不工作的唯一分诊依据，而用户态平常根本看不出来：
+        #   钩子挂了 ≠ 钩子被调用。attach 成功但程序不在调用路径上时，
+        #   日志里只会「一个 DNS 包都没有」，看不出是没调用还是被放行弹回。
+        # 客户端每 30 s 打一行 `ebpf udp4: calls=N hijacked=N ...`，这里取最新一行。
+        if [ -f client.log ]; then
+            _el=$(grep -a "ebpf udp4:" client.log 2>/dev/null | tail -n 1)
+            if [ -n "$_el" ]; then
+                _calls=$(printf '%s' "$_el" | sed -n 's/.*udp4: calls=\([0-9]*\).*/\1/p')
+                _hij=$(printf '%s' "$_el" | sed -n 's/.*hijacked=\([0-9]*\).*/\1/p')
+                if [ -n "$_calls" ]; then
+                    if [ "$_calls" = "0" ]; then
+                        echo "● UDP53 : ⚠ 内核从未调用 sendmsg 钩子（calls=0）"
+                        echo "           钩子挂上了，但没有任何 UDP 包进入本程序。"
+                        echo "           → 系统 DNS 查询不走本 cgroup 的 sendmsg，"
+                        echo "             需要改用 socket 绑定层（BPF_CGROUP_INET4_GETSOCKOPT/BIND）。"
+                    elif [ "${_hij:-0}" = "0" ]; then
+                        echo "● UDP53 : ⚠ 钩子被调用 $_calls 次，但 0 次劫持"
+                        echo "           → 全被放行判据弹回，看同一行的 not53/loopback/self_gid 分布。"
+                    else
+                        echo "● UDP53 : ✓ 钩子调用 $_calls 次，劫持 $_hij 次"
+                    fi
+                    echo "           明细: $(printf '%s' "$_el" | sed -n 's/.*ebpf //p')"
+                fi
+            fi
+        fi
+
         # 同一 cgroup 上的其它 eBPF 挂载会与本模块并存（链式生效，行为可能互相影响）。
         # 判据必须是「id 不在我们的状态文件里」，而不是「名字不含 cns」——
         # 我们自己的程序名本来就是 cgroup_connect4 这类，不含 cns。

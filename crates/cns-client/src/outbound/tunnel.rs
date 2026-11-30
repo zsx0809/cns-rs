@@ -9,9 +9,12 @@ use cns_core::transport::{
     connect_any_mss, pump_bidirectional_with_prefill, read_response_head, response_is_ok,
     BufferPool,
 };
+use crate::logutil::info_throttled;
 use std::io;
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
+use tracing::warn;
 
 pub struct CnsClientTunnel;
 
@@ -58,8 +61,31 @@ impl CnsClientTunnel {
     {
         // tun_mtu 非 0 时在 connect 之前钳 MSS —— MTU 黑洞（大文件传到固定字节数就卡死）
         // 的用户态解法，与 README 承诺的字段对齐；默认 0 = 保持原行为。
+        // TCP 会话这条路以前**一条日志都没有** —— 于是「连接被 reset」
+        // 只能看到最外层一句 os error 104，完全无法区分是：
+        //   a) 拨号到服务端就失败（网络/端口不通）
+        //   b) 拨通了但握手被服务端拒
+        //   c) 握手成功、数据泵中途被打断
+        // 三者修法完全不同，所以拨号 / 握手 / 泵三个阶段各留一条。
+        let started = Instant::now();
+        info_throttled("tcp-tunnel-dial", 1000, || {
+            format!(
+                "TCP tunnel dial {} -> {target_host} (tfo={}, mtu={}, mode={})",
+                config.cns_server, config.enable_tfo, config.tun_mtu, config.outbound_mode
+            )
+        });
+
         let mut server_stream =
-            connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu).await?;
+            connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu)
+                .await
+                .map_err(|e| {
+                    warn!(
+                        "TCP tunnel dial FAILED {} for {target_host} after {:?}: {e}",
+                        config.cns_server,
+                        started.elapsed()
+                    );
+                    e
+                })?;
 
         // 根据出站模式构造首包并确定 pump 的 cipher
         let (handshake_bytes, effective_cipher, error_prefix) =
@@ -107,6 +133,10 @@ impl CnsClientTunnel {
         timeout(config.timeout(), server_stream.write_all(&handshake_bytes))
             .await
             .map_err(|_| {
+                warn!(
+                    "TCP tunnel handshake write TIMEOUT for {target_host} after {:?}",
+                    started.elapsed()
+                );
                 io::Error::new(io::ErrorKind::TimedOut, "handshake write timed out")
             })??;
 
@@ -119,14 +149,26 @@ impl CnsClientTunnel {
         .await?;
         if !response_is_ok(&head) {
             let text = String::from_utf8_lossy(&head).to_string();
+            warn!(
+                "TCP tunnel {error_prefix} for {target_host}: {}",
+                text.trim()
+            );
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("{error_prefix}: {}", text.trim()),
             ));
         }
+        info_throttled("tcp-tunnel-ready", 1000, || {
+            format!(
+                "TCP tunnel ready {target_host} in {:?} (sticky={}B)",
+                started.elapsed(),
+                sticky.len()
+            )
+        });
 
         // 借用共享池：BufferPool 内部是 Arc，按引用传给 pump 即可
-        pump_bidirectional_with_prefill(
+        let pump_started = Instant::now();
+        let result = pump_bidirectional_with_prefill(
             local_stream,
             server_stream,
             effective_cipher,
@@ -136,7 +178,26 @@ impl CnsClientTunnel {
             // 服务端响应之后的粘包（密文，由 pump 按本方向游标解密）
             sticky.to_vec(),
         )
-        .await
+        .await;
+
+        // 泵阶段结束（正常关闭或出错）。区分两者很重要：
+        // 正常关闭 = 应用主动断开；出错 = 隧道中途被打断（reset/timeout）。
+        match &result {
+            Ok(()) => {
+                info_throttled("tcp-pump-ok", 2000, || {
+                    format!("TCP tunnel {target_host} closed cleanly after {:?}", pump_started.elapsed())
+                });
+            }
+            Err(e) => {
+                info_throttled("tcp-pump-err", 1000, || {
+                    format!(
+                        "TCP tunnel {target_host} pump FAILED after {:?}: {e}",
+                        pump_started.elapsed()
+                    )
+                });
+            }
+        }
+        result
     }
 }
 

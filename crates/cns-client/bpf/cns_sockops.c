@@ -361,6 +361,52 @@ struct {
     __type(value, struct orig_dst_val);
 } udp_dst_map SEC(".maps");
 
+// ---------------------------------------------------------------------------
+// 诊断计数器（BPF 侧）
+// ---------------------------------------------------------------------------
+//
+// 为什么必须在**内核里**计数：UDP/53 钩子是否真的被调用，从用户态完全看不出来。
+// 日志里没有 DNS 包时只有两种可能，而它们修法完全相反：
+//   a) 钩子压根没被调用（attach 没生效 / 不在这条路径上）
+//   b) 钩子被调用了，但被某条放行判据弹回
+// 用户态日志区分不了这两者 —— 但一个内核计数器可以：只要总计数 > 0，
+// 就证明内核确实进了我们的程序。
+//
+// 槽位（key）含义见下方宏定义。用 ARRAY 而非 per-cpu：这里只关心总值，
+// 精度要求极低（被调用一次就是一次），per-cpu 的合并成本不值得。
+#define STAT_UDP4_CALLS        0  // udp4_sendmsg 被调用总次数
+#define STAT_UDP4_NOT53        1  // 非 53 端口（预期占绝大多数）
+#define STAT_UDP4_NO_DNSPORT   2  // config key 4 为 0 / 读不到
+#define STAT_UDP4_LOOPBACK     3  // 目标是 127/8（防环放行）
+#define STAT_UDP4_SELF_PID     4  // 自身 PID 放行
+#define STAT_UDP4_SELF_GID     5  // 自身 GID 放行
+#define STAT_UDP4_HIJACKED     6  // **真正被劫持改写的次数**
+#define STAT_UDP6_CALLS        7
+#define STAT_UDP6_NOT53        8
+#define STAT_UDP6_NO_DNSPORT   9
+#define STAT_UDP6_LOOPBACK    10
+#define STAT_UDP6_SELF_PID    11
+#define STAT_UDP6_SELF_GID    12
+#define STAT_UDP6_V6_OFF      13  // 中继不监听 v6，v6 钩子放行
+#define STAT_UDP6_HIJACKED    14
+#define STAT_MAX              16
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, STAT_MAX);
+    __type(key, __u32);
+    __type(value, __u64);
+} cns_stats_map SEC(".maps");
+
+// 无锁自增。ARRAY 元素在 map 生命周期内始终存在，查不到的概率为 0；
+// 查不到就静默跳过 —— 诊断计数器绝不能影响主路径。
+static __attribute__((always_inline)) inline void stat_inc(__u32 idx) {
+    __u64 *p = bpf_map_lookup_elem(&cns_stats_map, &idx);
+    if (p) {
+        __sync_fetch_and_add(p, 1);
+    }
+}
+
 // 构造「本地中继」的改写目标：127.0.0.1:proxy_port / [::1]:proxy_port
 // 与 connect4/6 末尾的常量保持一致（0x0100007f 是 127.0.0.1 的小端宿主序写法）。
 
@@ -378,20 +424,25 @@ int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
     // 为什么不兜底成 7753：dns_port==0 是 Rust 侧的显式信号（`--no-dns`，
     // 用户不希望本地中继接管 DNS）。此时劫持到任何一个端口都是错的 ——
     // 猜对了是越权，猜错了是全设备断网。放行让系统 DNS 正常工作才是对的语义。
+    stat_inc(STAT_UDP4_CALLS);
+
     __u32 k_dns_port = 4;
     __u32 *pdport = bpf_map_lookup_elem(&cns_config_map, &k_dns_port);
     if (!pdport || *pdport == 0) {
+        stat_inc(STAT_UDP4_NO_DNSPORT);
         return 1;
     }
     __u16 dns_port = (__u16)*pdport;
 
     // 2. 只处理 UDP/53
     if (ctx->user_port != bpf_htons(53)) {
+        stat_inc(STAT_UDP4_NOT53);
         return 1;
     }
 
     // 3. 已经是发给本机中继的（例如中继自己向上游发查询），放行防环
     if ((bpf_ntohl(ctx->user_ip4) >> 24) == 127) {
+        stat_inc(STAT_UDP4_LOOPBACK);
         return 1;
     }
 
@@ -401,6 +452,7 @@ int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
     if (ppid && *ppid != 0) {
         __u32 cur_pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
         if (cur_pid == *ppid) {
+            stat_inc(STAT_UDP4_SELF_PID);
             return 1;
         }
     }
@@ -409,6 +461,7 @@ int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
     __u32 cns_gid = pgid ? *pgid : 3004;
     __u64 cur_gid = bpf_get_current_uid_gid() >> 32;
     if (cur_gid == cns_gid) {
+        stat_inc(STAT_UDP4_SELF_GID);
         return 1;
     }
 
@@ -457,15 +510,19 @@ int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
     // 6. 改写目标为本地 DNS 中继
     ctx->user_ip4 = 0x0100007f;
     ctx->user_port = bpf_htons(dns_port);
+    stat_inc(STAT_UDP4_HIJACKED);
     return 1;
 }
 
 SEC("cgroup/udp6_sendmsg")
 int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
     // 同 udp4：必须读 key 4（DNS 中继端口），不能读 key 0（TCP 代理端口）。
+    stat_inc(STAT_UDP6_CALLS);
+
     __u32 k_dns_port = 4;
     __u32 *pdport = bpf_map_lookup_elem(&cns_config_map, &k_dns_port);
     if (!pdport || *pdport == 0) {
+        stat_inc(STAT_UDP6_NO_DNSPORT);
         return 1;
     }
     __u16 dns_port = (__u16)*pdport;
@@ -481,16 +538,19 @@ int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
     __u32 k_dns_v6 = 5;
     __u32 *pv6 = bpf_map_lookup_elem(&cns_config_map, &k_dns_v6);
     if (!pv6 || *pv6 == 0) {
+        stat_inc(STAT_UDP6_V6_OFF);
         return 1;
     }
 
     if (ctx->user_port != bpf_htons(53)) {
+        stat_inc(STAT_UDP6_NOT53);
         return 1;
     }
 
     // ::1 放行防环
     if (ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
         ctx->user_ip6[2] == 0 && ctx->user_ip6[3] == bpf_htonl(1)) {
+        stat_inc(STAT_UDP6_LOOPBACK);
         return 1;
     }
 
@@ -499,6 +559,7 @@ int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
     if (ppid && *ppid != 0) {
         __u32 cur_pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
         if (cur_pid == *ppid) {
+            stat_inc(STAT_UDP6_SELF_PID);
             return 1;
         }
     }
@@ -507,6 +568,7 @@ int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
     __u32 cns_gid = pgid ? *pgid : 3004;
     __u64 cur_gid = bpf_get_current_uid_gid() >> 32;
     if (cur_gid == cns_gid) {
+        stat_inc(STAT_UDP6_SELF_GID);
         return 1;
     }
 
@@ -538,6 +600,7 @@ int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
     ctx->user_ip6[2] = 0;
     ctx->user_ip6[3] = bpf_htonl(1);
     ctx->user_port = bpf_htons(dns_port);
+    stat_inc(STAT_UDP6_HIJACKED);
     return 1;
 }
 

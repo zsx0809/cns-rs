@@ -76,7 +76,12 @@ struct Args {
     no_socks5: bool,
 
     /// 周期性打印统计（秒，0 = 关闭）
-    #[arg(long, default_value_t = 0)]
+    ///
+    /// 默认 30 s 而不是 0（关闭）：这一行汇总（TCP/DNS 计数器 + eBPF 内核计数器）
+    /// 是故障分诊的主要依据。之前默认关闭，导致「日志里没有 DNS 记录」时
+    /// 无法判断是钩子没被调用还是被放行判据弹回 —— 白白多排查了几轮。
+    /// 30 s 的写入量对手机存储可以忽略（每行约 200 B，一天不到 600 KB）。
+    #[arg(long, default_value_t = 30)]
     stats_interval: u64,
 }
 
@@ -440,6 +445,7 @@ async fn main() -> anyhow::Result<()> {
         let cfg = Arc::clone(&config);
         let shutdown = Arc::clone(&shutdown);
         let dns_relay_handle = dns_relay_handle.clone();
+        let ebpf_for_stats = Arc::clone(&ebpf_mgr);
         handles.push(tokio::spawn(async move {
             let every = Duration::from_secs(args.stats_interval.max(5));
             loop {
@@ -456,6 +462,13 @@ async fn main() -> anyhow::Result<()> {
                 match dns_relay_handle.as_ref() {
                     Some(relay) => {
                         let d = relay.stats_snapshot();
+                        // eBPF 内核计数器：判断 UDP/53 钩子有没有被调用过。
+                        // 这一行是「DNS 没收到包」问题的唯一分诊依据：
+                        //   calls==0            → 钩子没进调用路径
+                        //   calls>0 hijack==0   → 被某条放行判据弹回
+                        info_throttled("ebpf-stats", 25_000, || {
+                            format!("ebpf {}", ebpf_for_stats.format_stats())
+                        });
                         info!(
                             "stats socks_tcp={} socks_udp={} tproxy={} rejected={} active={} \
                              | dns_rx={} served={} cache={} nodata={} fail={} \
