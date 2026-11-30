@@ -34,16 +34,24 @@ const BPF_CGROUP_SOCK_OPS: u32 = 3;
 
 // UDP 钩子：补上「UDP/53 进不了隧道」这条断链。
 //
-// 取值来自内核 `include/uapi/linux/bpf.h` 的 `enum bpf_attach_type`
-// （顺序自 BPF_CGROUP_INET_SOCK_CREATE = 0 起数）：
-//   13 = BPF_CGROUP_UDP4_SENDMSG
-//   14 = BPF_CGROUP_UDP6_SENDMSG
-//   19 = BPF_CGROUP_UDP4_RECVMSG
-//   20 = BPF_CGROUP_UDP6_RECVMSG
-// 与 create/connect 那几个不同，这四个**不是**相邻编号（中间夹了 LIRC/FLOW/
-// SYSCTL 等），抄错一个就会 attach 到完全无关的类型上，所以逐个写明出处。
-const BPF_CGROUP_UDP4_SENDMSG: u32 = 13;
-const BPF_CGROUP_UDP6_SENDMSG: u32 = 14;
+// 取值来自内核 `include/uapi/linux/bpf.h` 的 `enum bpf_attach_type`，
+// 索引自 **BPF_CGROUP_INET_INGRESS = 0** 起算：
+//     0 INET_INGRESS    1 INET_EGRESS    2 INET_SOCK_CREATE  3 SOCK_OPS
+//     4 SK_SKB_STREAM_PARSER            5 SK_SKB_STREAM_VERDICT
+//     6 CGROUP_DEVICE   7 SK_MSG_VERDICT
+//     8 INET4_BIND      9 INET6_BIND
+//    10 INET4_CONNECT  11 INET6_CONNECT
+//    12 INET4_POST_BIND 13 INET6_POST_BIND
+//    14 UDP4_SENDMSG   15 UDP6_SENDMSG
+//    16 LIRC_MODE2     17 FLOW_DISSECTOR   18 CGROUP_SYSCTL
+//    19 UDP4_RECVMSG   20 UDP6_RECVMSG
+//
+// ⚠️ 踩过的坑：这四个曾被我按「从 1 起数」写成 13/14/19/20，结果
+//    udp4_sendmsg 实际指到 INET6_POST_BIND（EINVAL，no verifier log），
+//    udp6_sendmsg 指到 UDP4_SENDMSG（EPERM）。**必须从 0 起算**。
+//    正确做法是用脚本从 bpf.h 里枚举，别手数。
+const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
+const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
 const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
 const BPF_CGROUP_UDP6_RECVMSG: u32 = 20;
 
