@@ -162,12 +162,38 @@ impl LocalDnsRelay {
 
     /// 用外部已绑定的 socket 跑主循环（便于先建监听、后切 GID）
     pub async fn run_loop_with_socket(self: Arc<Self>, socket: Arc<UdpSocket>) -> io::Result<()> {
+        self.run_loop_with_sockets(socket, None).await
+    }
+
+    /// 双入口主循环：
+    /// * `sendmsg_sock`：无连接 `udp4/6_sendmsg` 劫持入口（必须用 raw/transparent 伪造原 DNS 源地址回包）；
+    /// * `connected_sock`：已连接 `SOCK_DGRAM` `connect4/6` 劫持入口（如 Android `netd`，必须由本 socket 直接回包）。
+    pub async fn run_loop_with_sockets(
+        self: Arc<Self>,
+        sendmsg_sock: Arc<UdpSocket>,
+        connected_sock: Option<Arc<UdpSocket>>,
+    ) -> io::Result<()> {
+        match connected_sock {
+            Some(conn_sock) => {
+                let r1 = Arc::clone(&self).serve_dns_socket(sendmsg_sock, false);
+                let r2 = self.serve_dns_socket(conn_sock, true);
+                tokio::try_join!(r1, r2).map(|((), ())| ())
+            }
+            None => self.serve_dns_socket(sendmsg_sock, false).await,
+        }
+    }
+
+    async fn serve_dns_socket(
+        self: Arc<Self>,
+        socket: Arc<UdpSocket>,
+        is_connected: bool,
+    ) -> io::Result<()> {
         let listen_addr = socket.local_addr()?;
         debug!(
-            "local DNS relay listening on UDP {listen_addr} (orig-dst capture + AAAA filter={})",
+            "local DNS relay listening on UDP {listen_addr} (connected={is_connected}, AAAA filter={})",
             self.config.block_ipv6
         );
-        if self.config.block_ipv6 {
+        if !is_connected && self.config.block_ipv6 {
             if let Some(w) = ipv6_availability_warning().await {
                 warn!("{w}");
             }
@@ -198,14 +224,9 @@ impl LocalDnsRelay {
                 }
             };
 
-            // ① 包到没到中继 —— 这是整条链路的第一道关卡。
-            // 没有这一行时，「DNS 全挂」无法区分是钩子没劫持（包根本没来）
-            // 还是中继收到但上游失败，两者修法完全相反。
-            //
-            // 计数器在限流器**外面**累加：限流只影响打印，不影响统计口径。
             let total = self.stats.queries.fetch_add(1, Ordering::Relaxed) + 1;
             info_throttled("dns-recv", 1000, || {
-                format!("DNS rx {len}B from {peer} (orig_dst hint {orig_dst}) total={total}")
+                format!("DNS rx {len}B from {peer} (connected={is_connected}, orig_dst hint {orig_dst}) total={total}")
             });
 
             let query = buf[..len].to_vec();
@@ -213,12 +234,7 @@ impl LocalDnsRelay {
             let sock = Arc::clone(&socket);
 
             tokio::spawn(async move {
-                // `handle_one` 取走 self（Arc），所以失败计数与日志都在它内部做，
-                // 这里只保留调用。早期版本在这里再摸 relay.stats 会 E0382
-                // （borrow of moved value）—— 编译期就挡住了，不会带到设备上。
-                if let Err(e) = relay.handle_one(sock, peer, orig_dst, query).await {
-                    // ② 兜底日志：handle_one 内部的行如果因为提前 return 没打，
-                    // 至少这里还有一条。以前这里完全没有痕迹。
+                if let Err(e) = relay.handle_one(sock, peer, orig_dst, query, is_connected).await {
                     info_throttled("dns-fail-outer", 1000, || {
                         format!("DNS query {peer} -> {orig_dst} failed: {e}")
                     });
@@ -233,6 +249,7 @@ impl LocalDnsRelay {
         peer: SocketAddr,
         orig_dst: SocketAddr,
         query: Vec<u8>,
+        is_connected: bool,
     ) -> io::Result<()> {
         // 失败计数与日志统一在这里收口。
         //
@@ -307,7 +324,7 @@ impl LocalDnsRelay {
                 if let Some((key, ttl)) = cache_key_of(&query) {
                     self.put_cache(key, nodata.clone(), ttl.max(5));
                 }
-                return self.reply(relay_sock, peer, orig_dst, &nodata).await;
+                return self.reply(relay_sock, peer, orig_dst, &nodata, is_connected).await;
             }
         }
 
@@ -322,7 +339,7 @@ impl LocalDnsRelay {
                 }
                 self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.served.fetch_add(1, Ordering::Relaxed);
-                return self.reply(relay_sock, peer, orig_dst, &msg).await;
+                return self.reply(relay_sock, peer, orig_dst, &msg, is_connected).await;
             }
         }
 
@@ -411,7 +428,7 @@ impl LocalDnsRelay {
         }
         self.stats.served.fetch_add(1, Ordering::Relaxed);
 
-        self.reply(relay_sock, peer, orig_dst, &answer).await
+        self.reply(relay_sock, peer, orig_dst, &answer, is_connected).await
     }
 
     /// `orig` 模式沿用 App 原本的目标 DNS；`fixed` 模式恒用配置列表。
@@ -465,49 +482,66 @@ impl LocalDnsRelay {
         g.insert(key, CachedAnswer { msg, expires: Instant::now() + Duration::from_secs(ttl) });
     }
 
-    /// 源地址镜像回包：优先 IP_TRANSPARENT bind(orig_dst)，其次 IPv4 raw，最后退化回 relay socket
+    /// 源地址镜像回包：
+    /// * 已连接 UDP socket (`is_connected=true`，如 `netd`)：内核已将该 socket 的对端钉死为本中继，
+    ///   必须直接用 `relay_sock.send_to` 回包（伪造原 DNS 源地址会被内核丢弃）；
+    /// * 无连接 UDP socket (`is_connected=false`)：优先 raw socket (v4) / `IP_TRANSPARENT` (v4/v6)
+    ///   伪造原目标源地址，最后才退化回 relay socket。
     async fn reply(
         &self,
         relay_sock: Arc<UdpSocket>,
         peer: SocketAddr,
         orig_dst: SocketAddr,
         payload: &[u8],
+        is_connected: bool,
     ) -> io::Result<()> {
-        // eBPF 路径：App 的 DNS 已被 sendmsg 钩子改写到本机中继，回包必须让 App
-        // 看到「来自原 DNS 服务器」，否则解析器会当成伪造包丢弃。
-        //
-        // 原本打算用 cgroup/udp4_recvmsg 钩子做这件事，但该内核不允许在 recvmsg
-        // 里读源地址（只读即 EACCES），拿不到「谁在收包」→ 无法查表还原。
-        // 因此改为 raw socket 自造 IP/UDP 头，源地址直接写成 orig_dst。
-        // cns-client 以 root 运行，raw socket 可用；非 root 时回落到下面的
-        // IP_TRANSPARENT 分支，再不行才降级成普通 send_to（会被多数解析器丢弃）。
+        if is_connected {
+            relay_sock.send_to(payload, peer).await?;
+            self.stats.transparent_replies.fetch_add(1, Ordering::Relaxed);
+            info_throttled("dns-reply-conn", 2000, || {
+                format!("DNS reply to connected socket -> {peer} (orig={orig_dst})")
+            });
+            return Ok(());
+        }
+
+        let canon_peer = cns_core::net_addr::canonicalize_addr(peer);
+        let canon_orig = cns_core::net_addr::canonicalize_addr(orig_dst);
+
         if self.ebpf.is_some() {
-            // ⑦ 回包方式决定 App 会不会收下。
-            // raw = 源地址伪造成功，App 认为是真 DNS 服务器回的；
-            // fallback = 源地址是 127.0.0.1:7753，**多数解析器会直接丢弃**。
-            // 后者正是「中继明明拿到应答，App 却说解析失败」的典型症状。
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let (SocketAddr::V4(peer_v4), SocketAddr::V4(orig_v4)) = (peer, orig_dst) {
+            if let (SocketAddr::V4(peer_v4), SocketAddr::V4(orig_v4)) = (canon_peer, canon_orig) {
                 match send_raw_dns_reply(peer_v4, orig_v4, payload) {
                     Ok(()) => {
                         self.stats.raw_replies.fetch_add(1, Ordering::Relaxed);
                         info_throttled("dns-reply-raw", 2000, || {
-                            format!("DNS reply via raw socket: {} -> {peer}", orig_v4)
+                            format!("DNS reply via raw socket: {} -> {peer_v4}", orig_v4)
                         });
                         return Ok(());
                     }
                     Err(e) => {
                         info_throttled("dns-reply-raw-fail", 1000, || {
-                            format!("DNS raw reply FAILED ({} -> {peer}): {e}", orig_v4)
+                            format!("DNS raw reply FAILED ({} -> {peer_v4}): {e}", orig_v4)
                         });
                     }
                 }
-            } else {
-                warn_throttled("dns-reply-notv4", 2000, || {
-                    format!("DNS reply: peer/orig_dst 非 v4 组合，无法用 raw（peer={peer}, orig={orig_dst}）")
-                });
             }
-            // IPv6 或 raw 失败的兜底：仍发出去，至少不丢包（可能被解析器丢弃）
+            // IPv6 或 raw 失败时尝试 IP_TRANSPARENT（支持 IPv4 与 IPv6）
+            if canon_peer.is_ipv6() == canon_orig.is_ipv6() {
+                match send_transparent_dns_reply(canon_peer, canon_orig, payload) {
+                    Ok(()) => {
+                        self.stats.transparent_replies.fetch_add(1, Ordering::Relaxed);
+                        info_throttled("dns-reply-trans", 2000, || {
+                            format!("DNS reply via transparent socket: {canon_orig} -> {canon_peer}")
+                        });
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        info_throttled("dns-reply-trans-fail", 1000, || {
+                            format!("DNS transparent reply FAILED ({canon_orig} -> {canon_peer}): {e}")
+                        });
+                    }
+                }
+            }
             match relay_sock.send_to(payload, peer).await {
                 Ok(_) => {
                     self.stats.fallback_replies.fetch_add(1, Ordering::Relaxed);
@@ -526,20 +560,20 @@ impl LocalDnsRelay {
             }
         }
 
-        match send_transparent_dns_reply(peer, orig_dst, payload) {
+        match send_transparent_dns_reply(canon_peer, canon_orig, payload) {
             Ok(()) => {
                 self.stats.transparent_replies.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             Err(e1) => {
                 info_throttled("dns-reply-transparent-fail", 1000, || {
-                    format!("DNS transparent reply failed ({} -> {peer}): {e1}", orig_dst)
+                    format!("DNS transparent reply failed ({canon_orig} -> {canon_peer}): {e1}")
                 });
             }
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let (SocketAddr::V4(peer_v4), SocketAddr::V4(orig_v4)) = (peer, orig_dst) {
+        if let (SocketAddr::V4(peer_v4), SocketAddr::V4(orig_v4)) = (canon_peer, canon_orig) {
             match send_raw_dns_reply(peer_v4, orig_v4, payload) {
                 Ok(()) => {
                     self.stats.raw_replies.fetch_add(1, Ordering::Relaxed);
@@ -547,14 +581,12 @@ impl LocalDnsRelay {
                 }
                 Err(e2) => {
                     info_throttled("dns-reply-raw2-fail", 1000, || {
-                        format!("DNS raw ipv4 reply failed ({} -> {peer}): {e2}", orig_v4)
+                        format!("DNS raw ipv4 reply failed ({} -> {peer_v4}): {e2}", orig_v4)
                     });
                 }
             }
         }
 
-        // 兜底：源地址不匹配时内核可能直接丢弃这一包，但有些网络（本机 loopback
-        // 查询）仍然可达，值得一试，同时明确记录降级次数便于排查
         warn_once(
             "dns-reply-fallback",
             &format!("DNS reply degraded to relay source ({orig_dst} -> {peer})"),
@@ -578,6 +610,7 @@ fn warn_once(tag: &str, msg: &str) {
 }
 
 fn usable_dns_target(addr: SocketAddr) -> bool {
+    let addr = cns_core::net_addr::canonicalize_addr(addr);
     // 被 REDIRECT 后 orig_dst 可能是本机地址或 0.0.0.0，这种要过滤掉
     if addr.port() != 53 {
         return false;

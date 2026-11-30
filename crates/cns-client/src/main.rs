@@ -281,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let dns_addr: Option<SocketAddr> = if args.no_dns {
+    let mut dns_addr: Option<SocketAddr> = if args.no_dns {
         None
     } else {
         match dns_listen.parse::<SocketAddr>() {
@@ -295,6 +295,17 @@ async fn main() -> anyhow::Result<()> {
     let dns_listener = match dns_addr {
         Some(a) => match cns_client::inbound::bind_relay_socket(a) {
             Ok(s) => Some(s),
+            Err(e) if a.is_ipv6() => {
+                let v4_fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), a.port());
+                warn!("bind IPv6 DNS relay {a} failed ({e}), falling back to {v4_fallback}");
+                match cns_client::inbound::bind_relay_socket(v4_fallback) {
+                    Ok(s) => {
+                        dns_addr = Some(v4_fallback);
+                        Some(s)
+                    }
+                    Err(e2) => anyhow::bail!("failed to bind DNS relay on {a} or {v4_fallback}: {e2}"),
+                }
+            }
             Err(e) => {
                 // 规则会把 UDP/53 导到这里；监听没起来 = 解析全挂但进程还在跑。
                 // 想要"不起 DNS 中继"应该用 --no-dns，而不是让它悄悄失败。
@@ -306,6 +317,18 @@ async fn main() -> anyhow::Result<()> {
         },
         None => None,
     };
+
+    // 连接态 UDP/53 入口（供 cgroup/connect4 & connect6 改写 Android netd 等已连接 DNS socket）：
+    // 必须与 sendmsg 入口分口，因为内核已将已连接 socket 对端钉死为本地中继地址，只能 direct send_to 回包。
+    let dns_conn_listener = if dns_listener.is_some() {
+        let sock = cns_client::inbound::bind_relay_socket("[::]:0".parse().unwrap())
+            .or_else(|_| cns_client::inbound::bind_relay_socket("127.0.0.1:0".parse().unwrap()))
+            .map_err(|e| anyhow::anyhow!("failed to bind connected-UDP DNS relay: {e}"))?;
+        Some(sock)
+    } else {
+        None
+    };
+    let dns_conn_addr = dns_conn_listener.as_ref().and_then(|s| s.local_addr().ok());
 
     // ---- 2. 现在才切 GID（防回环白名单）----
     let target_gid = args.gid.or(config.gid);
@@ -353,6 +376,7 @@ async fn main() -> anyhow::Result<()> {
             srv_port,
             my_pid,
             dns_addr,
+            dns_conn_addr,
         ) {
             Ok(mgr) => {
                 info!("eBPF mode initialized successfully on {cgroup_dir:?}");
@@ -431,9 +455,11 @@ async fn main() -> anyhow::Result<()> {
         let ebpf_for_dns = Arc::clone(&ebpf_mgr);
         let relay = LocalDnsRelay::with_ebpf(cfg, cph, Some(ebpf_for_dns));
         dns_relay_handle = Some(Arc::clone(&relay));
+        let conn_sock = dns_conn_listener.map(Arc::new);
+        let conn_desc = dns_conn_addr.map(|a| a.to_string()).unwrap_or_else(|| "-".into());
         handles.push(tokio::spawn(async move {
-            info!("local DNS relay up on {addr}");
-            if let Err(e) = relay.run_loop_with_socket(Arc::new(sock)).await {
+            info!("local DNS relay up on {addr} (connected-udp={conn_desc})");
+            if let Err(e) = relay.run_loop_with_sockets(Arc::new(sock), conn_sock).await {
                 warn!("Local DNS Relay error: {e}");
             }
         }));
@@ -788,17 +814,25 @@ async fn run_tproxy_listener(
                             let sniff_res = cns_core::sniff::Sniffer::sniff(&peek_buf);
                             let target = match sniff_res {
                                 cns_core::sniff::SniffResult::Tls { sni } => {
-                                    format!("{}:{}", sni, target_addr.port())
-                                }
-                                cns_core::sniff::SniffResult::Http { host, .. } => {
-                                    if host.contains(':') {
-                                        host
+                                    if sni.parse::<std::net::Ipv6Addr>().is_ok() {
+                                        format!("[{}]:{}", sni, target_addr.port())
                                     } else {
-                                        format!("{}:{}", host, target_addr.port())
+                                        format!("{}:{}", sni, target_addr.port())
                                     }
                                 }
+                                cns_core::sniff::SniffResult::Http { host, .. } => {
+                                    cns_core::net_addr::parse_endpoint(&host, target_addr.port())
+                                        .map(|ep| ep.display())
+                                        .unwrap_or_else(|_| {
+                                            if host.contains(':') && !host.ends_with(']') {
+                                                host
+                                            } else {
+                                                format!("{}:{}", host, target_addr.port())
+                                            }
+                                        })
+                                }
                                 cns_core::sniff::SniffResult::Unknown => {
-                                    target_addr.to_string()
+                                    cns_core::net_addr::canonicalize_addr(target_addr).to_string()
                                 }
                             };
 

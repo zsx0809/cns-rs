@@ -410,7 +410,7 @@ start_rules() {
     [ -f client.log ] && mv -f client.log client.log.prev 2>/dev/null
     RUST_LOG="${CNS_LOG_LEVEL:-info}" \
     ./cns-client -c "$CONF" -g "$GID_OWNER" -t "$tproxy_port" \
-        --dns-listen "0.0.0.0:$DNS_PORT" \
+        --dns-listen "[::]:$DNS_PORT" \
         $EXTRA_ARGS \
         -p client.pid >client.log 2>&1 &
 
@@ -528,6 +528,11 @@ BPF_OBJ_GET_INFO_BY_FD = 15
 
 libc = ctypes.CDLL(None)
 
+# 严格按内核 uapi 的 bpf_attr.prog_query 布局：
+#   __u32 target_fd; __u32 attach_type; __u32 query_flags; __u32 attach_flags;
+#   __aligned_u64 prog_ids; __u32 prog_cnt; __u32 :32;
+#
+# 注意 prog_cnt 是标量 __u32（不是指针）：入参为缓冲区容量，内核将实际数量回填到同字段。
 class BpfQueryAttr(ctypes.Structure):
     _fields_ = [
         ("target_fd", ctypes.c_uint32),
@@ -536,6 +541,7 @@ class BpfQueryAttr(ctypes.Structure):
         ("attach_flags", ctypes.c_uint32),
         ("prog_ids", ctypes.c_uint64),
         ("prog_cnt", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
     ]
 
 class BpfDetachAttr(ctypes.Structure):
@@ -584,15 +590,17 @@ for cgroup_path in cgroups:
         continue
 
     prog_ids = (ctypes.c_uint32 * 32)()
-    for atype in [3, 8, 9, 10, 11]:
+    for atype in [3, 8, 9, 10, 11, 14, 15]:
         qattr = BpfQueryAttr()
         qattr.target_fd = cg_fd
         qattr.attach_type = atype
         qattr.prog_cnt = 32
         qattr.prog_ids = ctypes.addressof(prog_ids)
         if libc.syscall(SYS_bpf, BPF_PROG_QUERY, ctypes.byref(qattr), ctypes.sizeof(qattr)) == 0:
-            for i in range(qattr.prog_cnt):
+            for i in range(min(qattr.prog_cnt, 32)):
                 pid = prog_ids[i]
+                if pid == 0:
+                    continue
                 gattr = BpfGetFdAttr()
                 gattr.prog_id = pid
                 pfd = libc.syscall(SYS_bpf, BPF_PROG_GET_FD_BY_ID, ctypes.byref(gattr), ctypes.sizeof(gattr))
@@ -721,6 +729,11 @@ BPF_OBJ_GET_INFO_BY_FD = 15
 
 libc = ctypes.CDLL(None)
 
+# 严格按内核 uapi 的 bpf_attr.prog_query 布局：
+#   __u32 target_fd; __u32 attach_type; __u32 query_flags; __u32 attach_flags;
+#   __aligned_u64 prog_ids; __u32 prog_cnt; __u32 :32;
+#
+# 注意 prog_cnt 是标量 __u32（不是指针）：入参为缓冲区容量，内核将实际数量回填到同字段。
 class BpfQueryAttr(ctypes.Structure):
     _fields_ = [
         ("target_fd", ctypes.c_uint32),
@@ -729,6 +742,7 @@ class BpfQueryAttr(ctypes.Structure):
         ("attach_flags", ctypes.c_uint32),
         ("prog_ids", ctypes.c_uint64),
         ("prog_cnt", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
     ]
 
 class BpfGetFdAttr(ctypes.Structure):
@@ -812,7 +826,9 @@ for cg in cgroups:
         q.prog_ids = ctypes.addressof(ids)
         if libc.syscall(SYS_bpf, BPF_PROG_QUERY, ctypes.byref(q), ctypes.sizeof(q)) != 0:
             continue
-        for i in range(q.prog_cnt):
+        for i in range(min(q.prog_cnt, 32)):
+            if ids[i] == 0:
+                continue
             g = BpfGetFdAttr()
             g.prog_id = ids[i]
             pfd = libc.syscall(SYS_bpf, BPF_PROG_GET_FD_BY_ID, ctypes.byref(g), ctypes.sizeof(g))
@@ -981,18 +997,17 @@ status_check() {
             _el=$(grep -a "ebpf udp4:" client.log 2>/dev/null | tail -n 1)
             if [ -n "$_el" ]; then
                 _calls=$(printf '%s' "$_el" | sed -n 's/.*udp4: calls=\([0-9]*\).*/\1/p')
-                _hij=$(printf '%s' "$_el" | sed -n 's/.*hijacked=\([0-9]*\).*/\1/p')
+                _hij=$(printf '%s' "$_el" | sed -n 's/.*udp4:.*hijacked=\([0-9]*\).*/\1/p')
+                _conn4=$(printf '%s' "$_el" | sed -n 's/.*udp4:.*conn=\([0-9]*\).*/\1/p')
+                _conn6=$(printf '%s' "$_el" | sed -n 's/.*udp6:.*conn=\([0-9]*\).*/\1/p')
+                _tot_dns=$(( ${_hij:-0} + ${_conn4:-0} + ${_conn6:-0} ))
                 if [ -n "$_calls" ]; then
-                    if [ "$_calls" = "0" ]; then
-                        echo "● UDP53 : ⚠ 内核从未调用 sendmsg 钩子（calls=0）"
-                        echo "           钩子挂上了，但没有任何 UDP 包进入本程序。"
-                        echo "           → 系统 DNS 查询不走本 cgroup 的 sendmsg，"
-                        echo "             需要改用 socket 绑定层（BPF_CGROUP_INET4_GETSOCKOPT/BIND）。"
-                    elif [ "${_hij:-0}" = "0" ]; then
-                        echo "● UDP53 : ⚠ 钩子被调用 $_calls 次，但 0 次劫持"
-                        echo "           → 全被放行判据弹回，看同一行的 not53/loopback/self_gid 分布。"
+                    if [ "$_tot_dns" -gt 0 ]; then
+                        echo "● UDP53 : ✓ 已劫持 $_tot_dns 次 (sendmsg=${_hij:-0}, connect4=${_conn4:-0}, connect6=${_conn6:-0})"
+                    elif [ "$_calls" = "0" ]; then
+                        echo "● UDP53 : ⚠ 暂无 DNS 劫持记录 (sendmsg calls=0, connect=0)"
                     else
-                        echo "● UDP53 : ✓ 钩子调用 $_calls 次，劫持 $_hij 次"
+                        echo "● UDP53 : ⚠ sendmsg 调用 $_calls 次但 0 次劫持（看 not53/loopback/self_gid）"
                     fi
                     echo "           明细: $(printf '%s' "$_el" | sed -n 's/.*ebpf //p')"
                 fi
