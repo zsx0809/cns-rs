@@ -671,8 +671,7 @@ mod tests {
     fn test_config(server: SocketAddr) -> Arc<ClientConfig> {
         Arc::new(ClientConfig {
             socks5_listen: String::new(),
-            dns_listen: String::new(),
-            tproxy_listen: None,
+                tproxy_listen: None,
             gid: None,
             cns_server: server.to_string(),
             cns_password: "mux-test-key".to_string(),

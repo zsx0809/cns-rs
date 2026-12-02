@@ -5,7 +5,7 @@
 ## 配置只有一个真源
 
 运行参数全部来自 `modes/<模式名>.json`。**端口不要写在 `config.ini` 里**——
-脚本会从 JSON 推导 `tproxy_listen` / `dns_listen` / `socks5_listen` 的端口，并以
+脚本会从 JSON 推导 `tproxy_listen` / `socks5_listen` 的端口，并以
 `-t` 覆盖 `cns-client` 命令行，因此不可能出现「脚本按一个端口调度、程序听另一个端口」。
 
 必改两项：
@@ -60,14 +60,19 @@ KernelSU / APatch 可在模块列表点【操作 / Action】一键开关。
 
 1. **防回环机制**（全部在 BPF 程序内完成，没有 iptables 规则）：
    `cns-client` 以 GID 3004 运行，`cns_connect4` / `cns_connect6` 的放行判据依次是
-   「服务端端口 → 代理监听端口 → DNS 53 → 回环地址 → 自身 PID → 自身 GID」，
+   「服务端 IP+端口 → 回环/链路本地 → 自身 PID → 自身 GID」，
    命中任一条即 `return 1` 放行，不写 Map、不改写目标。
    程序内部严格按序：**先建好所有监听 socket，之后才 `setgid`**。
 
-2. **DNS 53 直连放行铁律**：
-   BPF 程序里 `dport == 53 → return 1`，DNS 包在系统调用层就被放行，**不进入隧道**。
-   这一设计避免了 Android `rp_filter`（反向路径过滤）源地址错乱丢包，并彻底消除了
-   DNS 走隧道查上游带来的解析延迟，网页加载首包秒开。
+   ⚠️ 早期版本按**端口**放行（`dport == 53` / `dport == 代理端口`），已删除 ——
+   那会把「任意主机的同端口」整类放直连，既绕过免流也暴露真实 IP。
+   现在白名单是 IP + 端口全匹配，且只包含服务端自身地址。
+
+2. **UDP 全程直连**：
+   BPF 只挂 `sock_ops` / `connect4` / `connect6` 三个 TCP 钩子。
+   `ctx->type != SOCK_STREAM` 直接 `return 1`，UDP/53 与 UDP/443 都在系统调用层放行。
+   这一设计避免了 Android `rp_filter`（反向路径过滤）源地址错乱丢包，
+   DNS 由运营商内网直接应答（~30ms），网页加载首包秒开。
 
 ## 已知取舍与联动关系
 
@@ -76,13 +81,12 @@ KernelSU / APatch 可在模块列表点【操作 / Action】一键开关。
 `modes/<模式名>.json` 是**运行参数唯一真源**：`cns-client` 直接读它（`-c ../modes/X.json`）。
 `config.ini` 只负责「模式选择 + 调度开关」。
 
-脚本会把 JSON 里的值**翻译成命令行参数**再交给客户端（`-t` / `--dns-listen` / `-g`），
+脚本会把 JSON 里的值**翻译成命令行参数**再交给客户端（`-t` / `-g`），
 所以下面这些字段存在「两边都写」的情况，只改一边不会报错但会让脚本与客户端各按一套跑：
 
 | 参数 | 文件 A（脚本用） | 文件 B（客户端自己读） | 改错一边的后果 | 当前处理 |
 | :--- | :--- | :--- | :--- | :--- |
 | 透明代理端口 | `config.ini` → `tproxy_port`（可留空） | `modes/*.json` → `tproxy_listen` | 不留空时脚本会用 `-t` 把客户端拉过去，运行期仍一致；但手敲命令启动客户端（不带 `-t`）就会听在 JSON 的端口 → 分叉 | 不一致时**警告**并提示同步 JSON（因为脚本确实做了同步，属设计内的覆盖） |
-| DNS 端口 | 脚本 `--dns-listen 0.0.0.0:<端口>` | `modes/*.json` → `dns_listen` | 同上，脚本强制覆盖，实际以 JSON 端口为准 | 端口不一致报错；JSON 缺该字段则警告 |
 | 防回环 GID | 脚本 `-g 3004` | `modes/*.json` → `gid` | JSON 的 `gid` **永远不生效**（被 `-g` 覆盖）；写别的值不会出问题，但会误导 | 不一致时警告 |
 | 服务端 | 无（只有 JSON） | `modes/*.json` → `cns_server` | BPF 表里的「放行服务端地址」判据、探活目标都由它推导 | **必须带端口**，解析不出端口即中止启动 |
 
@@ -95,18 +99,20 @@ KernelSU / APatch 可在模块列表点【操作 / Action】一键开关。
 > 现在端口解析不出来会直接启动失败：`2a10:e780:11:13::1b4:13872` 这种裸 IPv6+端口
 > 写法是支持的，`[2a10:e780:11:13::1b4]:13872` 也可以。
 
-### 三条已知取舍
+### 已知取舍
 
-1. **QUIC 拦截是唯一保留的 iptables 动作。**
-   `blockQuic=1` 且模式 JSON 的 `block_ipv6=true` 时，UDP/443 用 `-j DROP`（软失败）；
-   其余情况维持 `-j REJECT --reject-with icmp-port-unreachable`。
-   原因：`block_ipv6=true` 已经把 AAAA 打成 NODATA（客户端默认值就是 `true`），
-   双栈 App 若再收到 ICMP 不可达，部分实现会判定为「网络错误」直接报错而不回退；
-   `DROP` 表现为「没有响应」，App 按超时回退到 TCP/443 —— 而 TCP/443 正是被劫持进隧道的路径。
-   `stop` 路径把 DROP 与 REJECT 两种形态**都**清掉，切换该开关不会留下残留规则。
-   为什么不能用 eBPF 做：`cgroup/connect` 与 `cgroup/sendmsg` 只在 socket 建立/发送时
-   触发，拿不到「这条包要不要放行」这层决策；而且拦截 UDP 443 需要看到端口号，
-   `sendmsg4` 钩子在非首包时读不到完整 UDP 头，靠它做拦截会误伤。
+1. **UDP 全部直连，不进隧道，也不拦截。**
+   免流只覆盖 TCP。UDP/53（DNS）与 UDP/443（QUIC）都由系统网络栈直接发出。
+   曾经有两条路都试过并被移除：
+   * `cgroup/udp4_sendmsg` + `udp6_sendmsg` 把 DNS 改写到本地中继 —— 实测 `calls=0`，
+     Android 的 netd 与各 App 的 DNS 库一律先 `connect()` 再 `send()`，走的是
+     `connect4/connect6`，sendmsg 钩子永远等不到调用；
+   * `cgroup/udp4_recvmsg` 还原回包来源 —— 这台内核不允许在 recvmsg 钩子里读
+     `ctx->msg_src_ip4`（只读即 EACCES），拿不到「谁在收包」。
+
+   同理，`blockQuic` 的 DROP/REJECT 规则也一并移除了：UDP 本来就进不了隧道，
+   拦掉 UDP/443 并不能「促退」，只会让运营商本身封 UDP 的场景多一层报错。
+   停机卡状态下 UDP 直连不计费，没有拦截的必要。
 
 2. **`enable_udp_tunnel` 在 eBPF 模式下只影响 SOCKS5 UDP ASSOCIATE。**
    旧版 `redirect` / `tproxy` 下 7750 端口还会开一个 UDP 透明代理 socket，
@@ -146,6 +152,4 @@ KernelSU / APatch 可在模块列表点【操作 / Action】一键开关。
 | :--- | :--- | :--- |
 | 开启后全网断流 | 回环：服务端端口没被放行 | 确认 `modes/*.json` 的 `cns_server` 端口写对（脚本会自动放行） |
 | 网页图片时好时坏 | DNS 应答粘包/隧道游标错位（v0.1.x 的缺陷） | 升级到 v0.2.0 |
-| IPv6-only 网络解析失败 | `block_ipv6: true` 拦截了 AAAA | 改成 `false` |
-| `Raw DNS reply failed` | 无 `CAP_NET_RAW` 或内核不支持 `IP_TRANSPARENT` | 必须以 root 运行；模块脚本已用 root |
 | 刷入后 `cns-client` 无法执行 | 非 arm64 设备 | 本模块仅支持 aarch64 |

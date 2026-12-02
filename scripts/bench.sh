@@ -60,28 +60,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
-P_S=$(free_port); P_S5=$(free_port); P_DNS=$(free_port)
+P_S=$(free_port); P_S5=$(free_port)
 P_SRC=$(free_port); P_SINK=$(free_port); P_ECHO=$(free_port)
-# 隧道里的 tcpDNS 快速通道只认 :53（服务端按目标端口是否 53 分流），
-# 所以 mock DNS 必须占 53；占不到就明确跳过 DNS 隧道项，而不是给出假数据。
-P_FAKE_DNS=53
-if python3 -c "
-import socket,sys
-s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-try:
-    s.bind(('127.0.0.1',53))
-except OSError:
-    sys.exit(1)
-finally:
-    s.close()
-" 2>/dev/null; then
-    DNS_TUNNEL_TEST=1
-    say "UDP 127.0.0.1:53 可用，将实测 DNS 隧道路径"
-else
-    DNS_TUNNEL_TEST=0
-    P_FAKE_DNS=$(free_port)
-    printf '\033[33m !\033[0m UDP 127.0.0.1:53 不可占用（需 root），DNS 的 A 记录隧道项将标记为 skip\n'
-fi
 PASS="bench-$$"
 
 cat > "$WORK/server.json" <<JSON
@@ -99,20 +79,18 @@ JSON
 cat > "$WORK/client.json" <<JSON
 {
   "socks5_listen": "127.0.0.1:${P_S5}",
-  "dns_listen": "127.0.0.1:${P_DNS}",
   "cns_server": "127.0.0.1:${P_S}", "cns_password": "${PASS}",
   "proxy_key": "Meng", "udp_flag": "httpUDP",
   "header_host": "mclient.alipay.com",
   "enable_tfo": false, "timeout_seconds": 30,
-  "dns_mode": "fixed", "dns_upstream": ["127.0.0.1:${P_FAKE_DNS}"],
-  "block_ipv6": true, "enable_udp_tunnel": true
+  "enable_udp_tunnel": true
 }
 JSON
 
 # ---------------- mock 目标群 ----------------
-python3 - "$P_SRC" "$P_SINK" "$P_ECHO" "$P_FAKE_DNS" > "$WORK/target.log" 2>&1 <<'PY' &
-import socket, threading, struct, sys
-src_p, sink_p, echo_p, dns_p = (int(a) for a in sys.argv[1:5])
+python3 - "$P_SRC" "$P_SINK" "$P_ECHO" > "$WORK/target.log" 2>&1 <<'PY' &
+import socket, threading, sys
+src_p, sink_p, echo_p = (int(a) for a in sys.argv[1:4])
 BLOB = b"\0" * (1 << 20)
 
 def serve(port, handler):
@@ -154,30 +132,6 @@ def echo(c):
     finally:
         c.close()
 
-def fake_dns():
-    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        u.bind(("127.0.0.1", dns_p))
-    except OSError as e:
-        print(f"mock DNS bind :{dns_p} failed: {e}", flush=True)
-        return
-    print(f"mock DNS on :{dns_p}", flush=True)
-    while True:
-        data, addr = u.recvfrom(4096)
-        if len(data) < 16:
-            continue
-        qtype = struct.unpack(">H", data[-4:-2])[0]
-        qname = data[12:-4]
-        head = data[0:2] + b"\x81\x80" + data[4:6]
-        if qtype == 1:
-            ancnt = b"\x00\x01"
-            ans = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4)
-                   + bytes([127, 0, 0, 1]))
-        else:
-            ancnt = b"\x00\x00"; ans = b""
-        u.sendto(head + ancnt + b"\x00\x00\x00\x00" + qname + data[-4:] + ans, addr)
-
-threading.Thread(target=fake_dns, daemon=True).start()
 for port, handler in ((src_p, source), (sink_p, sink), (echo_p, echo)):
     threading.Thread(target=serve, args=(port, handler), daemon=True).start()
 threading.Event().wait()
@@ -197,7 +151,7 @@ done
 
 # ---------------- 1. 吞吐 ----------------
 export PYTHONUNBUFFERED=1
-say "1/4 吞吐（单向，各 ${DURATION}s；echo 回环仅作参照）"
+say "1/3 吞吐（单向，各 ${DURATION}s；echo 回环仅作参照）"
 python3 - "$P_S5" "$P_SRC" "$P_SINK" "$P_ECHO" "$DURATION" <<'PY'
 import socket, sys, time
 port, src_p, sink_p, echo_p, dur = (int(sys.argv[1]), int(sys.argv[2]),
@@ -252,7 +206,7 @@ PY
 echo "  （回环带宽不是本项目的瓶颈；数字用于跨版本对比）"
 
 # ---------------- 2. 并发建连 ----------------
-say "2/4 并发建连 ${CONCURRENCY} 条（SOCKS5 + 隧道握手 + 目标连接）"
+say "2/3 并发建连 ${CONCURRENCY} 条（SOCKS5 + 隧道握手 + 目标连接）"
 python3 - "$P_S5" "$P_ECHO" "$CONCURRENCY" <<'PY'
 import socket, sys, threading, time
 port, tport, n = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -296,51 +250,8 @@ if rejected:
     print(f"  SOCKS 拒绝码分布: {rejected}")
 PY
 
-# ---------------- 3. DNS ----------------
-say "3/4 DNS 延迟（${ROUNDS} 次采样，中位数/min/max）"
-DNS_TUNNEL_TEST=$DNS_TUNNEL_TEST python3 - "$P_DNS" "$ROUNDS" <<'PY'
-import socket, struct, sys, time
-port, rounds = int(sys.argv[1]), int(sys.argv[2])
-
-def q(name, t, txid):
-    b = struct.pack(">HHHHHH", txid, 0x0100, 1, 0, 0, 0)
-    for l in name.split('.'):
-        b += bytes([len(l)]) + l.encode()
-    return b + b'\x00' + struct.pack(">HH", t, 1)
-
-def probe(name, t, label, fresh_id=True):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(5)
-    ts = []
-    bad = 0
-    for i in range(rounds):
-        # fresh_id=False 时固定事务 ID，专门命中缓存路径
-        txid = (0x1000 + i) if fresh_id else 0x2000
-        t0 = time.perf_counter()
-        try:
-            s.sendto(q(name, t, txid), ("127.0.0.1", port))
-            d, _ = s.recvfrom(4096)
-            ts.append((time.perf_counter() - t0) * 1000)
-        except Exception:
-            bad += 1
-    if not ts:
-        print(f"  {label:<16} 全部失败 ({bad})")
-        return
-    ts.sort()
-    print("  %-16s p50 %6.2f ms   p90 %6.2f ms   min %5.2f / max %6.2f ms   fail %d"
-          % (label, ts[len(ts)//2], ts[int(len(ts)*0.9)], ts[0], ts[-1], bad))
-
-import os
-probe("bench-v6.test", 28, "AAAA 本地NODATA")
-if os.environ.get("DNS_TUNNEL_TEST") == "1":
-    probe("bench-a.test", 1, "A 首次(带隧道)")
-    probe("bench-a.test", 1, "A 缓存命中", fresh_id=False)
-else:
-    print("  A 隧道/缓存     skip（无法占用 UDP 53；用 root 重跑可得完整数据）")
-PY
-
 # ---------------- 4. RSS ----------------
-say "4/4 常驻内存 RSS（负载后即时采样）"
+say "3/3 常驻内存 RSS（负载后即时采样）"
 SP=$(cat "$WORK/server.pid"); CP=$(cat "$WORK/client.pid")
 for pair in "cns-server:$SP" "cns-client:$CP"; do
     label=${pair%%:*}; pid=${pair##*:}

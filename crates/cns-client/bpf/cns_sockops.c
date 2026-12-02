@@ -34,6 +34,8 @@ struct orig_dst_val {
 };
 
 // Client Tuple Key (Client Source IP + Port)
+// 仅用于 TCP：sockops 建立连接后把 (client_ip, client_port) -> orig_dst 存进
+// tuple_dst_map，用户态 tproxy 用它还原 App 原本要连的目标。
 struct client_tuple_key {
     __u16 family;
     __u16 port;   // network order
@@ -48,15 +50,16 @@ struct client_tuple_key {
 // key 1 -> proxy_gid     (__u32)
 // key 2 -> server_port   (__u32) 已废弃，无读者
 // key 3 -> proxy_pid     (__u32)
-// key 4 -> dns_port      (__u32) 本地 DNS 中继端口（udp4/6_sendmsg 无连接发包的改写目标）
-// key 5 -> dns_v6_on     (__u32) key 4 对应的中继是否监听 IPv6（1 是 / 0 否）
 //
-// ⚠️ key 0 与 key 4 **不能混用**：
-//   - key 0（7750）只有 TCP 监听，仅用于 SOCK_STREAM；
-//   - key 4（7753）用于无连接 UDP/53 sendto()，中继用 raw/IP_TRANSPARENT 伪造原 DNS 源地址回包。
-//
-// key 6..15 预留（ARRAY 大小必须与 Rust 侧 `create_map(..., 16, ...)` 一致，
+// key 4..15 预留（ARRAY 大小必须与 Rust 侧 `create_map(..., 16, ...)` 一致，
 // 否则 BPF verifier 会以「map 大小不匹配」拒绝加载）。
+//
+// ⚠️ 本程序**只管 TCP**。
+//   历史上曾有 cgroup/udp4_sendmsg / udp6_sendmsg 钩子把 UDP/53 改写到本地 DNS
+//    中继，实测在这台设备上 `calls=0` —— Android 的 netd 与各 App 的 DNS 库
+//    一律先 `connect()` 再 `send()`，走的是 connect4/connect6，sendmsg 钩子
+//    永远等不到调用。UDP/53 现已完全直连（见下面 connect4/connect6 的注释），
+//    UDP 侧无任何钩子。
 //
 // ⚠️ 这里**没有**服务端 IP 槽位。服务端地址是多值的（一个域名可以解析出十几个
 // A/AAAA 记录），塞进固定 ARRAY 槽位只能放一个，其余地址的隧道连接会被自己抓回
@@ -155,49 +158,6 @@ struct {
     __type(value, struct orig_dst_val);
 } tuple_dst_map SEC(".maps");
 
-// UDP 原目标表：key = App 的四元组（client_tuple_key），value = 原始 DNS 目标。
-struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(max_entries, 8192);
-    __type(key, struct client_tuple_key);
-    __type(value, struct orig_dst_val);
-} udp_dst_map SEC(".maps");
-
-// ---------------------------------------------------------------------------
-// 诊断计数器（BPF 侧）
-// ---------------------------------------------------------------------------
-#define STAT_UDP4_CALLS          0  // udp4_sendmsg 被调用总次数
-#define STAT_UDP4_NOT53          1  // 非 53 端口（预期占绝大多数）
-#define STAT_UDP4_NO_DNSPORT     2  // config key 4 为 0 / 读不到
-#define STAT_UDP4_LOOPBACK       3  // 目标是 127/8（防环放行）
-#define STAT_UDP4_SELF_PID       4  // 自身 PID 放行
-#define STAT_UDP4_SELF_GID       5  // 自身 GID 放行
-#define STAT_UDP4_HIJACKED       6  // udp4_sendmsg 被劫持改写的次数
-#define STAT_UDP6_CALLS          7
-#define STAT_UDP6_NOT53          8
-#define STAT_UDP6_NO_DNSPORT     9
-#define STAT_UDP6_LOOPBACK      10
-#define STAT_UDP6_SELF_PID      11
-#define STAT_UDP6_SELF_GID      12
-#define STAT_UDP6_V6_OFF        13  // 中继不监听 v6，v6 钩子放行
-#define STAT_UDP6_HIJACKED      14
-#define STAT_DGRAM_CONNECT_PASS 15  // connect4/6 放行 SOCK_DGRAM（netd UDP/53 直连 & QUIC 放行由 iptables 控制）
-#define STAT_MAX                24
-
-struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, STAT_MAX);
-    __type(key, __u32);
-    __type(value, __u64);
-} cns_stats_map SEC(".maps");
-
-static __attribute__((always_inline)) inline void stat_inc(__u32 idx) {
-    __u64 *p = bpf_map_lookup_elem(&cns_stats_map, &idx);
-    if (p) {
-        __sync_fetch_and_add(p, 1);
-    }
-}
-
 // 返回 0 = 非本进程，1 = 命中自身 PID，2 = 命中自身 GID
 static __attribute__((always_inline)) inline int check_self_pid_gid(void) {
     __u32 k_pid = 3;
@@ -242,68 +202,17 @@ static __attribute__((always_inline)) inline int is_v6_local(__u32 *ip6) {
     return 0;
 }
 
-static __attribute__((always_inline)) inline void record_udp4_orig_dst(
-    __u32 orig_ip4, __u16 orig_port, __u32 src_ip4
-) {
-    struct orig_dst_val dst = {};
-    dst.family = 2;
-    dst.port = orig_port;
-    dst.ip4 = orig_ip4;
-
-    if (src_ip4 != 0) {
-        struct client_tuple_key key = {};
-        key.family = 2;
-        key.ip4 = src_ip4;
-        key.port = 0;
-        bpf_map_update_elem(&udp_dst_map, &key, &dst, BPF_ANY);
-    }
-
-    struct client_tuple_key wild = {};
-    wild.family = 2;
-    bpf_map_update_elem(&udp_dst_map, &wild, &dst, BPF_ANY);
-}
-
-static __attribute__((always_inline)) inline void record_udp6_orig_dst(
-    __u32 *orig_ip6, __u16 orig_port, __u32 *src_ip6
-) {
-    struct orig_dst_val dst = {};
-    dst.family = 10;
-    dst.port = orig_port;
-    dst.ip6[0] = orig_ip6[0];
-    dst.ip6[1] = orig_ip6[1];
-    dst.ip6[2] = orig_ip6[2];
-    dst.ip6[3] = orig_ip6[3];
-
-    if (src_ip6 && (src_ip6[0] | src_ip6[1] | src_ip6[2] | src_ip6[3]) != 0) {
-        struct client_tuple_key key = {};
-        key.family = 10;
-        key.port = 0;
-        key.ip6[0] = src_ip6[0];
-        key.ip6[1] = src_ip6[1];
-        key.ip6[2] = src_ip6[2];
-        key.ip6[3] = src_ip6[3];
-        bpf_map_update_elem(&udp_dst_map, &key, &dst, BPF_ANY);
-    }
-
-    struct client_tuple_key wild6 = {};
-    wild6.family = 10;
-    bpf_map_update_elem(&udp_dst_map, &wild6, &dst, BPF_ANY);
-}
-
 #define CNS_SOCK_STREAM 1
-#define CNS_SOCK_DGRAM  2
 
 SEC("cgroup/connect4")
 int cns_connect4(struct bpf_sock_addr *ctx) {
-    // 0. 仅拦截 SOCK_STREAM (TCP)：
-    //    - Android netd 对 UDP/53 使用 connect()+send()+recvfrom(&from) 且校验 from == nsap，
-    //      若在 connect4 里改写为 127.0.0.1，netd 会丢弃全部回包并超时 5s（本内核又禁用了 recvmsg 钩子）；
-    //      与 v0.3.1 (14f5d78) 一致：connect4 直接放行 UDP/53，让 netd 直通运营商内网 DNS（~30ms）。
-    //    - 非 53 的 SOCK_DGRAM（如 QUIC/443）同样不在 connect4 误改写到 TCP 7750，由 blockQuic 规则处理。
+    // 0. 只拦 SOCK_STREAM (TCP)。UDP 一律直连：
+    //    - Android netd 的 DNS 走 connect(UDP/53) + send() + recvfrom(&from)，且校验
+    //      from == 原 DNS 地址。若改写到 127.0.0.1，回包会被内核按源地址不符丢弃，
+    //      netd 超时 5s 后整机断网。本内核又不允许 recvmsg 钩子读 msg_src_ip4
+    //      （见文件末尾注释），无法在收包侧还原来源，故只能直连。
+    //    - QUIC (UDP/443) 同样直连；运营商若封 UDP/443，应用会自行回退 TCP/TLS。
     if (ctx->type != CNS_SOCK_STREAM) {
-        if (ctx->type == CNS_SOCK_DGRAM) {
-            stat_inc(STAT_DGRAM_CONNECT_PASS);
-        }
         return 1;
     }
 
@@ -343,11 +252,8 @@ int cns_connect4(struct bpf_sock_addr *ctx) {
 
 SEC("cgroup/connect6")
 int cns_connect6(struct bpf_sock_addr *ctx) {
-    // 0. 同 connect4：仅拦截 SOCK_STREAM，放行 SOCK_DGRAM（含 netd UDP/53 与 QUIC/443）。
+    // 0. 同 connect4：只拦 SOCK_STREAM，UDP 全部直连。
     if (ctx->type != CNS_SOCK_STREAM) {
-        if (ctx->type == CNS_SOCK_DGRAM) {
-            stat_inc(STAT_DGRAM_CONNECT_PASS);
-        }
         return 1;
     }
 
@@ -392,114 +298,27 @@ int cns_connect6(struct bpf_sock_addr *ctx) {
 }
 
 // ============================================================================
-// UDP/53 透明劫持（无连接 sendto/sendmsg 路径）
-// ============================================================================
-
-SEC("cgroup/udp4_sendmsg")
-int cns_udp4_sendmsg(struct bpf_sock_addr *ctx) {
-    stat_inc(STAT_UDP4_CALLS);
-
-    __u32 k_dns_port = 4;
-    __u32 *pdport = bpf_map_lookup_elem(&cns_config_map, &k_dns_port);
-    if (!pdport || *pdport == 0) {
-        stat_inc(STAT_UDP4_NO_DNSPORT);
-        return 1;
-    }
-    __u16 dns_port = (__u16)*pdport;
-
-    if (ctx->user_port != bpf_htons(53)) {
-        stat_inc(STAT_UDP4_NOT53);
-        return 1;
-    }
-
-    if (is_v4_local(ctx->user_ip4)) {
-        stat_inc(STAT_UDP4_LOOPBACK);
-        return 1;
-    }
-
-    int self = check_self_pid_gid();
-    if (self == 1) {
-        stat_inc(STAT_UDP4_SELF_PID);
-        return 1;
-    }
-    if (self == 2) {
-        stat_inc(STAT_UDP4_SELF_GID);
-        return 1;
-    }
-
-    record_udp4_orig_dst(ctx->user_ip4, ctx->user_port, ctx->msg_src_ip4);
-
-    ctx->user_ip4 = 0x0100007f;
-    ctx->user_port = bpf_htons(dns_port);
-    stat_inc(STAT_UDP4_HIJACKED);
-    return 1;
-}
-
-SEC("cgroup/udp6_sendmsg")
-int cns_udp6_sendmsg(struct bpf_sock_addr *ctx) {
-    stat_inc(STAT_UDP6_CALLS);
-
-    __u32 k_dns_port = 4;
-    __u32 *pdport = bpf_map_lookup_elem(&cns_config_map, &k_dns_port);
-    if (!pdport || *pdport == 0) {
-        stat_inc(STAT_UDP6_NO_DNSPORT);
-        return 1;
-    }
-    __u16 dns_port = (__u16)*pdport;
-
-    __u32 k_dns_v6 = 5;
-    __u32 *pv6 = bpf_map_lookup_elem(&cns_config_map, &k_dns_v6);
-    if (!pv6 || *pv6 == 0) {
-        stat_inc(STAT_UDP6_V6_OFF);
-        return 1;
-    }
-
-    if (ctx->user_port != bpf_htons(53)) {
-        stat_inc(STAT_UDP6_NOT53);
-        return 1;
-    }
-
-    if (is_v6_local(ctx->user_ip6)) {
-        stat_inc(STAT_UDP6_LOOPBACK);
-        return 1;
-    }
-
-    int self = check_self_pid_gid();
-    if (self == 1) {
-        stat_inc(STAT_UDP6_SELF_PID);
-        return 1;
-    }
-    if (self == 2) {
-        stat_inc(STAT_UDP6_SELF_GID);
-        return 1;
-    }
-
-    record_udp6_orig_dst(ctx->user_ip6, ctx->user_port, ctx->msg_src_ip6);
-
-    ctx->user_ip6[0] = 0;
-    ctx->user_ip6[1] = 0;
-    ctx->user_ip6[2] = 0;
-    ctx->user_ip6[3] = bpf_htonl(1);
-    ctx->user_port = bpf_htons(dns_port);
-    stat_inc(STAT_UDP6_HIJACKED);
-    return 1;
-}
-
-// recvmsg 侧：**不做**。
+// UDP：**不做任何处理**（既无 sendmsg 钩子，也无 recvmsg 钩子）
 //
-// 原计划用 cgroup/udp4_recvmsg 把回包来源改写回原 DNS 服务器（这样中继只要普通
-// send_to，非 root 也能跑）。实测这台设备的内核**不允许**在 recvmsg 钩子里读
-// `ctx->msg_src_ip4`：只读该字段就 EACCES，连 verifier 日志都不给。
-// 隔离测试结论（同一个 prog_type=18 / atype=19）：
-//   x/a_read       读 ctx->msg_src_ip4   → ❌ EACCES
-//   x/c_write_ip4  写 ctx->user_ip4      → ✅
-//   x/d_write_port 写 ctx->user_port     → ✅
-//   x/e_map        map lookup + 写       → ✅
-// 也就是说 recvmsg 上「源地址」是只写的，拿不到「谁在收包」→ 无法按 socket
-// 查表还原来源。留两个必然报错的 SEC 段只会污染加载日志，故整体移除。
+// 曾经尝试过两条路，都在这台设备上走不通：
 //
-// 回包改由 DNS 中继用 raw socket 伪造源地址（cns-client 以 root 运行，
-// `inbound::dns::send_raw_dns_reply` 已有实现），不再依赖内核钩子。
+// 1) cgroup/udp4_sendmsg + udp6_sendmsg 把 UDP/53 改写到本地 DNS 中继。
+//    实测 `calls=0` —— 钩子挂上了但**从未被调用**：Android 的 netd 与各 App 的
+//    DNS 库一律先 connect() 再 send()，走的是 connect4/connect6，不是 sendmsg。
+//    唯一会走 sendmsg 的是裸 sendto()，现实里几乎不存在。
+//
+// 2) cgroup/udp4_recvmsg + udp6_recvmsg 把回包来源改回原 DNS 服务器。
+//    本内核**不允许**在 recvmsg 钩子里读 `ctx->msg_src_ip4`：只读该字段就 EACCES，
+//    连 verifier 日志都不给。隔离测试结论（同一个 prog_type=18 / atype=19）：
+//      x/a_read       读 ctx->msg_src_ip4   -> EACCES
+//      x/c_write_ip4  写 ctx->user_ip4      -> OK
+//      x/d_write_port 写 ctx->user_port     -> OK
+//      x/e_map        map lookup + 写       -> OK
+//    也就是说 recvmsg 上「源地址」是只写的，拿不到「谁在收包」，无法按 socket
+//    查表还原来源。
+//
+// 结论：UDP/53 完全直连运营商 DNS（~30ms），UDP/443 (QUIC) 同样直连。
+// 免流只覆盖 TCP，这与 v0.3.1 的行为一致。
 
 SEC("sockops")
 int cns_sockops(struct bpf_sock_ops *skops) {

@@ -44,10 +44,9 @@ allowApps="${allowApps:-}"
 # 遗留键：劫持方式现在只有 eBPF 一种。这里继续读取只为了在旧 config.ini 上
 # 给出准确提示（preflight_check 里拒绝 redirect/tproxy/auto），不参与任何规则生成。
 tproxy_mode="${tproxy_mode:-ebpf}"
-# 是否拦截 QUIC（UDP 443）：1=拦截（促使回退 TCP TLS），0=放行
-blockQuic="${blockQuic:-1}"
-# 是否放行本机 DNS（有些 ROM 的 netd 走 127.0.0.1:53，被劫持会解析全挂）
-protectLocalDns="${protectLocalDns:-1}"
+# 遗留键（已不生效，仅保留读取以便旧 config.ini 不报错）：
+#   blockQuic       —— UDP 全部直连，不再拦截 QUIC
+#   protectLocalDns —— DNS 走 netd 直连，不再有本地劫持需要放行
 
 CONF="../modes/${modeName}.json"
 
@@ -200,9 +199,6 @@ derive_ports() {
     _tp=$(port_of "$(json_get "$CONF" tproxy_listen)")
     [ -z "$_tp" ] && _tp="7750"
 
-    _dp=$(port_of "$(json_get "$CONF" dns_listen)")
-    [ -z "$_dp" ] && _dp="7753"
-
     _sp=$(json_get "$CONF" socks5_listen)
     case "$_sp" in
         *:*) _sp="${_sp##*:}" ;;
@@ -216,36 +212,10 @@ derive_ports() {
     esac
 
     tproxy_port="$_tp"
-    DNS_PORT="$_dp"
     SOCKS_PORT="$_sp"
 }
 
 GID_OWNER="${GID_OWNER:-3004}"
-
-# ---------- QUIC 拦截策略（纯函数，不碰 iptables，便于自测）----------
-# 输出：none（放行 UDP 443）| reject（硬失败）| drop（软失败）
-# 规则：
-#   blockQuic != 1                     -> none
-#   blockQuic == 1 且 block_ipv6=true  -> drop
-#     理由：block_ipv6=true 时客户端把 AAAA 打成 NODATA，双栈 App 已经拿不到 IPv6；
-#     若再对 UDP/443 回 ICMP port-unreachable，部分 App 不判定为「QUIC 不可用」而是
-#     判定为「网络错误」直接报错，不再回退。DROP 则是「没有响应」，App 会按超时
-#     回退到 TCP 443 —— 而 TCP 443 正是被劫持进隧道的路径。
-#   blockQuic == 1 且 block_ipv6 显式为 false -> reject（维持旧行为）
-#     注意缺省语义：客户端 ClientConfig::block_ipv6 的 serde default = true，
-#     所以 JSON 里没写该字段时按 true 处理（走 DROP），与客户端保持一致。
-quic_policy() {
-    if [ "$blockQuic" != "1" ]; then
-        echo none
-        return 0
-    fi
-    _bi=$(json_get_bool "$CONF" block_ipv6)
-    case "$_bi" in
-        true|false) : ;;
-        *) _bi="true" ;;   # 缺省 = 客户端内置默认 true
-    esac
-    if [ "$_bi" = "true" ]; then echo drop; else echo reject; fi
-}
 
 # ---------- 启动期一致性自检（A 项）----------
 # 背景：同一批运行参数有两个副本 —— config.ini 与 modes/<模式>.json。
@@ -289,17 +259,6 @@ preflight_check() {
             echo "   → 修法：检查 $CONF 的 tproxy_listen 与脚本的 derive_ports()"
             _bad=1
         fi
-    fi
-
-    # ---- 3) DNS 端口：JSON dns_listen vs 实际传给 --dns-listen 的 $DNS_PORT ----
-    _jdp=$(port_of "$(json_get "$CONF" dns_listen)")
-    if [ -z "$_jdp" ]; then
-        echo "⚠️  $CONF 未声明 dns_listen（客户端内置默认 127.0.0.1:6653）"
-        echo "    本次由 --dns-listen 0.0.0.0:$DNS_PORT 覆盖并按 $DNS_PORT 放行，运行期一致"
-        echo "   → 建议：补上 \"dns_listen\": \"0.0.0.0:$DNS_PORT\""
-    elif [ "$DNS_PORT" != "$_jdp" ]; then
-        echo "❌ DNS 端口不一致：规则/--dns-listen 用 $DNS_PORT，$CONF 写的是 $_jdp"
-        _bad=1
     fi
 
     # ---- 4) 进程 GID：脚本 -g $GID_OWNER 与 iptables 的 --gid-owner 配套，JSON gid 不生效 ----
@@ -379,7 +338,7 @@ start_rules() {
 
     stop_rules >/dev/null 2>&1
 
-    echo "🚀 启动 cns-client（TCP:$tproxy_port  DNS:$DNS_PORT  GID:$GID_OWNER  mode:$tproxy_mode）"
+    echo "🚀 启动 cns-client（TCP:$tproxy_port  GID:$GID_OWNER  mode:$tproxy_mode）"
     echo "   服务端: $SERVER_HOST:$SERVER_PORT"
 
     EXTRA_ARGS=""
@@ -410,7 +369,6 @@ start_rules() {
     [ -f client.log ] && mv -f client.log client.log.prev 2>/dev/null
     RUST_LOG="${CNS_LOG_LEVEL:-info}" \
     ./cns-client -c "$CONF" -g "$GID_OWNER" -t "$tproxy_port" \
-        --dns-listen "[::]:$DNS_PORT" \
         $EXTRA_ARGS \
         -p client.pid >client.log 2>&1 &
 
@@ -455,29 +413,16 @@ start_rules() {
         echo "   ⚠️  allowApps='$allowApps' 在 eBPF 模式下暂不生效（UID 白名单尚未进 BPF 表）"
     fi
 
-    # 8. QUIC：拦截 UDP 443（唯一保留的 iptables 动作 —— 内核 egress 层没有等价钩子，
-    #    cgroup 钩子只在 socket connect/sendmsg 触发，拿不到「要不要发 UDP」这层决策）
-    _quic=$(quic_policy)
-    case "$_quic" in
-        drop)
-            echo "🚧 QUIC 拦截: DROP（静默丢弃，App 超时回退 TCP TLS）"
-            add iptables filter OUTPUT -p udp --dport 443 -j DROP
-            if [ "$HAS_V6_FILTER" = "1" ]; then
-                add ip6tables filter OUTPUT -p udp --dport 443 -j DROP
-            fi
-            ;;
-        reject)
-            echo "🚧 QUIC 拦截: REJECT（快速促退，App 0.1ms 降级 TCP TLS）"
-            add iptables filter OUTPUT -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
-            if [ "$HAS_V6_FILTER" = "1" ]; then
-                add ip6tables filter OUTPUT -p udp --dport 443 -j REJECT
-            fi
-            ;;
-        *)
-            echo "🚧 QUIC 拦截: 关闭（blockQuic=$blockQuic，UDP/443 直连放行）"
-            echo "   ⚠️  eBPF 模式不转发 UDP/443；若运营商卡拦截 UDP/443，B 站等 QUIC 应用会卡顿/打不开，请设 blockQuic='1'"
-            ;;
-    esac
+    # 8. UDP：**不做任何拦截**
+    #
+    # QUIC (UDP/443) 与 DNS (UDP/53) 全部直连。理由：
+    #   * eBPF 模式只劫持 TCP，UDP 本来就进不了隧道，拦掉 UDP/443 并不能「促退」，
+    #     只会让运营商本身封 UDP 的场景多一层报错；
+    #   * 停机卡状态下 UDP 直连不计费，没有拦截的必要；
+    #   * DNS 走 connect(UDP/53) 直连运营商内网，~30ms，比本地中继更快也更稳。
+    #
+    # 曾经的 blockQuic=1 → DROP/REJECT 规则已移除。若某台设备确实需要压掉 QUIC，
+    # 手工加一条 `iptables -I OUTPUT -p udp --dport 443 -j REJECT` 即可。
 
     echo "🌐 IPv6 代理转发: 启用 (eBPF 双栈内核系统调用层原生透明代理，无需促退)"
 
@@ -779,14 +724,15 @@ class BpfInfoAttr(ctypes.Structure):
 # attach_type 取值见内核 enum bpf_attach_type：
 #   3  = cgroup/sock_ops
 #   10 = cgroup/inet4_connect      11 = cgroup/inet6_connect
-#   14 = cgroup/udp4_sendmsg       15 = cgroup/udp6_sendmsg
-# UDP/53 只用到这两个 sendmsg 钩子（把 App 的 DNS 改写到本机中继）。
-# recvmsg(19/20) 刻意不用：这台内核不允许在 recvmsg 里读源地址（只读即 EACCES），
-# 回包由客户端用 raw socket 伪造源地址完成，与内核钩子无关。
+#
+# 本模块只挂这 3 个 TCP 钩子。UDP 侧没有任何钩子：
+#   * sendmsg(14/15) 实测 calls=0 —— netd 与 App 的 DNS 库一律先 connect()
+#     再 send()，走 connect4/connect6，sendmsg 永远等不到调用；
+#   * recvmsg(19/20) 这台内核不允许读 ctx->msg_src_ip4（只读即 EACCES）。
+# UDP/53 与 UDP/443 全部直连。
 TYPES = [
     (3, "sock_ops"),
     (10, "connect4"), (11, "connect6"),
-    (14, "udp4_send"), (15, "udp6_send"),
 ]
 
 cgroups = []
@@ -891,7 +837,7 @@ ebpf_hijack_ready() {
 
     _hits=0
     _want=0
-    for _k in connect4 connect6 sock_ops udp4_send udp6_send; do
+    for _k in connect4 connect6 sock_ops; do
         _id=$(ebpf_state_get "$_k")
         [ -z "$_id" ] && continue
         [ "$_id" = "?" ] && continue
@@ -939,7 +885,7 @@ status_check() {
         echo "● 模式  : $modeName (eBPF 双栈)"
         echo "● 内存  : $RSS"
         echo "● 服务端: ${SERVER_HOST:-未解析}:${SERVER_PORT:-未解析}"
-        echo "● 端口  : TCP $tproxy_port / DNS $DNS_PORT"
+        echo "● 端口  : TCP $tproxy_port"
 
         # 关键：进程活着 ≠ 劫持生效。
         # attach 失败时进程完全健康，但流量一条都进不了隧道（全站断网且无日志）。
@@ -947,26 +893,10 @@ status_check() {
         _c4id=$(ebpf_state_get connect4)
         _c6id=$(ebpf_state_get connect6)
         _soid=$(ebpf_state_get sock_ops)
-        _u4s=$(ebpf_state_get udp4_send)
-        _u6s=$(ebpf_state_get udp6_send)
-        # UDP 钩子可能单独失效（attach 返回 0 但内核里没有）—— 单独判，
-        # 不要因为 TCP 好了就说「都已挂载」。
-        _udp_state="ok"
-        for _k in udp4_send udp6_send; do
-            _v=$(ebpf_state_get "$_k")
-            if [ "$_v" = "missing" ] || [ -z "$_v" ] || [ "$_v" = "?" ]; then
-                _udp_state="bad"
-            fi
-        done
 
         case "$_hijack" in
             ready)
-                if [ "$_udp_state" = "ok" ]; then
-                    echo "● 劫持  : ✓ TCP 3 个 + UDP/53 sendmsg 2 个钩子均已挂载"
-                else
-                    echo "● 劫持  : ⚠ TCP 3 个已挂载，但 UDP/53 sendmsg 未生效"
-                    echo "           → DNS 不会被劫持（系统 DNS 直连，免流与分流失效）"
-                fi
+                echo "● 劫持  : ✓ TCP 3 个钩子均已挂载（UDP 直连，无钩子）"
                 echo "            prog id: ${_c4id:-?} / ${_c6id:-?} / ${_soid:-?}"
                 _cg=$(ebpf_state_get cgroup)
                 [ -n "$_cg" ] && echo "            cgroup : $_cg"
@@ -988,36 +918,12 @@ status_check() {
                 echo "● 劫持  : ? 无法查询（缺少 python3），跳过核验"
                 ;;
         esac
-        # 内核侧 UDP/53 计数器：判断「sendmsg 钩子到底有没有被调用过」。
-        #
-        # 这是 DNS 不工作的唯一分诊依据，而用户态平常根本看不出来：
-        #   钩子挂了 ≠ 钩子被调用。attach 成功但程序不在调用路径上时，
-        #   日志里只会「一个 DNS 包都没有」，看不出是没调用还是被放行弹回。
-        # 客户端每 30 s 打一行 `ebpf udp4: calls=N hijacked=N ...`，这里取最新一行。
-        if [ -f client.log ]; then
-            _el=$(grep -a "ebpf udp4:" client.log 2>/dev/null | tail -n 1)
-            if [ -n "$_el" ]; then
-                _calls=$(printf '%s' "$_el" | sed -n 's/.*udp4: calls=\([0-9]*\).*/\1/p')
-                _hij=$(printf '%s' "$_el" | sed -n 's/.*udp4:.*hijacked=\([0-9]*\).*/\1/p')
-                if [ -n "$_calls" ]; then
-                    if [ "${_hij:-0}" -gt 0 ]; then
-                        echo "● UDP53 : ✓ sendmsg 已劫持 ${_hij} 次 (共调用 $_calls 次；netd 已连接查询按直连放行)"
-                    elif [ "$_calls" = "0" ]; then
-                        echo "● UDP53 : ⚠ 暂无无连接 UDP/53 劫持记录 (calls=0；netd 已连接 DNS 直连放行)"
-                    else
-                        echo "● UDP53 : ⚠ sendmsg 调用 $_calls 次但 0 次劫持（看 not53/loopback/self_gid）"
-                    fi
-                    echo "           明细: $(printf '%s' "$_el" | sed -n 's/.*ebpf //p')"
-                fi
-            fi
-        fi
-
         # 同一 cgroup 上的其它 eBPF 挂载会与本模块并存（链式生效，行为可能互相影响）。
         # 判据必须是「id 不在我们的状态文件里」，而不是「名字不含 cns」——
         # 我们自己的程序名本来就是 cgroup_connect4 这类，不含 cns。
         if [ "$_hijack" != "unknown" ]; then
             _mine=""
-            for _k in connect4 connect6 sock_ops udp4_send udp6_send; do
+            for _k in connect4 connect6 sock_ops; do
                 _id=$(ebpf_state_get "$_k")
                 [ -n "$_id" ] && [ "$_id" != "?" ] && _mine="$_mine $_id"
             done
@@ -1150,8 +1056,6 @@ ebpf_report() {
     _c4id=$(ebpf_state_get connect4)
     _c6id=$(ebpf_state_get connect6)
     _soid=$(ebpf_state_get sock_ops)
-    _u4s=$(ebpf_state_get udp4_send)
-    _u6s=$(ebpf_state_get udp6_send)
     echo "──── 内核 eBPF 挂载 ────"
     _raw=$(ebpf_mount_status)
     case "$_raw" in
@@ -1168,14 +1072,12 @@ ebpf_report() {
             # 不是程序名 —— 我们的程序名与本机 netd 完全同名，按名字永远分不清。
             case "$_ready" in
                 ready)
-                    echo "  判定: ✓ 本模块的钩子全部挂载（TCP 劫持 + UDP/53 sendmsg）"
-                    echo "        TCP: connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
-                    echo "        UDP/53: send4=${_u4s:-?} send6=${_u6s:-?}"
+                    echo "  判定: ✓ 本模块的钩子全部挂载（TCP 劫持；UDP 直连无钩子）"
+                    echo "        connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
                     ;;
                 partial)
                     echo "  判定: ⚠️  本模块只有部分钩子挂上，部分流量不会被代理"
-                    echo "        期望 TCP: connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
-                    echo "        期望 UDP: send4=${_u4s:-?} send6=${_u6s:-?}"
+                    echo "        期望: connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
                     ;;
                 missing)
                     echo "  判定: ✗ 内核里找不到本模块的钩子"

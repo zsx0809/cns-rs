@@ -2,8 +2,8 @@ use clap::Parser;
 use cns_client::config::ClientConfig;
 use cns_client::ebpf::EbpfManager;
 use cns_client::inbound::{
-    apply_process_gid, get_original_dst_with_ebpf, register_associate, LocalDnsRelay,
-    Socks5Command, Socks5Handshake, UdpAssociates, UdpRelay,
+    apply_process_gid, get_original_dst_with_ebpf, register_associate, Socks5Command,
+    Socks5Handshake, UdpAssociates, UdpRelay,
 };
 use cns_client::logutil::info_throttled;
 use cns_client::outbound::CnsClientTunnel;
@@ -46,11 +46,6 @@ struct Args {
     #[arg(short = 'p', long = "pid-file")]
     pid_file: Option<String>,
 
-    /// 覆盖本地 DNS 中继监听地址（如 0.0.0.0:6653）。
-    /// 不传时用配置文件里的 dns_listen；两者都没给才用内置默认。
-    #[arg(long)]
-    dns_listen: Option<String>,
-
     /// 覆盖服务端地址（如 163.177.17.189:443 或 10.0.0.200:80）
     #[arg(short = 's', long = "server")]
     server: Option<String>,
@@ -66,10 +61,6 @@ struct Args {
     /// 覆盖百度专属白名单域名（如 wx.tenpay.com）
     #[arg(long = "bd-whitelist")]
     bd_whitelist: Option<String>,
-
-    /// 不启动本地 DNS 中继（已由外部 dnsmasq/AdGuard 接管时使用）
-    #[arg(long)]
-    no_dns: bool,
 
     /// 不启动 SOCKS5（只要透明代理时省一个监听口）
     #[arg(long)]
@@ -132,21 +123,9 @@ async fn main() -> anyhow::Result<()> {
         config.bd_whitelist = Some(bw);
     }
 
-    // 优先级：命令行 > 配置文件 > 内置默认。
-    // 旧实现给 --dns-listen 写了 default_value，clap 永远返回「已给值」，
-    // 于是用户手改 modes/*.json 里的 dns_listen 完全不生效。
-    let dns_listen = args.dns_listen.clone().unwrap_or_else(|| config.dns_listen.clone());
-
     if config.outbound_mode.eq_ignore_ascii_case("cns") && config.cns_password.is_empty() {
         warn!("cns_password is EMPTY — traffic is unobfuscated. Set a password.");
     }
-    if config.block_ipv6 {
-        warn!(
-            "block_ipv6=true：AAAA 将被本地 NODATA 拦截（IPv6-only 网络请设为 false）。\
-             隧道侧对 IPv6 目标仍按服务端能力转发"
-        );
-    }
-
     let cipher = Arc::new(CuteBiCipher::new(config.cns_password.as_bytes()));
     let config = Arc::new(config);
     let pool = BufferPool::with_cap(config.buffer_pool_cap);
@@ -155,12 +134,10 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = Arc::new(Notify::new());
 
     info!(
-        "cns-client {} -> {} (hijack=ebpf, tfo={}, dns_relay={} {})",
+        "cns-client {} -> {} (hijack=ebpf, tfo={})",
         env!("CARGO_PKG_VERSION"),
         config.cns_server,
-        config.enable_tfo,
-        if args.no_dns { "off" } else { "on" },
-        dns_listen
+        config.enable_tfo
     );
 
     // 启动时把决定行为的关键配置一次性打全。
@@ -169,15 +146,10 @@ async fn main() -> anyhow::Result<()> {
     // modes/*.json 与 config.ini 都会覆盖，模块脚本还会再传一遍 CLI 参数。
     // 不知道实际生效值时，任何判断都是猜。
     info!(
-        "effective config: tproxy={}, dns_listen={}, socks5={}, gid={}, \
-         dns_mode={}, dns_upstream={:?}, block_ipv6={}, udp_tunnel={}, outbound_mode={}",
+        "effective config: tproxy={}, socks5={}, gid={}, udp_tunnel={}, outbound_mode={}",
         config.tproxy_listen.as_deref().unwrap_or("-"),
-        dns_listen,
         config.socks5_listen,
         config.gid.map(|g| g.to_string()).unwrap_or_else(|| "-".into()),
-        config.dns_mode,
-        config.dns_upstream,
-        config.block_ipv6,
         config.enable_udp_tunnel,
         config.outbound_mode,
     );
@@ -281,43 +253,6 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let mut dns_addr: Option<SocketAddr> = if args.no_dns {
-        None
-    } else {
-        match dns_listen.parse::<SocketAddr>() {
-            Ok(a) => Some(a),
-            Err(e) => {
-                anyhow::bail!("invalid dns listen '{dns_listen}': {e}");
-            }
-        }
-    };
-
-    let dns_listener = match dns_addr {
-        Some(a) => match cns_client::inbound::bind_relay_socket(a) {
-            Ok(s) => Some(s),
-            Err(e) if a.is_ipv6() => {
-                let v4_fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), a.port());
-                warn!("bind IPv6 DNS relay {a} failed ({e}), falling back to {v4_fallback}");
-                match cns_client::inbound::bind_relay_socket(v4_fallback) {
-                    Ok(s) => {
-                        dns_addr = Some(v4_fallback);
-                        Some(s)
-                    }
-                    Err(e2) => anyhow::bail!("failed to bind DNS relay on {a} or {v4_fallback}: {e2}"),
-                }
-            }
-            Err(e) => {
-                // 规则会把 UDP/53 导到这里；监听没起来 = 解析全挂但进程还在跑。
-                // 想要"不起 DNS 中继"应该用 --no-dns，而不是让它悄悄失败。
-                anyhow::bail!(
-                    "failed to bind DNS relay on {a}: {e}\n\
-                     规则会把 UDP/53 导到这里，拒绝带病启动（如不需要中继请用 --no-dns）。"
-                );
-            }
-        },
-        None => None,
-    };
-
     // ---- 2. 现在才切 GID（防回环白名单）----
     let target_gid = args.gid.or(config.gid);
     if let Some(gid) = target_gid {
@@ -352,19 +287,8 @@ async fn main() -> anyhow::Result<()> {
         // 端口同样必需：白名单是 IP+端口 全匹配，缺端口就没法构造判据。
         let (srv_ips, srv_port) =
             resolve_server_endpoint(&config.cns_server).map_err(|e| anyhow::anyhow!(e))?;
-        // DNS 中继地址：None 表示「不起中继」(--no-dns)，BPF 侧就完全不劫持 UDP/53。
-        // 绝不能在这里兜底成某个默认端口 —— 用户显式关掉中继时把 DNS 导过去
-        // 就是全设备断网；而且 IPv4 绑定时 [::1] 上没有 socket，v6 钩子也得闭嘴。
         let my_pid = std::process::id();
-        match EbpfManager::load_and_attach(
-            &cgroup_dir,
-            p,
-            g,
-            &srv_ips,
-            srv_port,
-            my_pid,
-            dns_addr,
-        ) {
+        match EbpfManager::load_and_attach(&cgroup_dir, p, g, &srv_ips, srv_port, my_pid) {
             Ok(mgr) => {
                 info!("eBPF mode initialized successfully on {cgroup_dir:?}");
                 Arc::new(mgr)
@@ -428,91 +352,30 @@ async fn main() -> anyhow::Result<()> {
         )));
     }
 
-    // DNS 中继实例必须在外面拿到：stats_interval 汇总要读它的计数器。
-    // 只把 Arc 复制一份进任务，另一个留着供统计使用（内部都是原子量，无锁）。
-    let mut dns_relay_handle: Option<Arc<LocalDnsRelay>> = None;
-    if let Some(sock) = dns_listener {
-        let cfg = Arc::clone(&config);
-        let cph = Arc::clone(&cipher);
-        let addr = dns_addr.unwrap();
-        // 把 eBPF 管理器交给 DNS 中继：
-        //   * 入向：从 udp_dst_map 取回 App 原本想查的 DNS 服务器
-        //     （sendmsg 钩子已把目标改写成本机，原始目标只在内核 map 里）；
-        //   * 出向：raw socket 自造 IP/UDP 头，源地址写成原 DNS 服务器。
-        let ebpf_for_dns = Arc::clone(&ebpf_mgr);
-        let relay = LocalDnsRelay::with_ebpf(cfg, cph, Some(ebpf_for_dns));
-        dns_relay_handle = Some(Arc::clone(&relay));
-        handles.push(tokio::spawn(async move {
-            info!("local DNS relay up on {addr}");
-            if let Err(e) = relay.run_loop_with_socket(Arc::new(sock)).await {
-                warn!("Local DNS Relay error: {e}");
-            }
-        }));
-    }
-
-    // ---- 4. 统计与退出 ----
+    // ---- 4. 统计 ----
+    //
+    // 只保留 TCP 侧计数。这一行直接指向「链路断在哪一段」：
+    //   socks_tcp=0 且 tproxy=0  → 钩子没劫持到任何流量
+    //   tproxy>0 但 active=0     → 流量进了本地监听但隧道建不起来
     if args.stats_interval > 0 {
         let st = Arc::clone(&stats);
         let cfg = Arc::clone(&config);
         let shutdown = Arc::clone(&shutdown);
-        let dns_relay_handle = dns_relay_handle.clone();
-        let ebpf_for_stats = Arc::clone(&ebpf_mgr);
         handles.push(tokio::spawn(async move {
             let every = Duration::from_secs(args.stats_interval.max(5));
             loop {
                 if tokio::time::timeout(every, shutdown.notified()).await.is_ok() {
                     return;
                 }
-                // 每轮把两套计数器一起摊开。
-                //
-                // 这几个数字直接指向「链路断在哪一段」，不用再靠猜：
-                //   socks_tcp=0 且 tproxy=0 且 dns_rx=0  → 钩子没劫持到任何流量
-                //   dns_rx>0 但 dns_fail 同步涨            → 中继收到包但出站/回包失败
-                //   dns_rx=0 但 tproxy>0                   → 只有 TCP 被劫持，UDP/53 钩子没生效
-                //   dns_reply_raw=0 而 dns_reply_fallback>0 → App 会丢包（源地址不对）
-                match dns_relay_handle.as_ref() {
-                    Some(relay) => {
-                        let d = relay.stats_snapshot();
-                        // eBPF 内核计数器：判断 UDP/53 钩子有没有被调用过。
-                        // 这一行是「DNS 没收到包」问题的唯一分诊依据：
-                        //   calls==0            → 钩子没进调用路径
-                        //   calls>0 hijack==0   → 被某条放行判据弹回
-                        info_throttled("ebpf-stats", 25_000, || {
-                            format!("ebpf {}", ebpf_for_stats.format_stats())
-                        });
-                        info!(
-                            "stats socks_tcp={} socks_udp={} tproxy={} rejected={} active={} \
-                             | dns_rx={} served={} cache={} nodata={} fail={} \
-                             reply_raw={} reply_trans={} reply_fallback={} | server={}",
-                            st.socks_tcp.load(Ordering::Relaxed),
-                            st.socks_udp.load(Ordering::Relaxed),
-                            st.tproxy_tcp.load(Ordering::Relaxed),
-                            st.rejected.load(Ordering::Relaxed),
-                            st.active.load(Ordering::Relaxed),
-                            d.queries,
-                            d.served,
-                            d.cache_hits,
-                            d.nodata,
-                            d.failures,
-                            d.raw_replies,
-                            d.transparent_replies,
-                            d.fallback_replies,
-                            cfg.cns_server
-                        );
-                    }
-                    None => {
-                        info!(
-                            "stats socks_tcp={} socks_udp={} tproxy={} rejected={} active={} \
-                             | dns_relay=off | server={}",
-                            st.socks_tcp.load(Ordering::Relaxed),
-                            st.socks_udp.load(Ordering::Relaxed),
-                            st.tproxy_tcp.load(Ordering::Relaxed),
-                            st.rejected.load(Ordering::Relaxed),
-                            st.active.load(Ordering::Relaxed),
-                            cfg.cns_server
-                        );
-                    }
-                }
+                info!(
+                    "stats socks_tcp={} socks_udp={} tproxy={} rejected={} active={} | server={}",
+                    st.socks_tcp.load(Ordering::Relaxed),
+                    st.socks_udp.load(Ordering::Relaxed),
+                    st.tproxy_tcp.load(Ordering::Relaxed),
+                    st.rejected.load(Ordering::Relaxed),
+                    st.active.load(Ordering::Relaxed),
+                    cfg.cns_server
+                );
             }
         }));
     }

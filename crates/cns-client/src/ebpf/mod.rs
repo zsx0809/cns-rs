@@ -48,16 +48,18 @@ const BPF_CGROUP_SOCK_OPS: u32 = 3;
 //    16 LIRC_MODE2     17 FLOW_DISSECTOR   18 CGROUP_SYSCTL
 //    19 UDP4_RECVMSG   20 UDP6_RECVMSG
 //
-// ⚠️ 踩过的坑：这四个曾被我按「从 1 起数」写成 13/14/19/20，结果
+// ⚠️ 踩过的坑：这几个曾按「从 1 起数」写成 13/14/19/20，结果
 //    udp4_sendmsg 实际指到 INET6_POST_BIND（EINVAL，no verifier log），
 //    udp6_sendmsg 指到 UDP4_SENDMSG（EPERM）。**必须从 0 起算**。
 //    正确做法是用脚本从 bpf.h 里枚举，别手数。
-const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
-const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
-// 19/20 是 UDP4/6_RECVMSG，**本项目刻意不用**：这台内核不允许在 recvmsg 钩子
-// 里读 `ctx->msg_src_ip4`（只读即 EACCES，无 verifier 日志），因此拿不到
-// 「谁在收包」，无法按 socket 还原回包来源。回包改走 raw socket。
-// 常量不定义，避免以后有人顺手加回来又撞同一堵墙。
+//
+// 14/15（UDP4/6_SENDMSG）与 19/20（UDP4/6_RECVMSG）**本项目刻意不用**：
+//   * sendmsg 钩子实测 `calls=0` —— netd 与各 App 的 DNS 库一律先 connect()
+//     再 send()，走的是 connect4/connect6，sendmsg 永远等不到调用；
+//   * recvmsg 钩子在这台内核上读 `ctx->msg_src_ip4` 直接 EACCES（无 verifier
+//     日志），拿不到「谁在收包」，无法还原回包来源。
+// 结论：UDP 完全直连，BPF 侧只有 TCP 的三个钩子。常量不定义，
+// 避免以后有人顺手加回来又撞同一堵墙。
 
 /// `BPF_F_ALLOW_MULTI`（内核 `include/uapi/linux/bpf.h`）。
 ///
@@ -314,14 +316,6 @@ pub struct EbpfManager {
     prog_c6: RawFd,
     prog_so: RawFd,
     cfg_map_fd: RawFd,
-    /// UDP 原目标表（App 四元组 -> 原始 DNS 目标）。
-    ///
-    /// 必须持有 fd：recvmsg 钩子在回包时查这张表，提前 close 会让内核里的
-    /// 引用悬空（表现是 DNS 回包源地址改不回去，App 认为包是伪造的而丢弃）。
-    udp_dst_map_fd: RawFd,
-    /// UDP/53 劫持的两个 sendmsg 钩子（v4 + v6），Drop 时逐个 detach。
-    prog_udp4_send: RawFd,
-    prog_udp6_send: RawFd,
     /// 「直连放行」IP 白名单（服务端自身地址）。
     ///
     /// 必须持有 fd：BPF 程序在 attach 后仍然查这张表，提前 close 会让内核里的
@@ -329,9 +323,6 @@ pub struct EbpfManager {
     allow_ip_map_fd: RawFd,
     cookie_dst_map_fd: RawFd,
     tuple_dst_map_fd: RawFd,
-    /// eBPF 侧诊断计数器。用于回答「UDP/53 钩子到底有没有被内核调用过」——
-    /// 这个问题从用户态日志完全看不出来，而它决定了下一步该修钩子还是修中继。
-    stats_map_fd: RawFd,
 }
 
 /// 由服务端地址列表构造 `allow_ip_map` 的全部键。
@@ -472,16 +463,9 @@ impl EbpfManager {
     ///
     /// 传空切片是调用方的装配错误（等于完全没有防自连判据），这里直接拒绝。
     ///
-    /// 参数分工（**三个端口各管一路，混用必然故障**）：
+    /// 参数分工：
     /// * `proxy_port` —— TCP 透明代理监听端口（tproxy_listen，默认 7750），
-    ///   只用于 connect4/connect6 的改写目标；
-    /// * `dns_listen` —— 本地 DNS 中继的 UDP 监听地址（配置项 dns_listen）。
-    ///   `None` 表示用户显式关掉了中继（`--no-dns`），此时 BPF 完全不劫持 UDP/53，
-    ///   让系统 DNS 正常工作；传 `Some` 则端口写进 cfg key 4 作为改写目标。
-    ///   为什么要整个地址而不只是端口：IPv4 绑定（`0.0.0.0:7753`）时
-    ///   `[::1]:7753` 上没有任何 socket，v6 钩子必须闭嘴（见 key 5 注释）。
-    ///   混用过一次：sendmsg 读 key 0（=proxy_port=7750）时，DNS 包被送到
-    ///   只有 TCP 监听的端口，全设备解析全挂。
+    ///   只用于 connect4/connect6 的改写目标。**本程序只管 TCP**，UDP 全部直连。
     /// * `server_port` —— 服务端端口（如 13872），写进 allow_ip_map 的键里，
     ///   让白名单从「只匹配 IP」收紧成「IP + 端口全匹配」。
     pub fn load_and_attach(
@@ -491,7 +475,6 @@ impl EbpfManager {
         server_ips: &[IpAddr],
         server_port: u16,
         proxy_pid: u32,
-        dns_listen: Option<SocketAddr>,
     ) -> io::Result<Self> {
         let elf = CNS_BPF_ELF;
         let cgroup_file = File::open(cgroup_path)?;
@@ -507,13 +490,6 @@ impl EbpfManager {
         // allow_ip_map：key = AllowIpKey(family + port + 16 字节地址)，value = u8。
         let allow_ip_map_fd =
             Self::create_map(BPF_MAP_TYPE_LRU_HASH, 20, 1, 256, "allow_ip")?;
-
-        // UDP 原目标表：key = client_tuple_key(20B)，value = orig_dst_val(20B)。
-        let udp_dst_map_fd =
-            Self::create_map(BPF_MAP_TYPE_LRU_HASH, 20, 20, 8192, "udp_dst")?;
-
-        // 诊断计数器（key=u32 槽位，value=u64）。见 cns_sockops.c 的 STAT_* 定义（max_entries=24）。
-        let stats_map_fd = Self::create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 24, "cns_stats")?;
 
         let cookie_dst_map_fd =
             Self::create_map(BPF_MAP_TYPE_LRU_HASH, 8, 20, 65536, "cookie_dst")?;
@@ -533,18 +509,6 @@ impl EbpfManager {
         let v_pid: u32 = proxy_pid;
         Self::map_update(cfg_map_fd, &k_pid, &v_pid)?;
 
-        // key 4 = 无连接 UDP/53 (sendmsg) 目标端口；key 5 = 该端口是否监听 IPv6
-        let k_dns: u32 = 4;
-        let v_dns: u32 = dns_listen.map(|a| a.port() as u32).unwrap_or(0);
-        Self::map_update(cfg_map_fd, &k_dns, &v_dns)?;
-
-        let k_dns_v6: u32 = 5;
-        let v_dns_v6: u32 = match dns_listen {
-            Some(SocketAddr::V6(_)) => 1,
-            _ => 0,
-        };
-        Self::map_update(cfg_map_fd, &k_dns_v6, &v_dns_v6)?;
-
         // ---- 服务端地址白名单 ----
         let allow_keys = build_allow_keys(server_ips, server_port);
 
@@ -553,8 +517,6 @@ impl EbpfManager {
                 cgroup_fd,
                 cfg_map_fd,
                 allow_ip_map_fd,
-                udp_dst_map_fd,
-                stats_map_fd,
                 cookie_dst_map_fd,
                 tuple_dst_map_fd,
             ]);
@@ -575,8 +537,6 @@ impl EbpfManager {
         let mut map_table = std::collections::HashMap::new();
         map_table.insert("cns_config_map".to_string(), cfg_map_fd);
         map_table.insert("allow_ip_map".to_string(), allow_ip_map_fd);
-        map_table.insert("udp_dst_map".to_string(), udp_dst_map_fd);
-        map_table.insert("cns_stats_map".to_string(), stats_map_fd);
         map_table.insert("cookie_dst_map".to_string(), cookie_dst_map_fd);
         map_table.insert("tuple_dst_map".to_string(), tuple_dst_map_fd);
 
@@ -593,7 +553,6 @@ impl EbpfManager {
                 Self::cleanup_fds(&[
                     cfg_map_fd,
                     allow_ip_map_fd,
-                    stats_map_fd,
                     cookie_dst_map_fd,
                     tuple_dst_map_fd,
                 ]);
@@ -614,7 +573,6 @@ impl EbpfManager {
                 Self::cleanup_fds(&[
                     cfg_map_fd,
                     allow_ip_map_fd,
-                    stats_map_fd,
                     cookie_dst_map_fd,
                     tuple_dst_map_fd,
                     prog_c4,
@@ -636,7 +594,6 @@ impl EbpfManager {
                 Self::cleanup_fds(&[
                     cfg_map_fd,
                     allow_ip_map_fd,
-                    stats_map_fd,
                     cookie_dst_map_fd,
                     tuple_dst_map_fd,
                     prog_c4,
@@ -646,64 +603,23 @@ impl EbpfManager {
             }
         };
 
-        // 3. 加载 UDP/53 钩子（sendmsg ×2 + recvmsg ×2）
-        //
-        // 这四个程序把「UDP 完全不经过 connect 钩子」这个缺口补上：
-        // App 发往 53 的 UDP 被改写到本地中继，回包时再改回来源地址。
-        // 失败策略：**不致命**。DNS 劫持是增值能力（免流量、缓存、分流），
-        // 缺了它系统 DNS 仍可直连上网；而 connect4/6 缺了会全站断网。
-        // 所以这里的错误只 warn，不 abort —— 老设备/受限内核上仍然可用。
-        let mut prog_udp4_send: RawFd = -1;
-        let mut prog_udp6_send: RawFd = -1;
-        let mut udp_hooks: Vec<(RawFd, u32, &'static str)> = Vec::new();
-
-        for (sec, rel, atype, label) in [
-            ("cgroup/udp4_sendmsg", ".relcgroup/udp4_sendmsg", BPF_CGROUP_UDP4_SENDMSG, "udp4_sendmsg"),
-            ("cgroup/udp6_sendmsg", ".relcgroup/udp6_sendmsg", BPF_CGROUP_UDP6_SENDMSG, "udp6_sendmsg"),
-        ] {
-            match Self::load_elf_prog(
-                elf,
-                sec,
-                rel,
-                BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
-                atype,
-                &map_table,
-            ) {
-                Ok(fd) => {
-                    udp_hooks.push((fd, atype, label));
-                    match label {
-                        "udp4_sendmsg" => prog_udp4_send = fd,
-                        _ => prog_udp6_send = fd,
-                    }
-                }
-                Err(e) => {
-                    warn!("UDP/53 hook {label} not loaded (DNS hijack degraded): {e}");
-                }
-            }
-        }
-
         // 4. Attach 到 cgroup
         //
         // 统一失败处理：把「已 attach 的」逐个 detach，再关掉全部 fd。
         // 之前每个分支手抄一遍 fd 列表，加一个程序就要改 7 处、极易漏掉新 fd
         // （漏掉 = 泄漏一个 bpf fd，直到进程退出）。现在只有这一处。
         let mut attached: Vec<(RawFd, u32)> = Vec::new();
-        let all_fds = |c4: RawFd, c6: RawFd, so: RawFd, extra: &[(RawFd, u32, &'static str)]| {
-            let mut v = vec![
+        let all_fds = || {
+            vec![
                 cgroup_fd,
                 cfg_map_fd,
                 allow_ip_map_fd,
-                udp_dst_map_fd,
-                stats_map_fd,
                 cookie_dst_map_fd,
                 tuple_dst_map_fd,
                 prog_c4,
                 prog_c6,
                 prog_so,
-            ];
-            v.extend(extra.iter().map(|(fd, _, _)| *fd));
-            let _ = (c4, c6, so);
-            v
+            ]
         };
 
         for (prog_fd, atype, label) in [
@@ -715,19 +631,11 @@ impl EbpfManager {
                 for (afd, at) in &attached {
                     let _ = Self::detach_prog(cgroup_fd, *afd, *at);
                 }
-                Self::cleanup_fds(&all_fds(prog_c4, prog_c6, prog_so, &udp_hooks));
+                Self::cleanup_fds(&all_fds());
                 return Err(e);
             }
             attached.push((prog_fd, atype));
             let _ = label;
-        }
-
-        // UDP 钩子：失败只 warn，不影响主链路
-        for (prog_fd, atype, label) in &udp_hooks {
-            match Self::attach_prog(cgroup_fd, *prog_fd, *atype) {
-                Ok(()) => attached.push((*prog_fd, *atype)),
-                Err(e) => warn!("UDP/53 hook {label} not attached (DNS hijack off): {e}"),
-            }
         }
 
         // 保持 cgroup_file 打开
@@ -752,23 +660,17 @@ impl EbpfManager {
         state.push_str(&format!("pid={proxy_pid}\n"));
         state.push_str(&format!("cgroup={}\n", cgroup_path.display()));
         state.push_str(&format!("allow_ip_entries={}\n", allow_keys.len()));
-        // 刻意**不**把内核计数器写进状态文件：
-        // 这张表只在 attach 时写一次，那一刻计数器必然全 0（还没流量）。
-        // 写进去只会让人误读成「钩子一次都没被调用」——比没有更糟。
-        // 实时值走定期日志（`ebpf udp4: calls=...` 那行），脚本从 client.log 取。
         // 只有**真的挂在内核上**的程序才写 id。
         //
         // 之前这里无条件写 read_prog_id(fd) —— 那是「程序对象存在」的证据，
         // 不是「已经 attach 到 cgroup」的证据。后果是状态文件写着
-        // udp4_send=324、模块脚本据此报告「UDP/53 已挂载」，而内核里
-        // BPF_PROG_QUERY 查出来是空的，DNS 一个包都不进程序。
+        // connect4=324、模块脚本据此报告「已挂载」，而内核里 BPF_PROG_QUERY
+        // 查出来是空的，流量一个包都不进程序。
         // 现在改成以内核查询结果为准：查不到就写 `missing`，脚本一眼能看出来。
         for (atype, label) in [
             (BPF_CGROUP_INET4_CONNECT, "connect4"),
             (BPF_CGROUP_INET6_CONNECT, "connect6"),
             (BPF_CGROUP_SOCK_OPS, "sock_ops"),
-            (BPF_CGROUP_UDP4_SENDMSG, "udp4_send"),
-            (BPF_CGROUP_UDP6_SENDMSG, "udp6_send"),
         ] {
             let real = Self::query_attached_progs(cgroup_fd, atype).unwrap_or_default();
             match real.first() {
@@ -789,13 +691,9 @@ impl EbpfManager {
             debug!("eBPF state written to {}", state_path.display());
         }
 
-        let dns_desc = match dns_listen {
-            Some(a) => format!("{a}"),
-            None => "off".to_string(),
-        };
         info!(
             "eBPF transparent proxy attached to {:?} \
-             (proxy_port={proxy_port}, dns_relay={dns_desc}, gid={proxy_gid}, \
+             (proxy_port={proxy_port}, gid={proxy_gid}, \
               pid={proxy_pid}, allow_ip entries={})",
             cgroup_path,
             allow_keys.len()
@@ -814,13 +712,9 @@ impl EbpfManager {
             prog_c6,
             prog_so,
             cfg_map_fd,
-            udp_dst_map_fd,
-            prog_udp4_send,
-            prog_udp6_send,
             allow_ip_map_fd,
             cookie_dst_map_fd,
             tuple_dst_map_fd,
-            stats_map_fd,
         })
     }
 
@@ -1118,148 +1012,6 @@ impl EbpfManager {
         std::path::PathBuf::from("/data/local/tmp/cns-ebpf.state")
     }
 
-    /// 查 UDP 原目标表：发来 DNS 查询的 App 对应的原始 DNS 目标。
-    ///
-    /// `peer` 是包到达中继时的对端地址（改写后是 127.0.0.1:随机端口）。
-    ///
-    /// 查不到返回 `None`（不是错误）：可能这条查询不是被我们劫持的
-    /// （比如本地直接访问 127.0.0.1:53），此时调用方应回退到配置的上游。
-    pub fn lookup_udp_orig_dst(&self, peer: SocketAddr) -> Option<SocketAddr> {
-        // 双栈 [::]:7753 上收到的 IPv4 对端是 [::ffff:127.0.0.1]:port，必须先归一成 v4
-        // 才能命中 connect4/udp4_sendmsg 写下的 family=2 记录。
-        let canon = cns_core::net_addr::canonicalize_addr(peer);
-        let found = match canon {
-            SocketAddr::V4(v4) => {
-                let mut key = ClientTupleKey::default();
-                key.family = 2;
-                key.port = 0;
-                key.ip_raw[0..4].copy_from_slice(&v4.ip().octets());
-                if let Some(v) = self.lookup_udp_dst_raw(&key) {
-                    Some(v)
-                } else {
-                    let mut k2 = ClientTupleKey::default();
-                    k2.family = 2;
-                    self.lookup_udp_dst_raw(&k2)
-                }
-            }
-            SocketAddr::V6(v6) => {
-                let mut key = ClientTupleKey::default();
-                key.family = 10;
-                key.port = 0;
-                key.ip_raw.copy_from_slice(&v6.ip().octets());
-                if let Some(v) = self.lookup_udp_dst_raw(&key) {
-                    Some(v)
-                } else {
-                    let mut k2 = ClientTupleKey::default();
-                    k2.family = 10;
-                    self.lookup_udp_dst_raw(&k2)
-                }
-            }
-        };
-        found.map(cns_core::net_addr::canonicalize_addr)
-    }
-
-    /// 裸 map 查询：成功返回 `Some(原始目标)`，miss 或出错返回 `None`。
-    fn lookup_udp_dst_raw(&self, key: &ClientTupleKey) -> Option<SocketAddr> {
-        let mut val = OrigDstVal::default();
-        let attr = BpfAttrMapOp {
-            map_fd: self.udp_dst_map_fd as u32,
-            pad0: 0,
-            key: key as *const _ as u64,
-            value_or_next_key: &mut val as *mut _ as u64,
-            flags: 0,
-        };
-        let ret = unsafe {
-            libc::syscall(
-                SYS_BPF,
-                BPF_MAP_LOOKUP_ELEM,
-                &attr as *const _ as *const libc::c_void,
-                std::mem::size_of::<BpfAttrMapOp>(),
-            )
-        };
-        if ret != 0 {
-            return None;
-        }
-
-        let port = u16::from_be(val.port);
-        match val.family {
-            2 => {
-                let mut oct = [0u8; 4];
-                oct.copy_from_slice(&val.ip_raw[0..4]);
-                Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(oct), port)))
-            }
-            10 => {
-                let mut oct = [0u8; 16];
-                oct.copy_from_slice(&val.ip_raw[0..16]);
-                Some(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(oct), port, 0, 0)))
-            }
-            _ => None,
-        }
-    }
-
-    /// 读 eBPF 诊断计数器。
-    ///
-    /// 返回值的语义（顺序与 C 侧 STAT_* 宏一致）：
-    /// `[udp4_calls, udp4_not53, udp4_no_dnsport, udp4_loopback, udp4_self_pid,
-    ///   udp4_self_gid, udp4_hijacked, udp6_calls, udp6_not53, udp6_no_dnsport,
-    ///   udp6_loopback, udp6_self_pid, udp6_self_gid, udp6_v6_off, udp6_hijacked, _]`
-    ///
-    /// **为什么必须有这个**：UDP/53 钩子是否真的被内核调用过，从用户态
-    /// 完全观察不到。日志里没有 DNS 包时只有两种可能，且修法完全相反：
-    ///   * `udp4_calls == 0` —— 钩子压根没被调用（不在调用路径上 / attach 无效）
-    ///   * `udp4_calls > 0` 但 `udp4_hijacked == 0` —— 被某条放行判据弹回了
-    /// 有了计数就能一次判断，不用再靠猜。
-    pub fn read_stats(&self) -> Vec<u64> {
-        Self::read_stats_by_fd(self.stats_map_fd)
-    }
-
-    /// 按裸 fd 读统计（结构体构造**之前**也能用 —— 状态文件写入就在那时）。
-    fn read_stats_by_fd(map_fd: RawFd) -> Vec<u64> {
-        let mut out = vec![0u64; 24];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let key = i as u32;
-            let mut val: u64 = 0;
-            let attr = BpfAttrMapOp {
-                map_fd: map_fd as u32,
-                pad0: 0,
-                key: &key as *const _ as u64,
-                value_or_next_key: &mut val as *mut _ as u64,
-                flags: 0,
-            };
-            let ret = unsafe {
-                libc::syscall(
-                    SYS_BPF,
-                    BPF_MAP_LOOKUP_ELEM,
-                    &attr as *const _ as *const libc::c_void,
-                    std::mem::size_of::<BpfAttrMapOp>(),
-                )
-            };
-            // 读不到就当 0：诊断数据缺失不该影响主流程
-            if ret == 0 {
-                *slot = val;
-            }
-        }
-        out
-    }
-
-    /// 把诊断计数器格式化成一行人类可读的摘要，供定期日志与状态文件使用。
-    ///
-    /// 只打印**有意义**的部分：`not53` 是绝大多数（每个普通 UDP 包都会进来一次），
-    /// 全打出来只会淹没关键信息。
-    pub fn format_stats(&self) -> String {
-        Self::format_stats_by_fd(self.stats_map_fd)
-    }
-
-    fn format_stats_by_fd(map_fd: RawFd) -> String {
-        let s = Self::read_stats_by_fd(map_fd);
-        format!(
-            "udp4: calls={} hijacked={} not53={} loopback={} self_pid={} self_gid={} no_dnsport={} | \
-             udp6: calls={} hijacked={} not53={} loopback={} self_pid={} self_gid={} v6_off={} no_dnsport={} | dgram_pass={}",
-            s[0], s[6], s[1], s[3], s[4], s[5], s[2],
-            s[7], s[14], s[8], s[10], s[11], s[12], s[13], s[9], s[15]
-        )
-    }
-
     /// 读内核分配的程序 id（`bpf_prog_info.id`）。
     ///
     /// 为什么需要它：模块脚本要判断「钩子是不是真的挂上了」，而
@@ -1399,25 +1151,16 @@ impl Drop for EbpfManager {
         let _ = Self::detach_prog(self.cgroup_fd, self.prog_c4, BPF_CGROUP_INET4_CONNECT);
         let _ = Self::detach_prog(self.cgroup_fd, self.prog_c6, BPF_CGROUP_INET6_CONNECT);
         let _ = Self::detach_prog(self.cgroup_fd, self.prog_so, BPF_CGROUP_SOCK_OPS);
-        // UDP 钩子可能根本没加载成功（fd == -1），detach 对 -1 会失败但无害，
-        // 统一走 cleanup_fds 的 `fd >= 0` 判断也一样；这里显式逐个 detach
-        // 是因为「加载成功但 attach 失败」的 fd 仍然需要关闭。
-        let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp4_send, BPF_CGROUP_UDP4_SENDMSG);
-        let _ = Self::detach_prog(self.cgroup_fd, self.prog_udp6_send, BPF_CGROUP_UDP6_SENDMSG);
 
         Self::cleanup_fds(&[
             self.cgroup_fd,
             self.prog_c4,
             self.prog_c6,
             self.prog_so,
-            self.prog_udp4_send,
-            self.prog_udp6_send,
             self.cfg_map_fd,
-            self.udp_dst_map_fd,
             self.allow_ip_map_fd,
             self.cookie_dst_map_fd,
             self.tuple_dst_map_fd,
-            self.stats_map_fd,
         ]);
         // 状态文件同步删除：残留的状态会让脚本误判「还挂着」。
         // 注意这只在正常析构时生效；被 kill -9 时文件会留下，

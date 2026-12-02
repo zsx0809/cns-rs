@@ -14,10 +14,6 @@ pub struct ClientConfig {
     #[serde(default = "default_socks5_listen")]
     pub socks5_listen: String,
 
-    /// 本地 DNS 中继监听地址（iptables REDIRECT 把 UDP/53 打到这里）
-    #[serde(default = "default_dns_listen")]
-    pub dns_listen: String,
-
     #[serde(default)]
     pub tproxy_listen: Option<String>,
 
@@ -57,26 +53,6 @@ pub struct ClientConfig {
 
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
-
-    /// DNS 上游策略：
-    /// * `"orig"`（默认）——沿用 App 原本要查的 DNS（经 iptables 捕获的 orig_dst），
-    ///   运营商劫持/DNS 分流场景唯一正确的做法；
-    /// * `"fixed"` —— 忽略 orig_dst，恒用 `dns_upstream`。
-    #[serde(default = "default_dns_mode")]
-    pub dns_mode: String,
-
-    /// 固定/兜底 DNS 上游（`orig` 模式下作为 orig_dst 不可用时的回退）
-    #[serde(default = "default_dns_upstream")]
-    pub dns_upstream: Vec<String>,
-
-    /// 是否本地拦截 AAAA 并秒回 NODATA。
-    /// **IPv6-only / IPv6 可用网络必须关掉它**，否则双栈 App 解析不到任何地址。
-    #[serde(default = "default_true")]
-    pub block_ipv6: bool,
-
-    /// 本地 DNS 缓存条目数上限
-    #[serde(default = "default_dns_cache_size")]
-    pub dns_cache_size: usize,
 
     /// 是否启用 httpUDP 隧道（SOCKS5 UDP ASSOCIATE 依赖它）
     #[serde(default = "default_true")]
@@ -125,9 +101,6 @@ pub struct ClientConfig {
 fn default_socks5_listen() -> String {
     "127.0.0.1:1080".to_string()
 }
-fn default_dns_listen() -> String {
-    "127.0.0.1:6653".to_string()
-}
 fn default_cns_server() -> String {
     "127.0.0.1:1254".to_string()
 }
@@ -149,15 +122,6 @@ fn default_true() -> bool {
 fn default_timeout() -> u64 {
     60
 }
-fn default_dns_mode() -> String {
-    "orig".to_string()
-}
-fn default_dns_upstream() -> Vec<String> {
-    vec!["223.5.5.5:53".to_string(), "8.8.8.8:53".to_string()]
-}
-fn default_dns_cache_size() -> usize {
-    2048
-}
 fn default_max_inflight() -> usize {
     64
 }
@@ -175,7 +139,6 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             socks5_listen: default_socks5_listen(),
-            dns_listen: default_dns_listen(),
             tproxy_listen: None,
             gid: None,
             cns_server: default_cns_server(),
@@ -188,10 +151,6 @@ impl Default for ClientConfig {
             custom_header: None,
             enable_tfo: default_true(),
             timeout_seconds: default_timeout(),
-            dns_mode: default_dns_mode(),
-            dns_upstream: default_dns_upstream(),
-            block_ipv6: default_true(),
-            dns_cache_size: default_dns_cache_size(),
             enable_udp_tunnel: default_true(),
             max_inflight_per_tunnel: default_max_inflight(),
             session_max_age_seconds: default_session_max_age(),
@@ -268,22 +227,12 @@ impl ClientConfig {
                 anyhow::anyhow!("invalid socks5_listen '{}': {e}", self.socks5_listen)
             })?;
         }
-        self.dns_listen
-            .parse::<SocketAddr>()
-            .map_err(|e| anyhow::anyhow!("invalid dns_listen '{}': {e}", self.dns_listen))?;
         if self.timeout_seconds == 0 {
             anyhow::bail!("timeout_seconds must be > 0");
         }
         match self.outbound_mode.to_ascii_lowercase().as_str() {
             "cns" | "cx" | "bd" => {}
             other => anyhow::bail!("outbound_mode must be \"cns\", \"cx\" or \"bd\", got \"{other}\""),
-        }
-        match self.dns_mode.as_str() {
-            "orig" | "fixed" => {}
-            other => anyhow::bail!("dns_mode must be \"orig\" or \"fixed\", got \"{other}\""),
-        }
-        if self.dns_upstream.is_empty() && self.dns_mode == "fixed" {
-            anyhow::bail!("dns_mode=fixed requires a non-empty dns_upstream");
         }
         self.normalize_legacy_tproxy_mode()?;
         if !self.socks5_udp_listen.is_empty() {
@@ -301,12 +250,6 @@ impl ClientConfig {
                 self.buffer_pool_cap
             );
         }
-        if self.dns_cache_size > 65536 {
-            anyhow::bail!(
-                "dns_cache_size={} 过大（每条最多 4KB 应答），请用 512~8192",
-                self.dns_cache_size
-            );
-        }
         if self.session_max_age_seconds > 86_400 {
             anyhow::bail!(
                 "session_max_age_seconds={} 过大（0=不限，或 ≤86400）",
@@ -322,25 +265,6 @@ impl ClientConfig {
             );
         }
 
-        // 隧道协议约束：CNS 的 tcpDNS 快速路径由服务端按「目标以 :53 结尾」识别
-        // （`SessionType::DnsTcpOverUdp`）。若上游端口不是 53，服务端会把它当**普通
-        // TCP 隧道**处理 —— 而 DNS 是 UDP，于是回源必然失败，表现为「所有域名解析超时」
-        // 这种极难定位的静默故障。因此在启动期直接拒绝，而不是等运行时挂掉。
-        for item in &self.dns_upstream {
-            match item.parse::<SocketAddr>() {
-                Ok(addr) if addr.port() != 53 => anyhow::bail!(
-                    "dns_upstream '{item}' 的端口不是 53：隧道内只有 :53 会走 tcpDNS \
-                     快速通道，其它端口会被服务端当成普通 TCP 隧道而导致解析全失败。\
-                     请改成 ip:53（如需非标端口，请让本机 resolver 监听 53 或使用 \
-                     httpUDP 通道）。"
-                ),
-                // 允许裸 IP（运行时自动补 :53）；其余无法解析的写法在启动期就拒绝
-                Err(_) if item.parse::<std::net::IpAddr>().is_err() => {
-                    anyhow::bail!("invalid dns_upstream entry '{item}' (expect ip or ip:53)")
-                }
-                _ => {}
-            }
-        }
         Ok(())
     }
 
@@ -445,10 +369,7 @@ mod tests {
 }"#,
         );
         let cfg = ClientConfig::from_file(&p).unwrap();
-        assert_eq!(cfg.dns_mode, "orig");
-        assert!(cfg.block_ipv6);
         assert!(cfg.enable_udp_tunnel);
-        assert_eq!(cfg.dns_upstream.len(), 2);
         assert_eq!(cfg.max_inflight_per_tunnel, 64);
         assert_eq!(cfg.session_max_age(), Some(Duration::from_secs(600)));
     }
@@ -467,18 +388,6 @@ mod tests {
         assert!(ClientConfig { cns_server: "  ".to_string(), ..Default::default() }
             .validate()
             .is_err());
-
-        assert!(ClientConfig { dns_mode: "magic".to_string(), ..Default::default() }
-            .validate()
-            .is_err());
-
-        assert!(ClientConfig {
-            dns_mode: "fixed".to_string(),
-            dns_upstream: Vec::new(),
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
 
         // socks5_listen 空串 = 不启用，必须合法
         assert!(ClientConfig { socks5_listen: String::new(), ..Default::default() }
@@ -547,34 +456,6 @@ mod tests {
         d.validate().unwrap();
         assert_eq!(d.tproxy_mode, "ebpf");
         assert_eq!(d.buffer_pool_cap, 64);
-    }
-
-    #[test]
-    fn non_53_dns_upstream_is_refused_at_startup() {
-        // 回归：这条配置会让解析静默全挂（服务端把非 :53 当普通 TCP 隧道）
-        let bad = ClientConfig {
-            dns_upstream: vec!["127.0.0.1:19501".to_string()],
-            ..Default::default()
-        };
-        let err = bad.validate().unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("不是 53"), "{msg}");
-
-        // 裸 IP 与显式 :53 都合法
-        assert!(ClientConfig {
-            dns_upstream: vec!["223.5.5.5".to_string(), "8.8.8.8:53".to_string()],
-            ..Default::default()
-        }
-        .validate()
-        .is_ok());
-
-        // 乱七八糟的写法也要在启动期拦住
-        assert!(ClientConfig {
-            dns_upstream: vec!["resolver.example.com:53".to_string()],
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
     }
 
     #[test]

@@ -21,8 +21,7 @@
 | 运行模型 | Go GC + 每连接 goroutine | Tokio 单线程调度、无 GC 抖动 | 语言层事实 |
 | 转发热路径 | 每包一次日志/拷贝 | 原位异或 + 32KB 缓冲池复用（`BufferPool`） | `cns-core::transport::pump` |
 | 代理入口 | TUN 虚拟网卡（用户态拷贝） | **eBPF 内核双栈透明代理**（cgroup/connect4+connect6，无需 `ip6table_nat` 与 TUN） | 见「eBPF 双栈透明代理」 |
-| DNS 隧道 | 每个查询新建一条 TCP 连接并完整握手 | **隧道复用 + 本地缓存**，一条连接跑并发查询 | `cns-client::outbound::mux` |
-| DNS 上游 | 由客户端随意指定 | 服务端配置为权威 + 客户端可选沿用 App 原始目标 | `dns_mode: orig\|fixed` |
+| DNS 隧道 | 每个查询新建一条 TCP 连接并完整握手 | **隧道复用**，一条连接跑并发查询（仅 SOCKS5 UDP ASSOCIATE 路径） | `cns-client::outbound::mux` |
 | 半关闭 | `try_join!`：单向 EOF 掐断另一向 | `join!` + 显式 `shutdown`，SSH/HTTPS banner 不丢 | `pump.rs` 有回归测试 |
 | 并发保护 | 无（原版靠系统 fd 上限） | 全局信号量 + 单 IP 并发上限 + 排水式优雅停机 | `cns-server::serve` |
 | 监听地址 | 只绑一个族 | `[::]:port` 默认**双栈**（v4-mapped 一并接受） | 回归测试 `dualstack_listener_accepts_ipv4_clients` |
@@ -83,13 +82,28 @@ Meng: <base64(XOR("1.1.1.1:443\0"))>
 
 `cns-client` 现在用 `outbound::mux`：一条长连接承载同一目标的多个并发请求，按 **DNS 事务 ID** 分发应答，读写两个方向各自维护连续密钥流；命中本地缓存的查询完全不发网络包。回归测试 `many_concurrent_queries_share_a_single_connection` 断言「8 个并发查询只建 1 条 TCP 连接」。
 
-### 3. DNS：源地址镜像回包
-Android 内核严格校验 DNS 回包源地址，非 `orig_dst` 的回包会被直接丢弃。`cns-client` 通过 `IP_RECVORIGDSTADDR` 捕获原始查询目标，回包时**优先** `IP_TRANSPARENT` + `bind(orig_dst)`（内核自动补 IP/UDP 头与校验和，对 IPv6 同样有效），失败再退到手工构造的 IPv4 raw 包，最后才降级为中继源地址。IPv4 报文 ID 递增而非固定值。
+### 3. DNS：全程直连
+**eBPF 模式只劫持 TCP。** UDP/53 由系统网络栈直接发往运营商 DNS（~30ms），
+不进隧道、不做本地中继，也不拦截 AAAA。
 
-`AAAA` 本地拦截（秒回 NODATA，促使 App 回退 IPv4 走隧道）由 **`block_ipv6`** 控制，**默认 true**。双栈/IPv6-only 网络请设为 `false`，否则解析不到任何地址。
+曾经实现的本地 DNS 中继（含 `IP_RECVORIGDSTADDR` 原始目标捕获、`IP_TRANSPARENT`
+源地址镜像回包、AAAA NODATA 拦截、上游竞速与缓存）已整体移除，原因：
+
+* `cgroup/udp4_sendmsg` 钩子在这台设备上实测 `calls=0` —— Android 的 netd 与各
+  App 的 DNS 库一律先 `connect()` 再 `send()`，走的是 `connect4/connect6`，
+  sendmsg 钩子永远等不到调用；
+* `cgroup/udp4_recvmsg` 无法读取 `ctx->msg_src_ip4`（只读即 EACCES），拿不到
+  「谁在收包」，无法还原回包来源；
+* 在 `connect4` 里改写已连接的 UDP/53 会让 netd 校验源地址失败、超时 5s 后整机断网。
+
+因此 `block_ipv6` 也随之失去实现基础，字段一并删除。隧道本身仍支持 IPv6 目标
+（`connect6` + `tuple_dst_map` 双栈对称），只是不再在 DNS 层做 AAAA 过滤。
 
 ### 4. httpUDP 通道
-免流场景下 UDP 只有 53 端口在网关侧可达，且 53 有严格网关限制，因此 UDP 只能与隧道同行。`httpUDP` 帧格式：
+> 注意：透明代理（eBPF）**不转发 UDP**，见下一节。这里说的是 **SOCKS5 UDP ASSOCIATE**
+> 显式走隧道的路径，供需要让 UDP 走免流域名的应用手动指定 SOCKS5 代理使用。
+
+免流场景下 UDP 只有 53 端口在网关侧可达，且 53 有严格网关限制，因此 UDP 若要同行只能靠 `httpUDP`。帧格式：
 
 ```
 [2 字节小端 pkg_len][flag0][0][0][addr_type][IP][2 字节大端 port][payload]
@@ -101,13 +115,11 @@ Android 内核严格校验 DNS 回包源地址，非 `orig_dst` 的回包会被�
 * `SO_KEEPALIVE` + `TCP_KEEPIDLE=30/INTVL=10/CNT=6`：基站/光猫 NAT 表项老化才是「假连接」主因；
 * `TCP_FASTOPEN_CONNECT`：客户端出站首写携带 SYN 数据（旧版只在服务端开了 TFO，客户端从未使用，所谓 0-RTT 只是宣传）；
 * 隧道空闲超时后自动回收并在下一次查询时重建；驱动任务退出时立即让所有在途请求失败，不干等到超时；
-* DNS 竞速（`dns_upstream` 多上游）带硬超时并 abort 落败方，不再悬挂 fd。
 
 ### 6. eBPF 双栈透明代理（唯一劫持路径）
 
 Android GKI 内核默认没有编译 `ip6table_nat`（没有 IPv6 NAT 表），传统的
-`iptables -t nat -j REDIRECT` 只能拦 IPv4，旧版只能靠 `block_ipv6` 把 v6 流量
-0ms REJECT 掉强制回退 v4。`cns-rs` 的答案是**原生零依赖 eBPF 双栈透明代理**，
+`iptables -t nat -j REDIRECT` 只能拦 IPv4。`cns-rs` 的答案是**原生零依赖 eBPF 双栈透明代理**，
 v0.4.0 起它是**唯一**的劫持路径，iptables REDIRECT / TPROXY 两条老路已整体删除：
 
 * **拦截点**：内核 cgroup v2 挂载点上附加 `cgroup/connect4` 与 `cgroup/connect6`，
@@ -247,7 +259,7 @@ python3 scripts/build_module.py  # 自动使用 dist/cns-client-aarch64
 
 在 Magisk / KernelSU / APatch 中刷入，模块安装到 `/data/adb/modules/cns_rs/`（另有软链接 `/data/免流模式/`）。
 
-**端口只有一个真源**：运行参数全部来自 `modes/<模式>.json`（`tproxy_listen` / `dns_listen` / `socks5_listen`），`config.ini` 只做模式选择与调度开关。v0.1.x 的脚本把服务端端口硬编码成 `13872`，而 install.sh 默认 1254——放行规则与实际端口不符时，`cns-client` 自己的出站会被 REDIRECT 抓回自己，形成回环、全网断流。现在脚本从 JSON 读出 `cns_server` 的端口**与解析出的 IP**逐条放行，并且所有 `iptables -A` 前先做 `-C` 存在性检查，重复 `start` 不再堆积规则。
+**端口只有一个真源**：运行参数全部来自 `modes/<模式>.json`（`tproxy_listen` / `socks5_listen`），`config.ini` 只做模式选择与调度开关。v0.1.x 的脚本把服务端端口硬编码成 `13872`，而 install.sh 默认 1254——放行规则与实际端口不符时，`cns-client` 自己的出站会被 REDIRECT 抓回自己，形成回环、全网断流。现在脚本从 JSON 读出 `cns_server` 的端口**与解析出的 IP**逐条放行，并且所有 `iptables -A` 前先做 `-C` 存在性检查，重复 `start` 不再堆积规则。
 
 控制命令（ASCII 别名 `start.sh/stop.sh/status.sh` 与中文名等价，规避部分终端对中文路径的编码问题）：
 
@@ -291,27 +303,20 @@ KSU / APatch 可在模块列表点【操作 / Action】一键开关。
   "proxy_key": "Meng",
   "header_host": "mclient.alipay.com",
   "tproxy_listen": "[::]:7750",
-  "dns_listen": "0.0.0.0:7753",
   "socks5_listen": "127.0.0.1:1080",
   "tproxy_mode": "ebpf",
   "gid": 3004,
   "enable_tfo": true,
   "enable_udp_tunnel": false,
-  "dns_mode": "orig",
-  "dns_upstream": ["223.5.5.5:53", "8.8.8.8:53"],
-  "block_ipv6": true,
-  "dns_cache_size": 2048,
   "buffer_pool_cap": 64,
   "tun_mtu": 1350
 }
 ```
 
-* `dns_mode: orig`（默认）沿用 App 原本要查的 DNS（`IP_RECVORIGDSTADDR` 捕获），这是运营商 DNS 劫持/分流场景唯一正确的做法；`fixed` 则恒用 `dns_upstream`。v0.1.x 辛苦取出的 `orig_dst` 被完全忽略、写死 `8.8.8.8:53`，国内 VPS 上直接解析全挂。
-  旧的 `tproxy_mode: redirect` 与 `dns_mode: orig` 互斥问题（REDIRECT 改写目的地址后本地中继拿不到 App 原始 DNS）已随 REDIRECT 一起消失 —— eBPF 在同一张 `tuple_dst_map` 里保留了完整原始目标，`orig` 在两种模式下都成立。
 * `tun_mtu`：**非 0 时**按它推导 MSS（v4 = `tun_mtu - 40`，v6 = `tun_mtu - 60`）并**在 connect 之前**下发 `TCP_MAXSEG` 到出站隧道 socket。这是 v0.3.1 补上的客户端侧 MTU 黑洞治理（v0.3.0 只做了服务端那条腿）。`0`（默认）= 不钳制、保持历史行为；蜂窝链路建议 `1350`，范围 1280..=1500。装到手机上更省心的做法是用模块的 `modes/<模式>.json`（出厂样例已写 `1350`）。
 * `gid: 3004` 必须保留：它是 BPF 里「放行 cns-client 自身出站」的最后一道判据，缺失会自连成环。**进程先建好所有监听 socket、之后才切 GID**（顺序反了会让监听口落进劫持范围）。
-* `enable_udp_tunnel`：eBPF 模式下只影响 SOCKS5 UDP ASSOCIATE。旧版 `redirect`/`tproxy` 下还会开一个 UDP 透明代理 socket（靠 `IP_RECVORIGDSTADDR` 取原始目标），但 BPF 程序只有 `connect4`/`connect6`，**没有 `sendmsg4`/`sendmsg6`**，UDP 出站根本不经过劫持，那条 socket 永远收不到包 —— 已随 iptables 路径一起删除。
-* 配置里**不允许出现未知字段**（v0.3.1 起 `deny_unknown_fields`）：写错名字或写了一个并不存在的字段会直接启动失败，而不是静默忽略 —— 后者曾让"按文档配好了却没生效"变成一类查不出来的故障。
+* `enable_udp_tunnel`：eBPF 模式下只影响 SOCKS5 UDP ASSOCIATE。透明代理本身**不处理 UDP** —— BPF 只有 `connect4`/`connect6`/`sockops` 三个 TCP 钩子，UDP/53 与 UDP/443 全部直连。
+* 配置里**不允许出现未知字段**（`deny_unknown_fields`）：写错名字或写了一个并不存在的字段会直接启动失败，而不是静默忽略 —— 后者曾让"按文档配好了却没生效"变成一类查不出来的故障。`dns_listen` / `dns_mode` / `dns_upstream` / `block_ipv6` / `dns_cache_size` 已随 DNS 中继一并删除，旧配置里留着它们会报错，删掉即可。
 
 ---
 

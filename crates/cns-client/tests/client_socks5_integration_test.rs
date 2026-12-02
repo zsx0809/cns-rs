@@ -44,7 +44,6 @@ async fn echo_target() -> SocketAddr {
 fn client_config(server: SocketAddr) -> ClientConfig {
     ClientConfig {
         socks5_listen: String::new(),
-        dns_listen: String::new(),
         tproxy_listen: None,
         gid: None,
         cns_server: server.to_string(),
