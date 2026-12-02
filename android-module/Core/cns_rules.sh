@@ -25,6 +25,11 @@ export PATH="/system/bin:/system/xbin:/sbin:/data/data/com.termux/files/usr/bin:
 
 DIR="${0%/*}"
 cd "$DIR" || exit 1
+# 转成绝对路径：下面 sanitize_table() 用 "$DIR/.sanitize.*" 建临时文件，
+# 若 DIR 是相对路径（`./Core`），cd 之后它会变成 `./Core/Core/.sanitize.*`
+# → 目录不存在，重定向失败，netd 特殊规则清理静默失效。
+# 之前 stop 时刷出的「can't create ./Core/.sanitize.v4.nat」就是这个。
+DIR=$(pwd)
 
 # ---------- 配置载入 ----------
 if [ -f "../config.ini" ]; then
@@ -1048,6 +1053,59 @@ resolve_mode_soft() {
     return 0
 }
 
+# ---------- 残留检查：**不看 pid**，只看内核里还有没有我们的 prog ----------
+# 与 ebpf_hijack_ready 的区别（两者不能互换）：
+#   * ebpf_hijack_ready —— 「本次启动的钩子是否都挂上了」，必须与 client.pid 对得上，
+#     否则会把上一次运行的残留当成当前状态；
+#   * ebpf_residue      —— 「关掉之后内核里还剩没剩我们的钩子」，此时进程已死、
+#     pid 文件已删，**只能靠 state 文件里记录的 prog id** 去内核里核对。
+#
+# 输出：`clean` / `residue:<n>` / `unknown`
+#   unknown 表示没有 python3 或没有 state 文件 —— 不猜测，交由调用方如实报告。
+ebpf_residue() {
+    _py=""
+    if command -v python3 >/dev/null 2>&1; then
+        _py="python3"
+    elif [ -x "/data/data/com.termux/files/usr/bin/python3" ]; then
+        _py="/data/data/com.termux/files/usr/bin/python3"
+    fi
+    if [ -z "$_py" ]; then
+        echo "unknown"
+        return 0
+    fi
+
+    _f="/data/local/tmp/cns-ebpf.state"
+    if [ ! -f "$_f" ]; then
+        # 状态文件没了 = 客户端正常析构并删除了它，钩子也已 detach。
+        # 但 kill -9 也会留下「文件还在、钩子还在」的状态，所以这里只处理「文件不存在」。
+        echo "clean"
+        return 0
+    fi
+
+    _raw=$(ebpf_mount_status)
+    case "$_raw" in
+        unknown) echo "unknown"; return 0 ;;
+    esac
+
+    _left=0
+    for _k in connect4 connect6 sock_ops; do
+        _id=$(ebpf_state_get "$_k")
+        [ -z "$_id" ] && continue
+        [ "$_id" = "?" ] && continue
+        [ "$_id" = "missing" ] && continue
+        # prog id 是内核唯一分配的，命中即说明我们的程序还挂在 cgroup 上
+        if echo "$_raw" | grep -qE "id=$_id([[:space:]]|$)"; then
+            _left=$((_left + 1))
+        fi
+    done
+
+    if [ "$_left" = "0" ]; then
+        echo "clean"
+    else
+        echo "residue:$_left"
+    fi
+}
+
 # ---------- ebpf 子命令：内核挂载与白名单详情 ----------
 # 专治两类玄学故障：
 #   a) 进程活着但 attach 失败 → 全站断网、无日志
@@ -1123,14 +1181,16 @@ case "$1" in
     status) derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; status_check ;;
     ebpf)   derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; ebpf_report ;;
     test)   derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; run_tests ;;
+    residue) ebpf_residue ;;
     restart) stop_rules >/dev/null 2>&1; start_rules ;;
     *)
-        echo "用法: $0 {start|stop|restart|status|ebpf|test}"
+        echo "用法: $0 {start|stop|restart|status|ebpf|test|residue}"
         echo "  start    开启代理（含一致性自检 + 连通性检测）"
         echo "  stop     关闭代理并清理内核残留"
         echo "  status   进程状态 + 内核劫持状态"
         echo "  ebpf     内核 eBPF 挂载与白名单详情"
         echo "  test     仅跑连通性检测"
+        echo "  residue  关闭后检查内核残留（不看 pid，只看 prog id）"
         exit 1
         ;;
 esac
