@@ -7,7 +7,8 @@
 #      crates/cns-client/src/inbound/tproxy.rs 的模块文档（IPv6 无 ip6table_nat、
 #      与 netd 抢 fwmark 死锁、两套实现各写一半）。本脚本因此不再生成任何
 #      nat/mangle 分流规则，只做三件事：探测环境、拉起进程、清理历史残留。
-#   2. DNS 53 端口直连：由 BPF 程序里的判据直接放行（`dport == 53 → return 1`），
+#   2. UDP 全程直连：BPF 只挂 3 个 TCP 钩子，`ctx->type != SOCK_STREAM`
+#      直接 return 1。UDP/53 与 UDP/443 都不进隧道、也不拦截，
 #      不需要也不应该再写 iptables 规则。
 #   3. 服务端端口从 modes/<模式>.json 的 cns_server 提取后灌进 BPF 配置表，
 #      内核侧据此放行自身隧道连接，防自连成环。
@@ -357,12 +358,12 @@ start_rules() {
     fi
 
     # RUST_LOG=info 是刻意的：eBPF 的放行白名单、钩子挂载结果、隧道建立、
-    # DNS 收包/上游/回包全都走 info 级且按标签限流。默认 warn 会让 client.log
+    # 隧道建立/关闭、tproxy accept 全都走 info 级且按标签限流。默认 warn 会让 client.log
     # 一片空白，出问题时无从下手（之前排查「钩子没挂上」时就吃过这个亏：
     # 日志空 ≠ 一切正常）。
     #
     # 排查更细的问题时用：CNS_LOG_LEVEL=debug ./开启.sh
-    # debug 会额外打出每个 DNS 包、每次 map 查询、隧道帧收发。
+    # debug 会额外打出每次 map 查询、隧道帧收发。
     #
     # 日志先轮转：手机存储有限，反复开关很容易把 client.log 撑到几十 MB，
     # 而真正有用的是**最近一次**启动的记录。
