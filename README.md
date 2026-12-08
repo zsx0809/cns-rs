@@ -235,7 +235,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zsx0809/cns-rs/main/install.
   "ipv6_only": false,
   "transparent": false,
   "enable_httpdns": false,
-  "dns_upstream": ["223.5.5.5:53", "8.8.8.8:53"],
+  "dns_upstream": ["8.8.8.8:53"],
   "allow_private_targets": false,
   "allow_target_cidrs": []
 }

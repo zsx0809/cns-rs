@@ -90,8 +90,9 @@ impl Resolver {
             }
         }
         if parsed.is_empty() {
-            // 兜底：公共 DNS，避免配置写错导致完全无法解析
-            parsed.push("223.5.5.5:53".parse().unwrap());
+            // 兜底：公共 DNS，避免配置写错导致完全无法解析。
+            // 与 default_dns_upstream() 保持同一个值，避免「配置缺省」和「配置写错」
+            // 两条路径给出不同的解析结果。
             parsed.push("8.8.8.8:53".parse().unwrap());
         }
         Self {
@@ -823,7 +824,7 @@ mod tests {
         );
         assert_eq!(r.upstreams().len(), 1);
         let r2 = Resolver::new(&["".to_string()], ResolverOptions::default());
-        assert_eq!(r2.upstreams().len(), 2, "should fall back to public DNS");
+        assert_eq!(r2.upstreams().len(), 1, "should fall back to the single public DNS");
     }
 
     // -----------------------------------------------------------------

@@ -199,7 +199,10 @@ fn default_workers() -> usize {
     0
 }
 fn default_dns_upstream() -> Vec<String> {
-    vec!["223.5.5.5:53".to_string(), "8.8.8.8:53".to_string()]
+    // 只留 8.8.8.8：多上游是**真竞速**（并发发出、谁先回用谁），
+    // 混进国内 DNS 后，它给出的 split-horizon 结果可能抢先胜出。
+    // 服务端在英国，8.8.8.8 就近可达，没必要为了「多一条」牺牲结果一致性。
+    vec!["8.8.8.8:53".to_string()]
 }
 fn default_dns_cache_size() -> usize {
     4096

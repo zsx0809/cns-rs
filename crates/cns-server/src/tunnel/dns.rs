@@ -15,8 +15,6 @@ use tracing::debug;
 const MAX_DNS_MSG: usize = 4096;
 /// 单会话最多服务的查询数，防单连接长期独占
 const MAX_QUERIES_PER_SESSION: usize = 64;
-/// 竞速时对备用上游的让后窗口基数（毫秒），给首选上游一个优先机会
-const RACE_BACKOFF_MS: u64 = 30;
 
 /// httpDNS（`dn=`）快速响应。
 ///
@@ -264,16 +262,18 @@ async fn query_upstream_dns(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let mut handles = Vec::new();
 
-    for (idx, up) in upstreams.iter().take(4).enumerate() {
+    // 真竞速：所有上游同时发出，没有任何让后延迟。
+    //
+    // 曾经这里对 idx>0 的上游加了 `RACE_BACKOFF_MS * idx` 的 sleep，想让
+    // 「首选上游」有优先机会。那是错的：竞速的意义就是**谁快用谁**，
+    // 人为让后等于把慢上游的答案强行排在前面 —— 上游排序是配置里的偶然顺序，
+    // 不是可信度排序。让后窗口还会让第二个上游白等 30ms，直接抬高峰值延迟。
+    for up in upstreams.iter().take(4) {
         let up = *up;
         let q: Arc<Vec<u8>> = Arc::new(query.to_vec());
         let tx = tx.clone();
         let sockets = sockets.clone();
         handles.push(tokio::spawn(async move {
-            // 非首选上游稍作让后，优先信任客户端/配置指定的近端上游
-            if idx > 0 {
-                tokio::time::sleep(Duration::from_millis(RACE_BACKOFF_MS * idx as u64)).await;
-            }
             let sock = match sockets.take(up).await {
                 Ok(s) => s,
                 Err(_) => return,
