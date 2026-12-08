@@ -61,22 +61,24 @@ const BPF_CGROUP_SOCK_OPS: u32 = 3;
 // 结论：UDP 完全直连，BPF 侧只有 TCP 的三个钩子。常量不定义，
 // 避免以后有人顺手加回来又撞同一堵墙。
 
-/// `BPF_F_ALLOW_MULTI`（内核 `include/uapi/linux/bpf.h`）。
+/// `BPF_F_ALLOW_MULTI`（内核 `include/uapi/linux/bpf.h`）—— 仅作退路。
 ///
-/// 挂载必须带这个 flag，不能用 0（独占）。内核的规则是：
-/// 同一个 cgroup、同一个 attach_type 上，只要已经有别的程序挂过，
-/// 再挂一个「独占」的就会返回 EPERM —— 无论那个已存在的程序是独占还是 MULTI。
-/// 实测（Android 6.1.158，cgroup v2）：
+/// 关键事实（Android 6.1.158，cgroup v2，实测）：
 ///
-/// | 目标 cgroup | 现有挂载 | flags=0 | flags=BPF_F_ALLOW_MULTI |
-/// |---|---|---|---|
-/// | 新建的空 cgroup | 无 | OK | OK |
-/// | `/sys/fs/cgroup` | amy-v3 的 MULTI 挂载 | EPERM | OK |
+/// * **开机后 netd 已经用 `flags=0` 占住了 `/sys/fs/cgroup` 的
+///   connect4 / connect6 / sock_ops 槽位。**
+/// * 槽位上已有「独占」程序时，再挂 `flags=BPF_F_ALLOW_MULTI` 会被内核
+///   直接 EPERM（两种 flag 不兼容，内核不给合并）。
+/// * 反过来，`flags=0` 是**替换**语义：内核把槽位上原有的程序摘掉，换成新的。
+///   amy-v3 能在这台机器上工作，靠的就是这一点 —— 它从来不是「共存」，
+///   而是把 netd 的钩子顶掉、自己独占。所以「先开 amy-v3 再关掉，cns-rs
+///   就能起来」的真实原因不是 amy 帮了什么忙，而是它退出前把槽位空出来了。
 ///
-/// 换句话说：开机后只要有任何全局透明代理（amy-v3、netd 的守护进程等）
-/// 用 MULTI 挂在 `/sys/fs/cgroup` 上，独占挂载就一定失败。
-/// 而 MULTI 允许多个程序共存，语义上正是我们要的（多个钩子按优先级链式生效），
-/// 所以这里永远带 MULTI，不提供独占选项。
+/// 因此挂载顺序是：先 `flags=0` 顶掉占位者；只有内核拒绝（槽位上已有 MULTI
+/// 程序）时才退到 MULTI 兼容挂载。
+///
+/// 顶掉 netd 的钩子不影响联网 —— netd 那套 cgroup 程序在本机是摆设
+/// （u53 项目把 netd 的 UDP 钩子一起顶掉，网络照样正常）。
 const BPF_F_ALLOW_MULTI: u32 = 2;
 
 #[repr(C)]
@@ -1040,35 +1042,35 @@ impl EbpfManager {
     }
 
     fn attach_prog(target_fd: RawFd, prog_fd: RawFd, attach_type: u32) -> io::Result<()> {
-        let attr = BpfAttrAttach {
-            target_fd: target_fd as u32,
-            attach_bpf_fd: prog_fd as u32,
-            attach_type,
-            attach_flags: BPF_F_ALLOW_MULTI,
-        };
-        let ret = unsafe {
-            libc::syscall(
-                SYS_BPF,
-                BPF_PROG_ATTACH,
-                &attr as *const _ as *const libc::c_void,
-                std::mem::size_of::<BpfAttrAttach>(),
-            )
-        };
-        if ret != 0 {
-            let e = io::Error::last_os_error();
-            warn!(
-                "BPF_PROG_ATTACH FAILED: target_fd={target_fd} prog_fd={prog_fd}                  attach_type={attach_type} flags={BPF_F_ALLOW_MULTI} -> {e}"
-            );
-            return Err(e);
+        // 先试独占（flags=0）：这是**替换**语义，能把 netd 开机时挂上的程序
+        // 从同一个槽位顶掉。开机后直接起 cns-rs 必须走这条路 —— 槽位上已有
+        // 独占程序时用 MULTI 会被内核 EPERM。
+        match Self::attach_prog_with_flags(target_fd, prog_fd, attach_type, 0) {
+            // 两条路径都必须回查 —— 独占挂载同样会「假成功」。
+            Ok(()) => return Self::verify_attached(target_fd, prog_fd, attach_type),
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                debug!(
+                    "attach_type={attach_type}: 独占挂载被拒（{e}），槽位上可能已有 MULTI 程序，改用 MULTI 兼容挂载"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "BPF_PROG_ATTACH FAILED: target_fd={target_fd} prog_fd={prog_fd} \
+                     attach_type={attach_type} flags=0 -> {e}"
+                );
+                return Err(e);
+            }
         }
-        // 返回值 0 只代表「内核接受了这个请求」，**不代表真的挂上了**。
-        // 这里立刻回查一次，把「假成功」当场抓出来 —— 否则会像之前那样：
-        // 日志显示 attach 成功、状态文件写了 prog id、检测脚本显示已挂载，
-        // 但内核 cgroup 上什么都没有，UDP/53 一个包都不进程序。
-        //
-        // ⚠️ 比对的必须是 **prog id**，不是 fd：内核的 prog_query 返回的是 id，
-        // 而 fd 是进程内句柄，两者数值上通常完全不同。用 fd 去比会永远不匹配，
-        // 于是每次 attach 都误报「假成功」—— 那反而会盖住真正的问题。
+        Self::attach_prog_with_flags(target_fd, prog_fd, attach_type, BPF_F_ALLOW_MULTI)?;
+        Self::verify_attached(target_fd, prog_fd, attach_type)
+    }
+
+    /// 挂载后立刻回查内核，把「返回 0 但没挂上」当场抓出来。
+    ///
+    /// ⚠️ 比对的必须是 **prog id**，不是 fd：内核的 prog_query 返回的是 id，
+    /// 而 fd 是进程内句柄。用 fd 去比会永远不匹配，每次 attach 都误报「假成功」，
+    /// 反而盖住真正的问题。
+    fn verify_attached(target_fd: RawFd, prog_fd: RawFd, attach_type: u32) -> io::Result<()> {
         let want_id = Self::read_prog_id(prog_fd).ok();
         match (Self::query_attached_progs(target_fd, attach_type), want_id) {
             (Some(ids), Some(want)) if ids.contains(&want) => Ok(()),
@@ -1084,6 +1086,40 @@ impl EbpfManager {
             // 拿不到 id 或查询不支持：无法判断，按成功处理，不阻塞启动
             _ => Ok(()),
         }
+    }
+
+    fn attach_prog_with_flags(
+        target_fd: RawFd,
+        prog_fd: RawFd,
+        attach_type: u32,
+        flags: u32,
+    ) -> io::Result<()> {
+        let attr = BpfAttrAttach {
+            target_fd: target_fd as u32,
+            attach_bpf_fd: prog_fd as u32,
+            attach_type,
+            attach_flags: flags,
+        };
+        let ret = unsafe {
+            libc::syscall(
+                SYS_BPF,
+                BPF_PROG_ATTACH,
+                &attr as *const _ as *const libc::c_void,
+                std::mem::size_of::<BpfAttrAttach>(),
+            )
+        };
+        if ret != 0 {
+            let e = io::Error::last_os_error();
+            warn!(
+                "BPF_PROG_ATTACH FAILED: target_fd={target_fd} prog_fd={prog_fd} \
+                 attach_type={attach_type} flags={flags} -> {e}"
+            );
+            return Err(e);
+        }
+        if flags == 0 {
+            info!("attach_type={attach_type}: 已独占挂载（顶掉原有钩子）prog_fd={prog_fd}");
+        }
+        Ok(())
     }
 
     /// 回查某个 cgroup + attach_type 上真正挂着的程序 id 列表。
@@ -1119,7 +1155,7 @@ impl EbpfManager {
             target_fd: target_fd as u32,
             attach_bpf_fd: prog_fd as u32,
             attach_type,
-            // 卸载时 attach_flags 必须为 0（实测 MULTI 挂上去的程序，flags=0 也能正常 detach）。
+            // 卸载时 attach_flags 必须为 0。
             attach_flags: 0,
         };
         let ret = unsafe {

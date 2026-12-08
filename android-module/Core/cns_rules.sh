@@ -653,8 +653,14 @@ stop_rules() {
 
 # ---------- eBPF 挂载状态查询 ----------
 # 进程活着 ≠ 劫持生效。cns-client 可能起来但 attach 失败（cgroup 路径不对、
-# CONFIG_CGROUP_BPF 关闭、被别的程序独占），此时进程健康而全站断网。
+# CONFIG_CGROUP_BPF 关闭、attach 被内核拒绝），此时进程健康而全站断网。
 # 这个函数直接问内核「cgroup 上到底挂了什么」，是唯一可信的判据。
+#
+# 关于「顶掉 netd 的钩子」：客户端 attach 用的是 flags=0（替换语义），
+# 开机后 netd 已在同一个 cgroup 的 connect4/connect6/sock_ops 槽位上挂了
+# 独占程序，flags=0 会把它换掉 —— 这是预期行为，不影响联网（u53 项目把
+# netd 的 UDP 钩子一起顶掉都没事）。所以这里看到槽位上只有本模块的 prog
+# id 就是正常的，不必去找 netd 的程序。
 #
 # 输出两行：`count=<n>` 与每行 `  <attach_type>: <prog_name>`
 # 没有 python3 时输出 `unknown`，不猜测。
@@ -946,7 +952,10 @@ status_check() {
                 esac
             done
             if [ -n "$_others" ]; then
-                echo "● 共存  : 检测到其它 eBPF 挂载（链式生效，可能影响行为）"
+                echo "● 其它  : 同槽位上还有别的 eBPF 程序（非本模块）"
+                echo "           正常情况不该出现 —— 本模块用 flags=0 独占挂载，会把"
+                echo "           开机时 netd 的钩子顶掉。若这里出现程序，说明有另一个"
+                echo "           透明代理（amy-v3 / clnc）同时在内核里挂着。"
                 for _o in $_others; do
                     echo "           $_o"
                 done
@@ -1140,8 +1149,9 @@ ebpf_report() {
                     ;;
                 missing)
                     echo "  判定: ✗ 内核里找不到本模块的钩子"
-                    echo "        上面列出的同类程序若是 netd 的，属正常（开机即有）。"
-                    echo "        本模块的钩子只有在 cns-client 运行且 attach 成功时才会出现。"
+                    echo "        本模块用 flags=0 独占挂载（顶掉 netd 开机挂的同类程序），"
+                    echo "        所以槽位上出现别的同类程序反而是异常：说明 attach 没成功。"
+                    echo "        → 看 Core/client.log 有无 BPF_PROG_ATTACH 报错。"
                     ;;
                 *)
                     echo "  判定: ? 无法核对（缺少状态文件或 prog id）"
