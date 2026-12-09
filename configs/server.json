@@ -10,6 +10,5 @@
   "dns_upstream": ["8.8.8.8:53"],
   "prefer_family": "auto",
   "outbound_mss": 1260,
-  "fakeip_guard_cidrs": ["198.18.0.0/15", "fd53::/48"],
   "happy_eyeballs_ms": 200
 }

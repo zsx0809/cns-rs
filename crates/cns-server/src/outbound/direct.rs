@@ -3,70 +3,26 @@ use crate::outbound::resolver::Resolver;
 use cns_core::transport::{apply_mss_before_connect, connect_tfo, tcp_maxseg, tune_tcp_stream};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-/// fakeip 泄漏的错误文案（契约 §5 指定，运维靠这句话区分「目标不可达」与「解析环」）
-pub const FAKEIP_LEAK_MSG: &str = "目标落在客户端 fakeip 段（疑似回环解析）";
-
-/// 回源守卫：拒绝把流量代理到本机、内网、云元数据等非公网地址，
-/// 并且**无条件**拒绝客户端 fakeip 段。
+/// 回源守卫：拒绝把流量代理到本机、内网、云元数据等非公网地址。
 ///
 /// CNS 的协议设计是「客户端在 HTTP 头里指定任意目标」，服务端无守卫即成为
 /// 面向内网的 SSRF 跳板（打路由器、打 169.254.169.254 偷实例凭据）。
-///
-/// v0.3.0 起带 fakeip 段表，因此**不再是 `Copy`**（`Arc<Vec<IpCidr>>`），改成 `Clone`
-/// —— 段表是 `Arc`，clone 只涨一次引用计数，热路径成本可忽略。
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Guard {
     pub allow_private: bool,
-    /// 客户端 fakeip 段（空 = 关闭这层守卫）。
-    ///
-    /// 用 `Arc` 而非 `Vec`：`Guard` 是 `Copy` 的，每会话复制一份不能复制段表。
-    fakeip: Arc<Vec<cns_core::net_addr::IpCidr>>,
 }
 
 impl Guard {
-    /// 既有构造方式保持不变：`tunnel/dns.rs` 与其测试都按 `Guard::new(bool)` 调用，
-    /// 不传 fakeip 段即关闭该层守卫（保持 v0.2.x 语义）。
     pub fn new(allow_private: bool) -> Self {
-        Self { allow_private, fakeip: Arc::new(Vec::new()) }
-    }
-
-    /// 挂上 fakeip 段表（由 `DialPolicy::apply_to` 从配置注入）。
-    pub fn with_fakeip_guard(mut self, cidrs: Arc<Vec<cns_core::net_addr::IpCidr>>) -> Self {
-        self.fakeip = cidrs;
-        self
-    }
-
-    pub fn fakeip_guard_len(&self) -> usize {
-        self.fakeip.len()
-    }
-
-    /// 目标是否落在客户端 fakeip 段内。
-    ///
-    /// 语义：客户端启用 fakeip 后，隧道里送来的目标**理论上全是域名**（客户端 tproxy
-    /// 先把 fakeip 反查回域名再发目标串）。这一层只挡「客户端反查失败、把 fakeip 原样
-    /// 当目标送来」的情况 —— 那时真去回源就是解析环，必须明确报错而不是静默超时。
-    pub fn is_fakeip_leak(&self, ip: IpAddr) -> bool {
-        // IpCidr::contains 内部先 canonicalize_ip，所以 ::ffff:198.18.0.77 也会命中
-        // v4 段；这是双栈监听上 local_addr 的真实形态，漏掉它守卫就形同虚设。
-        self.fakeip.iter().any(|c| c.contains(ip))
+        Self { allow_private }
     }
 
     pub fn check_ip(&self, ip: IpAddr) -> io::Result<()> {
-        // fakeip 检查**先于** allow_private：段内地址不是「私网放行」能豁免的东西，
-        // 它是回环信号本身。allow_private_targets=true 的调试机上，泄漏照样得炸出来。
-        if self.is_fakeip_leak(ip) {
-            let segs: Vec<String> = self.fakeip.iter().map(|c| c.display()).collect();
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("{FAKEIP_LEAK_MSG}: target {ip} in [{}]", segs.join(",")),
-            ));
-        }
         if self.allow_private {
             return Ok(());
         }
@@ -75,7 +31,7 @@ impl Guard {
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "target {ip} is restricted (loopback/private/link-local/metadata); \
-                         enable allow_private_targets or allow_target_cidrs to permit it"
+                         enable allow_private_targets to permit it"
                 ),
             ));
         }
@@ -94,7 +50,7 @@ impl DirectOutbound {
     /// 流程（顺序是刻意的）：
     /// 1. 目标串 -> 有序候选（字面 IP 直通不查 DNS；域名走 [Resolver::resolve_for_dial]，
     ///    `auto` 得到「v6 首发、两族交错」的 attempt-target list）；
-    /// 2. **连接前**逐候选过 Guard（含 fakeip 段）：一个 SYN 都不该发给 fakeip；
+    /// 2. **连接前**逐候选过 Guard：一个 SYN 都不该发给被禁网段；
     /// 3. 竞速建连（见 [DirectOutbound::race_connect]）；
     /// 4. 胜者 socket 上**二次校验** `peer_addr`：解析结果与真实对端可能不一致
     ///    （DNS rebinding、CDN 返回另一族、`::ffff:` 形态），这是 SSRF 的最后闸门。
@@ -105,12 +61,6 @@ impl DirectOutbound {
         policy: &DialPolicy,
         enable_tfo: bool,
     ) -> io::Result<TcpStream> {
-        // fakeip 段表以 **policy 为权威**：serve.rs 正常路径已经把表注入到 ctx.guard，
-        // 但任何调用方传入一个「没挂段的 Guard」（例如自己 Guard::new(false)）都不该
-        // 让这层守卫静默失效 —— 漏掉的后果是解析环，表现是随机超时，事后极难归因。
-        let guard = policy.apply_to(guard.clone());
-        let guard = &guard;
-
         let mut candidates =
             resolver.resolve_for_dial(target, policy.prefer).await.map_err(|e| {
                 io::Error::new(
@@ -132,7 +82,7 @@ impl DirectOutbound {
         // 不限并发就是自己 DoS 自己（同时打光 fd 与上游连接表）。
         candidates = cap_per_family(&candidates, policy.probe_count);
 
-        // 守卫预筛与 fakeip 判定都在 race_connect 里做（唯一真源），
+        // 守卫预筛在 race_connect 里做（唯一真源），
         // 这里只负责把目标串变成候选。
         Self::race_connect(&candidates, policy, guard, enable_tfo).await.map_err(|e| {
             io::Error::new(
@@ -166,9 +116,9 @@ impl DirectOutbound {
         guard: &Guard,
         enable_tfo: bool,
     ) -> io::Result<TcpStream> {
-        // 连接前守卫：一个 SYN 都不该发给 fakeip 或被禁网段。
-        // 全部被拦时把**第一个**候选的守卫错误原样抛出 —— 这样 fakeip 泄漏的
-        // 契约文案能透到会话日志里，而不是被 "all blocked" 这种废话盖掉。
+        // 连接前守卫：一个 SYN 都不该发给被禁网段。
+        // 全部被拦时把**第一个**候选的守卫错误原样抛出 —— 具体原因能透到会话日志里，
+        // 而不是被 "all blocked" 这种废话盖掉。
         let Some(first) = candidates.first().copied() else {
             // 零候选：调用方（dial_tcp）已经处理了「prefer 下无地址」，这里兜底
             return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "no dial candidate"));
@@ -177,8 +127,8 @@ impl DirectOutbound {
         let permitted: Vec<SocketAddr> =
             candidates.iter().copied().filter(|a| guard.check_ip(a.ip()).is_ok()).collect();
         if permitted.is_empty() {
-            // 全部被拦：把**第一个**候选的守卫错误原样抛出，这样 fakeip 泄漏的契约
-            // 文案能透到会话日志里，而不是被 "all blocked" 这种废话盖掉。
+            // 全部被拦：把**第一个**候选的守卫错误原样抛出，具体原因能透到会话日志里，
+            // 而不是被 "all blocked" 这种废话盖掉。
             guard.check_ip(first.ip())?;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -447,16 +397,11 @@ pub(crate) fn cap_per_family(cands: &[SocketAddr], per_family: usize) -> Vec<Soc
 mod tests {
     use super::*;
     use crate::config::Config;
-    use std::net::Ipv4Addr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn policy(list: &[&str]) -> DialPolicy {
-        let cfg = Config {
-            fakeip_guard_cidrs: list.iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
-        };
-        DialPolicy::from_config(&cfg).unwrap()
+    fn policy() -> DialPolicy {
+        DialPolicy::from_config(&Config::default()).unwrap()
     }
 
     /// 一个立刻 accept 并回显的本地 v4 目标端
@@ -495,55 +440,13 @@ mod tests {
         assert!(open.check_ip("127.0.0.1".parse().unwrap()).is_ok());
     }
 
-    /// fakeip 守卫：**无条件**拦截（连 allow_private_targets 都不能豁免），
-    /// 且错误文案必须是契约指定的那句（运维要能一眼区分「不可达」与「解析环」）
-    #[test]
-    fn guard_blocks_fakeip_even_when_private_allowed() {
-        let p = policy(&["198.18.0.0/15", "fd53::/48"]);
-        let g = p.apply_to(Guard::new(true));
-        assert_eq!(g.fakeip_guard_len(), 2);
-
-        for leak in ["198.18.0.77", "198.19.255.254", "fd53::1"] {
-            let e = g.check_ip(leak.parse().unwrap()).unwrap_err();
-            assert!(e.to_string().contains(FAKEIP_LEAK_MSG), "{leak}: {e}");
-            assert!(e.to_string().contains(leak), "错误里要带上被拦的地址: {e}");
-        }
-        // mapped 形态同样命中（双栈 socket 上 local_addr 就是 ::ffff:x）
-        let e = g.check_ip("::ffff:198.18.0.77".parse().unwrap()).unwrap_err();
-        assert!(e.to_string().contains(FAKEIP_LEAK_MSG), "{e}");
-
-        // 段外地址不受影响
-        assert!(g.check_ip("198.17.0.1".parse().unwrap()).is_ok());
-        assert!(g.check_ip("1.1.1.1".parse().unwrap()).is_ok());
-
-        // 空列表 = 关闭；旧 `Guard::new` 语义保持不变
-        let off = policy(&[]).apply_to(Guard::new(false));
-        assert!(off.check_ip("198.18.0.77".parse().unwrap()).is_err(), "仍受 restricted 约束");
-        assert!(Guard::new(true).is_fakeip_leak("198.18.0.77".parse().unwrap()) == false);
-    }
-
     #[tokio::test]
     async fn dial_refuses_loopback_before_connecting() {
         let g = Guard::new(false);
-        let p = policy(&[]);
+        let p = policy();
         let r = Resolver::new(&["127.0.0.1:1".to_string()], Default::default());
         let err = DirectOutbound::dial_tcp("127.0.0.1:9", &g, &r, &p, false).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-    }
-
-    /// 目标串就是 fakeip：必须在**发出任何 SYN 之前**失败，且报契约文案
-    #[tokio::test]
-    async fn dial_refuses_fakeip_target_with_contract_message() {
-        let g = Guard::new(true); // 就算放开了私网，fakeip 也得拦
-        let p = policy(&["198.18.0.0/15", "fd53::/48"]);
-        let r = Resolver::new(&["127.0.0.1:1".to_string()], Default::default());
-        let err = DirectOutbound::dial_tcp("198.18.0.77:443", &g, &r, &p, false).await.unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains(FAKEIP_LEAK_MSG), "{msg}");
-        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
-
-        let err6 = DirectOutbound::dial_tcp("[fd53::77]:443", &g, &r, &p, false).await.unwrap_err();
-        assert!(format!("{err6}").contains(FAKEIP_LEAK_MSG), "{err6}");
     }
 
     /// 字面 IP 目标：不过 DNS、不查询上游（离线可跑），连通即回显
@@ -551,7 +454,7 @@ mod tests {
     async fn dial_connects_literal_ip_without_dns() {
         let (target, _h) = echo4().await;
         let g = Guard::new(true);
-        let p = policy(&[]);
+        let p = policy();
         let r = Resolver::new(&["127.0.0.1:1".to_string()], Default::default());
         let s = DirectOutbound::dial_tcp(&target.to_string(), &g, &r, &p, false).await.unwrap();
         assert_eq!(s.peer_addr().unwrap(), target);
@@ -867,16 +770,16 @@ mod tests {
 
     #[tokio::test]
     async fn race_rejects_all_guarded_candidates() {
-        let p = policy(&["198.18.0.0/15"]);
-        let cands = vec!["198.18.0.1:80".parse().unwrap(), "198.18.9.9:80".parse().unwrap()];
-        let g = Guard::new(false).with_fakeip_guard(Arc::clone(&p.fakeip_guard));
-        let err = DirectOutbound::race_connect(&cands, &p, &g, false).await.unwrap_err();
-        assert!(err.to_string().contains(FAKEIP_LEAK_MSG), "{err}");
+        let p = policy();
+        let cands = vec!["10.0.0.1:80".parse().unwrap(), "192.168.9.9:80".parse().unwrap()];
+        let err =
+            DirectOutbound::race_connect(&cands, &p, &Guard::new(false), false).await.unwrap_err();
+        assert!(err.to_string().contains("restricted"), "{err}");
     }
 
     #[tokio::test]
     async fn race_without_candidates_errors() {
-        let p = policy(&[]);
+        let p = policy();
         assert!(DirectOutbound::race_connect(&[], &p, &Guard::new(true), false)
             .await
             .unwrap_err()
@@ -893,13 +796,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn post_connect_guard_uses_same_fakeip_semantics() {
-        // 二次校验走同一个 check_ip：这里确保文案一致
-        let p = policy(&["fd53::/48"]);
-        let g = p.apply_to(Guard::new(true));
-        let peer: IpAddr = "fd53::abcd".parse().unwrap();
-        assert!(g.check_ip(peer).unwrap_err().to_string().contains(FAKEIP_LEAK_MSG));
-        assert!(!g.is_fakeip_leak(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-    }
 }

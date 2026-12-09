@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # 用 stable 而不是钉死 1.85：这是个长期维护的项目，跟着 Rust 最新稳定版走，
       # 才能持续吃到编译器优化与新 lint。真出问题时会先在这里红，不会漏到 release。
@@ -38,7 +38,7 @@ jobs:
     needs: [test]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -73,7 +73,7 @@ jobs:
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
         with:
-          ndk-version: r26d
+          ndk-version: r30
           add-to-path: true
 
       - name: Build cns-client (aarch64-linux-android)
@@ -107,13 +107,17 @@ jobs:
           cat sha256sums.txt
 
       - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cns-rs-dist
           path: dist/*
 
+      # Releases 是产物的唯一权威来源（dist/ 已不入库，install.sh 从
+      # releases/latest/download/ 拉取）。latest 指针由 GitHub 按「最新的非草稿
+      # 非预发布 release」自动维护，所以这里不能设 prerelease。
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/*
+          generate_release_notes: true

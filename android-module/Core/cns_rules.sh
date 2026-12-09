@@ -47,9 +47,6 @@ bd_whitelist="${bd_whitelist:-}"
 TPORT_OVERRIDE="${tproxy_port:-}"
 allowWifi="${allowWifi:-1}"
 allowApps="${allowApps:-}"
-# 遗留键：劫持方式现在只有 eBPF 一种。这里继续读取只为了在旧 config.ini 上
-# 给出准确提示（preflight_check 里拒绝 redirect/tproxy/auto），不参与任何规则生成。
-tproxy_mode="${tproxy_mode:-ebpf}"
 # 遗留键（已不生效，仅保留读取以便旧 config.ini 不报错）：
 #   blockQuic       —— UDP 全部直连，不再拦截 QUIC
 #   protectLocalDns —— DNS 走 netd 直连，不再有本地劫持需要放行
@@ -231,24 +228,7 @@ GID_OWNER="${GID_OWNER:-3004}"
 preflight_check() {
     _bad=0
 
-    # ---- 1) 劫持方式：只剩 ebpf。旧值必须显式报错，否则「以为在用 REDIRECT」的人查不出行为差异 ----
-    case "$(echo "$tproxy_mode" | tr 'A-Z' 'a-z')" in
-        ebpf|bpf) tproxy_mode="ebpf" ;;
-        "")
-            # config.ini 里没写这一项 = 新装机，直接用 eBPF
-            tproxy_mode="ebpf"
-            ;;
-        *)
-            echo "❌ config.ini 的 tproxy_mode='$tproxy_mode' 已不再支持。"
-            echo "   iptables REDIRECT / TPROXY 两条劫持路径已从 cns-client 中整体删除，"
-            echo "   现在只有 eBPF（cgroup/connect4 + connect6）一种。"
-            echo "   → 修法：把 config.ini 里的 tproxy_mode 改成 'ebpf'，或整行删掉（默认即 eBPF）。"
-            _bad=1
-            tproxy_mode="ebpf"
-            ;;
-    esac
-
-    # ---- 2) 透明代理端口：脚本/规则实际用的 $tproxy_port vs JSON tproxy_listen ----
+    # ---- 1) 透明代理端口：脚本/规则实际用的 $tproxy_port vs JSON tproxy_listen ----
     _jlp=$(port_of "$(json_get "$CONF" tproxy_listen)")
     if [ -z "$_jlp" ]; then
         echo "⚠️  $CONF 未声明合法端口：\"tproxy_listen\": \"$(json_get "$CONF" tproxy_listen)\""
@@ -267,7 +247,7 @@ preflight_check() {
         fi
     fi
 
-    # ---- 4) 进程 GID：脚本 -g $GID_OWNER 与 iptables 的 --gid-owner 配套，JSON gid 不生效 ----
+    # ---- 2) 进程 GID：脚本 -g $GID_OWNER 防回环，JSON gid 不生效 ----
     _jgid=$(json_get_num "$CONF" gid)
     if [ -z "$_jgid" ]; then
         echo "⚠️  $CONF 未声明 gid（客户端靠脚本传入的 -g $GID_OWNER 防回环）"
@@ -277,7 +257,7 @@ preflight_check() {
         echo "   → 建议：把 $CONF 的 gid 改成 $GID_OWNER，或直接删掉该字段"
     fi
 
-    # ---- 5) 服务端：cns_server 是唯一真源，其余（放行端口、探活目标）都由它推导 ----
+    # ---- 3) 服务端：cns_server 是唯一真源，其余（放行端口、探活目标）都由它推导 ----
     if [ -z "$SERVER_PORT" ] || [ -z "$SERVER_HOST" ]; then
         echo "❌ 无法从 $CONF 的 cns_server 解析出 主机:端口"
         echo "   → 修法：写成 \"cns_server\": \"你的服务端IP:1254\"（域名也支持）"
@@ -290,7 +270,7 @@ preflight_check() {
         echo "ℹ️  服务端真源: $CONF cns_server=$SERVER_ENDPOINT → 放行 TCP $SERVER_PORT（$SERVER_HOST）"
     fi
 
-    # ---- 6) 只读核对历史残留 ----
+    # ---- 4) 只读核对历史残留 ----
     # 这一段只读（iptables -S），不增删任何规则；发现旧版 REDIRECT / TPROXY 的
     # chain 还在就提示一句，start_rules 会调 stop_rules 把它们整表清掉。
     if command -v iptables >/dev/null 2>&1; then
@@ -344,7 +324,7 @@ start_rules() {
 
     stop_rules >/dev/null 2>&1
 
-    echo "🚀 启动 cns-client（TCP:$tproxy_port  GID:$GID_OWNER  mode:$tproxy_mode）"
+    echo "🚀 启动 cns-client（TCP:$tproxy_port  GID:$GID_OWNER）"
     echo "   服务端: $SERVER_HOST:$SERVER_PORT"
 
     EXTRA_ARGS=""
@@ -1058,7 +1038,6 @@ run_tests() {
 # 劫持方式已固定为 eBPF，这里不再需要从 config.ini 读值；保留函数只为让
 # status/test 两个入口的调用形式保持一致（未来若加回别的实现，改这里即可）。
 resolve_mode_soft() {
-    tproxy_mode="ebpf"
     return 0
 }
 

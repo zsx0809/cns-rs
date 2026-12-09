@@ -55,10 +55,10 @@ pub struct ServerCtx {
     pub parser: Arc<HandshakeParser>,
     pub cipher: CuteBiCipher,
     pub config: Arc<Config>,
-    /// 回源守卫（SSRF + fakeip 泄漏段，段表已在 `DialPolicy` 里解析过）
+    /// 回源守卫（拒绝回源到本机/内网/云元数据）
     pub guard: Guard,
     pub resolver: Arc<Resolver>,
-    /// 校验过的回源拨号策略（族偏好 / 错峰窗口 / 每族限量 / 出站 MSS / fakeip 段）
+    /// 校验过的回源拨号策略（族偏好 / 错峰窗口 / 每族限量 / 出站 MSS）
     pub dial: Arc<DialPolicy>,
     conn_sem: Arc<Semaphore>,
     ip_table: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -92,7 +92,7 @@ impl ServerCtx {
             },
         ));
         // 启动即把择优策略打出来：现场排障时「配的到底是哪个族偏好、
-        // MSS 钳到多少、fakeip 守卫了哪些段」必须是可见的一行，而不是让人去猜。
+        // MSS 钳到多少」必须是可见的一行，而不是让人去猜。
         info!("outbound dial policy: {}", dial.diag_line());
         let cipher = CuteBiCipher::new(config.encrypt_password.as_bytes());
         let parser = Arc::new(HandshakeParser::with_options(
@@ -105,8 +105,7 @@ impl ServerCtx {
         ));
         let conn_sem = Arc::new(Semaphore::new(config.max_connections));
         let pool = cns_core::transport::BufferPool::with_cap(config.max_connections.min(512).max(128));
-        // guard 的 fakeip 段表由 policy 注入：任何一条回源路径都不可能漏掉这层守卫
-        let guard = dial.apply_to(Guard::new(config.allow_private_targets));
+        let guard = Guard::new(config.allow_private_targets);
         let config = Arc::new(config);
         Ok(Self {
             parser,
@@ -300,7 +299,7 @@ async fn dispatch(
         SessionType::Tcp { target_host } => {
             debug!("TCP tunnel [{peer_addr}] -> [{target_host}]");
             // dial_tcp 内部已有 per-candidate 预算（policy.dial_timeout），外层的
-            // timeout 只是「整个会话建立」的硬闸门；fakeip 守卫与族择优都在 dial 里做。
+            // timeout 只是「整个会话建立」的硬闸门；守卫与族择优都在 dial 里做。
             let target = timeout(
                 ctx.config.dial_timeout_duration(),
                 DirectOutbound::dial_tcp(
@@ -330,8 +329,7 @@ async fn dispatch(
                 ctx.cipher.clone(),
                 ctx.config.udp_timeout_duration(),
                 handshake.remaining_data,
-                // Guard 不再是 Copy（带 fakeip 段表的 Arc），clone 只涨一次引用计数
-                ctx.guard.clone(),
+                ctx.guard,
                 &ctx.config.dns_upstream,
             )
             .await?;
@@ -455,9 +453,6 @@ mod tests {
         };
         assert!(e.to_string().contains("prefer_family"), "{e}");
 
-        let cfg = Config { fakeip_guard_cidrs: vec!["198.18.0.0/x".into()], ..base() };
-        assert!(ServerCtx::try_new(cfg).is_err(), "非法 CIDR 必须拒绝");
-
         let cfg = Config { outbound_mss: 15000, ..base() };
         assert!(ServerCtx::try_new(cfg).is_err(), "outbound_mss 不许被 clamp 后启动");
     }
@@ -475,22 +470,6 @@ mod tests {
             Err(e) => e,
         };
         assert!(e.to_string().contains("happy_eyeballs_ms"), "{e}");
-    }
-
-    /// ctx.guard 必须已经挂上 fakeip 段表：SSRF 之外的第二层守卫不是可选项
-    #[test]
-    fn ctx_guard_carries_fakeip_segments() {
-        let ctx = ServerCtx::try_new(base()).unwrap();
-        assert_eq!(ctx.guard.fakeip_guard_len(), 2, "默认 198.18.0.0/15 + fd53::/48");
-        assert!(ctx.guard.check_ip("198.18.0.77".parse().unwrap()).is_err());
-        assert!(ctx
-            .guard
-            .check_ip("198.18.0.77".parse().unwrap())
-            .unwrap_err()
-            .to_string()
-            .contains("目标落在客户端 fakeip 段"));
-        // allow_private_targets=true 也照样拦（fakeip 不是「私网放行」能豁免的东西）
-        assert!(ctx.guard.check_ip("127.0.0.1".parse().unwrap()).is_ok());
     }
 
     async fn connect_and_handshake(
@@ -511,42 +490,6 @@ mod tests {
             .await
             .map_err(|_| anyhow::anyhow!("no reply at all"))??;
         Ok((client, String::from_utf8_lossy(&buf[..n]).to_string()))
-    }
-
-    /// 端到端：客户端把 fakeip 原样当目标送来（反查失败的泄漏场景）时，
-    /// 会话必须**快速**失败，而不是回源打上去、干等一整个 dial_timeout。
-    #[tokio::test]
-    async fn fakeip_target_is_refused_fast_end_to_end() {
-        let mut cfg = base();
-        cfg.listen_addr = vec![":0".to_string()];
-        let server = RunningServer::start(cfg).await.unwrap();
-
-        let t0 = std::time::Instant::now();
-        let (_c, head) = connect_and_handshake(server.addr(), "198.18.0.77:443").await.unwrap();
-        let took = t0.elapsed();
-
-        // 免流时序：解出伪装头就先回 200，会话错误体现在 200 之后立刻断开
-        assert!(head.contains("200"), "{head}");
-        assert!(
-            took < Duration::from_millis(1500),
-            "fakeip 目标不该走完整个回源预算才失败: {took:?}"
-        );
-        server.stop().await;
-    }
-
-    /// tcpDNS 快速通道的判定（目标串以 `:53` 结尾）**不受族择优影响**：
-    /// 这类会话走 DnsTcpOverUdp，绝不进 dial_tcp；同时 fakeip 形态的
-    /// dns_upstream 会被 guard 拒掉（守卫覆盖这条路径）。
-    #[tokio::test]
-    async fn dns_over_udp_path_is_not_affected_and_still_guarded() {
-        let ctx = ServerCtx::try_new(base()).unwrap();
-        // 守卫层：dns_upstream 若被写成 fakeip，resolve_dns_upstream 会因 check_ip 失败剔除
-        for leak in ["198.18.0.53", "fd53::53"] {
-            let ip: std::net::IpAddr = leak.parse().unwrap();
-            assert!(ctx.guard.check_ip(ip).is_err(), "{leak} 作为 DNS 上游也必须拦下");
-        }
-        // 真实上游串不受影响
-        assert!(ctx.guard.check_ip("202.96.128.86".parse().unwrap()).is_ok());
     }
 
     /// prefer_family=ipv4 时，域名候选里不该出现 v6（这里用字面量验证排序层，

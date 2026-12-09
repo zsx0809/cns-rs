@@ -10,15 +10,11 @@
   "tproxy_listen": "[::]:7750",
   "socks5_listen": "127.0.0.1:1080",
   "socks5_udp_listen": "",
-  "tproxy_mode": "ebpf",
-
   "gid": 3004,
   "enable_tfo": true,
   "enable_udp_tunnel": false,
   "timeout_seconds": 60,
 
   "buffer_pool_cap": 64,
-  "session_max_age_seconds": 600,
-
   "tun_mtu": 1350
 }

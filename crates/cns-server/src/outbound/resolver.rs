@@ -112,7 +112,7 @@ impl Resolver {
     }
 
     /// 命中返回 `(地址, 观测到的最小 TTL)`；TTL 原样存，不被缓存过期用的 clamp 污染
-    /// （`lookup_grouped` 要把真实 TTL 交给调用方，客户端 fakeip 与 httpDNS 都靠它）。
+    /// （`lookup_grouped` 要把真实 TTL 交给调用方，httpDNS 靠它）。
     fn cache_get(&self, key: &str) -> Option<(Vec<IpAddr>, u64)> {
         let guard = self.cache.lock().ok()?;
         let entry = guard.get(key)?;

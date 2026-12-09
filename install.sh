@@ -199,24 +199,19 @@ show_banner() {
 }
 
 # ============ 二进制来源清单与校验 ============
-# 三件套（cns-server-x86_64 / cns-server-aarch64 / cns-client-aarch64）与
-# sha256sums.txt 都在**仓库 dist/ 目录**入库（见 .gitignore 的 !/dist/cns-server-*）。
-# 所以 raw 下载路径必须带 dist/ 前缀，见上面的 GITHUB_RAW / GITHUB_PROXY_RAW。
-# 旧版这里下的是 raw/main/bin/cns-server-<arch>（更早是 raw/main/cns-server-<arch>）：
-# 仓库里没有 bin/ 目录、v0.3.1 起根目录也不再放产物，前缀对不上的 URL 每次安装
-# 必然 404 一轮才落到 Releases，白等两次超时。
-# 顺序：raw 的 dist/ -> Releases -> raw 加速镜像(dist/) -> 根目录旧位置（过渡兜底）。
-# 最后那两条只在「脚本已更新、仓库还没推送 dist/」的窗口期起作用（实测远端根目录
-# 旧清单与新产物的哈希一致，兜底不会装到过期版本）；确认远端 dist/ 可访问后即可删。
+# 产物不再入库（dist/ 已进 .gitignore）：Releases 是唯一权威来源，CI 在打 tag 时
+# 上传三个二进制 + sha256sums.txt + 模块 zip。
+#
+# 顺序：Releases -> 加速镜像的 Releases -> raw 的 dist/（历史兜底）。
+# Releases 的 latest/download/ 是 302 到 CDN，不走 API、没有限流，比 raw 稳。
 binary_urls() {
     # $1 = 文件名
     local name="$1"
     printf '%s\n' \
-        "${GITHUB_RAW}/${name}" \
         "https://github.com/zsx0809/cns-rs/releases/latest/download/${name}" \
-        "${GITHUB_PROXY_RAW}/${name}" \
-        "${GITHUB_RAW_ROOT}/${name}" \
-        "${GITHUB_PROXY_ROOT}/${name}"
+        "https://ghfast.top/https://github.com/zsx0809/cns-rs/releases/latest/download/${name}" \
+        "${GITHUB_RAW}/${name}" \
+        "${GITHUB_PROXY_RAW}/${name}"
 }
 
 fetch_one() {

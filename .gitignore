@@ -1,7 +1,7 @@
 /target
 
 # Cargo.lock 必须入库：本项目是 binary 工作区，锁死依赖版本才能让
-# 「Releases 里的静态二进制」与「用户本地编译」产出行为一致。
+# 「Releases 里的静态二进制」与「CI 重编」产出行为一致。
 
 # Private mode configs
 android-module/modes/美国.json
@@ -17,21 +17,13 @@ android-module/Core/cns-client
 # 本地构建配置：镜像源/链接器因人而异，不入库
 .cargo/
 
-# 产物：dist/ 三件套必须入库（install.sh 的 raw 下载路径与 README 都指向 dist/）
-# v0.3.1 起产物从仓库根移进 dist/，反白名单必须跟着带目录前缀，否则
-# 「文件已入库但被规则忽略」会让 git 静默不再跟踪它们（表现为 push 后 GitHub 上没有产物）。
-!/dist/cns-server-x86_64
-!/dist/cns-server-aarch64
-!/dist/cns-client-aarch64
-
-# 校验清单由 scripts/build.sh 生成到 dist/，必须入库供 install.sh 校验使用
-!dist/sha256sums.txt
-# 这里刻意逐个列出，而不是写 !dist/*.sha256：git 里后出现的规则优先，
-# !dist/*.sha256 会把上面的 *.zip.sha256 反向包含进来，于是模块 zip 的
-# 校验文件被静默入库（v0.2.0 的 cns-rs-v0.2.0-*.zip.sha256 就是这么进过库的）。
-!dist/cns-server-x86_64.sha256
-!dist/cns-server-aarch64.sha256
-!dist/cns-client-aarch64.sha256
+# 产物：dist/ 一律不入库。
+#
+# 曾经把三件套 + sha256sums.txt 提交进仓库，问题是二进制永远滞后于源码
+# （最后一次同步停在删 DNS 模块之前），install.sh 的 raw 下载路径却优先命中它 ——
+# 用户装到的是旧代码。改为：CI 打 tag 时上传到 GitHub Releases，install.sh
+# 从 releases/latest/download/ 拉取，源码与产物各自有唯一真源。
+/dist/
 
 # Android 交叉编译目录（scripts/build.sh 产出，勿入库）
 /target-android
