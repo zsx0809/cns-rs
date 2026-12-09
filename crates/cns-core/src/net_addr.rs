@@ -454,60 +454,6 @@ pub fn mask_addr(ip: IpAddr, prefix: u8) -> IpAddr {
     ip_from_bits(ip_to_u128(ip) & mask, v6)
 }
 
-/// 全局单播 IPv6（2000::/3）判定 —— fakeip 基底必须用它。
-pub fn is_global_unicast_v6(ip: Ipv6Addr) -> bool {
-    let first = ip.octets()[0];
-    // 2000::/3 = 前三位 001；first 为 0 时是未指定/回环族，单独排除
-    first != 0 && (first & 0b1110_0000) == 0b0010_0000
-}
-
-/// 从本机全局 IPv6 地址推导 fakeip 的 v6 段（`fakeip_v6_from_own_prefix`）。
-///
-/// 主次关系要说清楚：
-/// * **主**：fakeip 能不能被劫持，取决于路由 —— `ip -6 route add local <段> dev lo
-///   table local`（实测：任意 UID 的 socket 连 `fd53::77:443` 都被本机通配监听接住，
-///   `local_addr` 就是原始目的地址）。必须用 `table local`：它是 pref 0，排在 netd 那
-///   堆 per-UID / netid 策略路由（pref 11000/15040/22040/25000/29040）之前，
-///   下进 main 表会被它们抢先劫走。
-/// * **次**（这个函数管的部分）：段落在**本机自己的 /48 内**，好处是即使某条 local
-///   路由没下成功，包也是发往与本机遇同前缀的地址，源地址选择与邻居发现都成立，
-///   表现是超时而不是被 App 判定 IPv6 不可达；反过来，ULA 段（fd00::/8）一旦漏过
-///   劫持就是永远不可达的黑洞地址，而 Chrome/OkHttp 类栈会因此把 AAAA 结果整体
-///   拉黑、退回 IPv4-only —— 那正好又把「图片加载失败」请回来了。
-///
-/// 粒度取 /64：只占 /48 里的一个 /64，与真实邻居地址冲突概率极低，
-/// 且自动跳过本机地址所在的那个 /64。
-///
-/// `marker` 是首选的 /64 编号（0x01..=0xff）；与本机 /64 撞号时自动顺延。
-/// `marker == 0` 非法（语义不清），返回 None；没有全局 v6 时同样返回 None，
-/// 调用方回退到配置里的固定段（`fd53::/48`）。
-pub fn derive_fakeip_v6_prefix(
-    addrs: &[Ipv6Addr],
-    marker: u8,
-) -> Option<(IpCidr, Ipv6Addr)> {
-    if marker == 0 {
-        return None;
-    }
-    let own = addrs.iter().copied().find(|a| is_global_unicast_v6(*a))?;
-    let IpAddr::V6(base48) = mask_addr(IpAddr::V6(own), 48) else { return None };
-    let own_64 = mask_addr(IpAddr::V6(own), 64);
-
-    // 第 49~64 位就是 o[6]、o[7]：把 o[6] 当 /64 编号，o[7] 留 0
-    let mut o = base48.octets();
-    for delta in 0..=0xffu16 {
-        let m = ((marker as u16 + delta) & 0xff) as u8;
-        if m == 0 {
-            continue; // 编号 0 = /48 基址本身，留给真实地址用
-        }
-        o[6] = m;
-        o[7] = 0;
-        let cand = Ipv6Addr::from(o);
-        if mask_addr(IpAddr::V6(cand), 64) != own_64 {
-            return Some((IpCidr { network: IpAddr::V6(cand), prefix: 64 }, own));
-        }
-    }
-    None
-}
 
 #[cfg(test)]
 mod tests {
@@ -727,67 +673,6 @@ mod cidr_tests {
             "fd53::7",
             "prefix=128 是单地址"
         );
-    }
-
-    #[test]
-    fn global_unicast_detection() {
-        assert!(is_global_unicast_v6("240e:47c:d6c8::1".parse().unwrap()));
-        assert!(is_global_unicast_v6("2001:4860::1".parse().unwrap()));
-        assert!(is_global_unicast_v6("2408:8556:d020::1".parse().unwrap()));
-        assert!(!is_global_unicast_v6("fd53::1".parse().unwrap()), "ULA 不是全局单播");
-        assert!(!is_global_unicast_v6("fe80::1".parse().unwrap()), "link-local 不是");
-        assert!(!is_global_unicast_v6("::1".parse().unwrap()));
-        assert!(!is_global_unicast_v6("ff02::1".parse().unwrap()), "组播不是");
-    }
-
-    /// fakeip 的 v6 段落在本机自己的 /40 内（`fakeip_v6_from_own_prefix`）。
-    #[test]
-    fn derives_prefix_inside_own_allocated_space() {
-        let own: Ipv6Addr = "240e:47c:d6c8:170f:b8d0:c9ff:fe22:91cc".parse().unwrap();
-        let (cidr, base) = derive_fakeip_v6_prefix(&[own], 0x1f).unwrap();
-        assert_eq!(base, own);
-        assert_eq!(cidr.prefix, 64);
-        // 与本机地址同 /48 —— 这是全部意义所在
-        assert_eq!(mask_addr(cidr.network, 48), mask_addr(own.into(), 48), "必须同属运营商分配的 /48");
-        // 但落在另一个 /64，避开本机 SLAAC 地址所在段
-        assert_ne!(mask_addr(cidr.network, 64), mask_addr(own.into(), 64));
-        assert_eq!(cidr.display(), "240e:47c:d6c8:1f00::/64");
-        assert!(cidr.contains("240e:47c:d6c8:1f00::7".parse::<IpAddr>().unwrap()));
-        assert!(cidr.contains("240e:47c:d6c8:1f00::ffff".parse::<IpAddr>().unwrap()));
-        assert!(!cidr.contains(own.into()), "绝不能把本机真实地址当成 fakeip");
-        assert!(!cidr.contains("240e:47c:d6c8:170f::1".parse::<IpAddr>().unwrap()), "本机 /64 必须排除");
-    }
-
-    #[test]
-    fn prefers_first_global_candidate_and_skips_ula_and_linklocal() {
-        let ula: Ipv6Addr = "fd11::1".parse().unwrap();
-        let ll: Ipv6Addr = "fe80::1".parse().unwrap();
-        let g: Ipv6Addr = "2408:8556:d020:de6d:38c4:87ff:fe13:83ed".parse().unwrap();
-        let (cidr, base) = derive_fakeip_v6_prefix(&[ula, ll, g], 0x1f).unwrap();
-        assert_eq!(base, g, "必须跳过 ULA 与 link-local");
-        assert_eq!(mask_addr(cidr.network, 48), mask_addr(g.into(), 48));
-        assert_eq!(cidr.display(), "2408:8556:d020:1f00::/64");
-        assert!(derive_fakeip_v6_prefix(&[ula, ll], 0x1f).is_none(), "无全局 v6 时返回 None");
-        assert!(derive_fakeip_v6_prefix(&[], 0x1f).is_none());
-    }
-
-    #[test]
-    fn marker_zero_is_refused_and_collision_is_avoided() {
-        let own: Ipv6Addr = "240e:47c:d6c8::1".parse().unwrap();
-        assert!(
-            derive_fakeip_v6_prefix(&[own], 0).is_none(),
-            "marker=0 等于 /48 基址，会和真实前缀混用，必须拒绝"
-        );
-        let (cidr, _) = derive_fakeip_v6_prefix(&[own], 1).unwrap();
-        assert_eq!(cidr.display(), "240e:47c:d6c8:100::/64");
-
-        // 首选编号正好撞上本机 /64 时必须自动顺延，而不是返回本机段
-        let own2: Ipv6Addr = "240e:47c:d6c8:2f00::abcd".parse().unwrap();
-        let (c2, _) = derive_fakeip_v6_prefix(&[own2], 0x2f).unwrap();
-        assert_eq!(c2.prefix, 64);
-        assert_ne!(mask_addr(c2.network, 64), mask_addr(own2.into(), 64), "必须避开本机 /64");
-        assert_eq!(c2.display(), "240e:47c:d6c8:3000::/64");
-        assert!(!c2.contains(own2.into()));
     }
 
     #[test]

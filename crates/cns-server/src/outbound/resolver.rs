@@ -664,8 +664,8 @@ pub(crate) mod test_fixtures {
                         continue; // 黑洞：收了不答（模拟被中间设备丢弃的 AAAA）
                     }
                     let query = buf[..n].to_vec();
-                    let Some(q) = cns_core::dns::parse_question(&query) else { continue };
-                    if !only_answer.is_empty() && !only_answer.contains(&q.qtype) {
+                    let Some((qtype, q_end)) = question_of(&query) else { continue };
+                    if !only_answer.is_empty() && !only_answer.contains(&qtype) {
                         continue; // 该族在本上游无解：静默，让另一个上游补全
                     }
                     let mut resp = Vec::new();
@@ -674,8 +674,8 @@ pub(crate) mod test_fixtures {
                     resp.extend_from_slice(&[0x00, 0x01]); // QD=1
                     resp.extend_from_slice(&(records.len() as u16).to_be_bytes()); // ANCOUNT
                     resp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NSCOUNT + ARCOUNT
-                                                                       // 问题段原样回显（q.end 是问题段结束偏移）
-                    resp.extend_from_slice(&query[12..q.end]);
+                                                                       // 问题段原样回显（q_end 是问题段结束偏移）
+                    resp.extend_from_slice(&query[12..q_end]);
                     for (rtype, rdata, ttl) in &records {
                         resp.extend_from_slice(&[0xc0, 0x0c]);
                         resp.extend_from_slice(&rtype.to_be_bytes());
@@ -691,9 +691,22 @@ pub(crate) mod test_fixtures {
         (addr, handle)
     }
 
+    /// 从查询报文里取 `(QTYPE, 问题段结束下标)`。只用于测试假上游。
+    pub(crate) fn question_of(msg: &[u8]) -> Option<(u16, usize)> {
+        if msg.len() < 12 || u16::from_be_bytes([msg[4], msg[5]]) != 1 {
+            return None;
+        }
+        let after_name = skip_name(msg, 12)?;
+        if after_name + 4 > msg.len() {
+            return None;
+        }
+        Some((u16::from_be_bytes([msg[after_name], msg[after_name + 1]]), after_name + 4))
+    }
+
     pub(crate) fn v4_bytes(s: &str) -> Vec<u8> {
         s.parse::<Ipv4Addr>().unwrap().octets().to_vec()
     }
+
     pub(crate) fn v6_bytes(s: &str) -> Vec<u8> {
         s.parse::<Ipv6Addr>().unwrap().octets().to_vec()
     }
@@ -833,9 +846,9 @@ mod tests {
 
     /// 造一个假 DNS 上游：读查询，按 `records` 手搓应答。
     ///
-    /// 故意不用 `cns_core::dns::build_response`：它会拒绝「记录类型与 qtype 不符」，
-    /// 而这里要测的正是**真实世界里会发生的脏应答**（A 查询的应答里同时带 A 与
-    /// AAAA，例如 CNAME 链/额外段）。分组实现必须只取本族的那条。
+    /// 不复用统一的应答构造器：这里要测的正是**真实世界里会发生的脏应答**
+    /// （A 查询的应答里同时带 A 与 AAAA，例如 CNAME 链/额外段），
+    /// 而严格的构造器会拒绝「记录类型与 qtype 不符」。分组实现必须只取本族的那条。
     #[tokio::test]
     async fn lookup_grouped_separates_families_from_mixed_answer() {
         // A 查询与 AAAA 查询都回同一份「A + AAAA」混合应答

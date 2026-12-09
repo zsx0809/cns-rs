@@ -7,7 +7,7 @@
 
 use crate::config::ClientConfig;
 use crate::inbound::socks5::{parse_socks5_udp, wrap_socks5_udp};
-use crate::outbound::{MuxKind, MuxTunnel};
+use crate::outbound::MuxTunnel;
 use cns_core::crypto::CuteBiCipher;
 use cns_core::protocol::{canonicalize_addr, UdpPacket};
 use std::collections::HashMap;
@@ -190,8 +190,7 @@ impl UdpRelay {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<UdpPacket>();
-        let tunnel =
-            MuxTunnel::open(&self.config, &self.cipher, MuxKind::Udp, "", Some(tx)).await?;
+        let tunnel = MuxTunnel::open(&self.config, &self.cipher, Some(tx)).await?;
 
         // 入向：隧道 -> App（按会话映射回投）
         let sessions = self.sessions.clone();

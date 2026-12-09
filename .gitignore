@@ -40,3 +40,6 @@ android-module/Core/cns-client
 # 曾经把 .o 提交进仓库，结果是「改了 .c 忘了重编 .o」——二进制里嵌的还是旧程序，
 # 设备上行为与源码对不上，排查起来毫无线索。改为 .o 一律不入库。
 crates/cns-client/bpf/*.o
+
+# 审计临时备份（不入库）
+/.audit-backup/
