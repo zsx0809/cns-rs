@@ -21,11 +21,13 @@ SYSTEMD_FILE="/etc/systemd/system/cns-server.service"
 OPENRC_FILE="/etc/init.d/cns-server"
 LOG_FILE="/var/log/cns-server.log"
 
+# v1.0.0 起产物不再入库，GitHub Releases 是唯一权威来源。
+# raw 路径只作历史兜底（万一 Releases 被删或仓库离线）。
 GITHUB_RAW_ROOT="https://raw.githubusercontent.com/zsx0809/cns-rs/main"
 GITHUB_PROXY_ROOT="https://ghfast.top/https://raw.githubusercontent.com/zsx0809/cns-rs/main"
-# 产物在仓库的 dist/ 下（v0.3.1 起从仓库根移入），raw 路径必须带这个前缀
 GITHUB_RAW="${GITHUB_RAW_ROOT}/dist"
 GITHUB_PROXY_RAW="${GITHUB_PROXY_ROOT}/dist"
+RELEASES_LATEST="https://github.com/zsx0809/cns-rs/releases/latest/download"
 
 color_echo() {
     echo -e "${1}${2}${PLAIN}"
@@ -193,7 +195,7 @@ show_banner() {
     echo "=========================================================="
     echo "       cns-rs 极速免流服务端一键安装管理脚本              "
     echo "       CuteBi Network Suite - Modern Rust Edition         "
-    echo "       零 GC 抖动 | 1.5MB 微内核 | 纯静态多发行版免编译   "
+    echo "       零 GC 抖动 | 纯静态单文件 | 多发行版免编译         "
     echo "=========================================================="
     echo -e "${PLAIN}"
 }
@@ -204,12 +206,13 @@ show_banner() {
 #
 # 顺序：Releases -> 加速镜像的 Releases -> raw 的 dist/（历史兜底）。
 # Releases 的 latest/download/ 是 302 到 CDN，不走 API、没有限流，比 raw 稳。
+# 加速镜像必须把整个 releases 路径喂给它（只代理 raw 的镜像拿不到 Releases 资产）。
 binary_urls() {
     # $1 = 文件名
     local name="$1"
     printf '%s\n' \
-        "https://github.com/zsx0809/cns-rs/releases/latest/download/${name}" \
-        "https://ghfast.top/https://github.com/zsx0809/cns-rs/releases/latest/download/${name}" \
+        "${RELEASES_LATEST}/${name}" \
+        "https://ghfast.top/${RELEASES_LATEST}/${name}" \
         "${GITHUB_RAW}/${name}" \
         "${GITHUB_PROXY_RAW}/${name}"
 }
