@@ -20,6 +20,8 @@ BIN_PATH="/usr/local/bin/cns-server"
 SYSTEMD_FILE="/etc/systemd/system/cns-server.service"
 OPENRC_FILE="/etc/init.d/cns-server"
 LOG_FILE="/var/log/cns-server.log"
+# 服务名默认 cns-server；已有手工部署可能叫 cns，detect_installed 会改掉它
+SVC_NAME="cns-server"
 
 # v1.0.0 起产物不再入库，GitHub Releases 是唯一权威来源。
 # raw 路径只作历史兜底（万一 Releases 被删或仓库离线）。
@@ -92,6 +94,66 @@ detect_os() {
     fi
 }
 
+# 探测「已安装的」cns-server 真实路径与配置路径。
+#
+# 为什么必须探测：本脚本默认 BIN_PATH=/usr/local/bin/cns-server，但手工部署或
+# 早期版本可能把二进制放在 /usr/local/cns/ 并用自定义 init 脚本指向它。
+# 不探测的后果是 update 把新文件装到服务根本不读的路径，然后 svc_restart
+# 重启的还是旧二进制 —— 脚本打印「更新成功」，实际版本没变，最难查的一类故障。
+#
+# 判据优先级（从最权威到最弱）：
+#   1. init 脚本 / systemd unit 里 command/ExecStart 写的路径 —— 这是服务真正的入口
+#   2. 正在运行的进程的 argv[0]
+#   3. 常见默认位置（首次安装时上面两个都不存在）
+detect_installed() {
+    local cand="" f c
+
+    # 服务名同理：手工部署可能叫 cns 而不是 cns-server，svc_* 全用它
+    for f in /etc/init.d/cns /etc/init.d/cns-server; do
+        if [ -f "$f" ] && [ -x "$f" ]; then
+            SVC_NAME="$(basename "$f")"
+            break
+        fi
+    done
+
+    # 1) 服务定义（OpenRC 的 command= 与 systemd 的 ExecStart= 都可能带引号）
+    for f in /etc/init.d/cns /etc/init.d/cns-server /etc/systemd/system/cns-server.service \
+             /lib/systemd/system/cns-server.service; do
+        [ -f "$f" ] || continue
+        cand=$(sed -n 's/^[[:space:]]*\(command\|ExecStart\)=[[:space:]]*//p' "$f" 2>/dev/null \
+               | head -1 | awk '{print $1}' | tr -d '"'"'")
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            break
+        fi
+        cand=""
+    done
+
+    # 2) 运行中的进程
+    if [ -z "$cand" ]; then
+        c=$(ps -eo args 2>/dev/null | grep -oE '/[^ ]*cns-server' | head -1)
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            cand="$c"
+        fi
+    fi
+
+    if [ -n "$cand" ]; then
+        BIN_PATH="$cand"
+        color_echo "$BLUE" "● 已安装路径: ${BIN_PATH}（来自服务定义/运行进程）"
+    fi
+
+    # 配置路径同理：服务定义里 -c 后面那个，取到即用（不存在则保留默认）
+    for f in /etc/init.d/cns /etc/init.d/cns-server /etc/systemd/system/cns-server.service; do
+        [ -f "$f" ] || continue
+        c=$(grep -oE '\-c[[:space:]]+[^ "]+' "$f" 2>/dev/null | head -1 | awk '{print $2}' | tr -d '"'"'")
+        if [ -n "$c" ] && [ -f "$c" ]; then
+            CONF_FILE="$c"
+            CONF_DIR="$(dirname "$c")"
+            color_echo "$BLUE" "● 配置文件: ${CONF_FILE}（来自服务定义）"
+            break
+        fi
+    done
+}
+
 detect_arch() {
     ARCH=$(uname -m)
     case "$ARCH" in
@@ -136,9 +198,9 @@ install_dependencies() {
 
 svc_start() {
     if [ "$INIT_SYSTEM" = "systemd" ]; then
-        systemctl start cns-server
+        systemctl start "$SVC_NAME"
     elif [ "$INIT_SYSTEM" = "openrc" ]; then
-        rc-service cns-server start
+        rc-service "$SVC_NAME" start
     else
         ${BIN_PATH} -c ${CONF_FILE} > ${LOG_FILE} 2>&1 &
     fi
@@ -146,9 +208,9 @@ svc_start() {
 
 svc_stop() {
     if [ "$INIT_SYSTEM" = "systemd" ]; then
-        systemctl stop cns-server 2>/dev/null || true
+        systemctl stop "$SVC_NAME" 2>/dev/null || true
     elif [ "$INIT_SYSTEM" = "openrc" ]; then
-        rc-service cns-server stop 2>/dev/null || true
+        rc-service "$SVC_NAME" stop 2>/dev/null || true
     else
         pkill -f "${BIN_PATH}" 2>/dev/null || true
     fi
@@ -156,9 +218,9 @@ svc_stop() {
 
 svc_restart() {
     if [ "$INIT_SYSTEM" = "systemd" ]; then
-        systemctl restart cns-server
+        systemctl restart "$SVC_NAME"
     elif [ "$INIT_SYSTEM" = "openrc" ]; then
-        rc-service cns-server restart 2>/dev/null || rc-service cns-server start
+        rc-service "$SVC_NAME" restart 2>/dev/null || rc-service "$SVC_NAME" start
     else
         svc_stop 2>/dev/null || true
         sleep 1
@@ -168,12 +230,12 @@ svc_restart() {
 
 svc_status() {
     if [ "$INIT_SYSTEM" = "systemd" ]; then
-        systemctl status cns-server --no-pager
+        systemctl status "$SVC_NAME" --no-pager
     elif [ "$INIT_SYSTEM" = "openrc" ]; then
-        rc-service cns-server status
+        rc-service "$SVC_NAME" status
     else
         if pgrep -f "${BIN_PATH}" >/dev/null; then
-            color_echo "$GREEN" "● cns-server 正在运行中 (PID: $(pgrep -f ${BIN_PATH}))"
+            color_echo "$GREEN" "● cns-server 正在运行中 (PID: $(pgrep -f "${BIN_PATH}"))"
         else
             color_echo "$RED" "○ cns-server 已停止"
         fi
@@ -183,9 +245,9 @@ svc_status() {
 svc_enable() {
     if [ "$INIT_SYSTEM" = "systemd" ]; then
         systemctl daemon-reload
-        systemctl enable cns-server
+        systemctl enable "$SVC_NAME"
     elif [ "$INIT_SYSTEM" = "openrc" ]; then
-        rc-update add cns-server default 2>/dev/null || true
+        rc-update add "$SVC_NAME" default 2>/dev/null || true
     fi
 }
 
@@ -311,6 +373,14 @@ download_binary() {
 }
 
 setup_service() {
+    # 已有手工部署的服务定义时不要覆盖它 —— 那里面可能有 cns 用户、chdir、
+    # 自定义 pidfile 等本脚本不认识但生产在用的设置。只补 enable。
+    if [ -f "/etc/init.d/$SVC_NAME" ] || [ -f "/etc/systemd/system/$SVC_NAME.service" ] \
+       || [ -f "/lib/systemd/system/$SVC_NAME.service" ]; then
+        color_echo "$YELLOW" "● 检测到已有服务定义 $SVC_NAME，保留不动（只确保开机自启）"
+        svc_enable
+        return 0
+    fi
     if [ "$INIT_SYSTEM" = "systemd" ]; then
         color_echo "$BLUE" "配置 systemd 后台守护服务..."
         cat > "$SYSTEMD_FILE" <<EOF
@@ -330,7 +400,7 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
-        systemctl enable cns-server
+        systemctl enable "$SVC_NAME"
     elif [ "$INIT_SYSTEM" = "openrc" ]; then
         color_echo "$BLUE" "配置 OpenRC 后台守护服务 (Alpine Linux)..."
         cat > "$OPENRC_FILE" <<'EOF'
@@ -359,6 +429,7 @@ install_cns_server() {
     check_root
     detect_os
     detect_arch
+    detect_installed
     show_banner
     color_echo "$GREEN" "🚀 开始安装 cns-rs 服务端 (系统: ${OS_ID}, 架构: ${TARGET_ARCH}, 服务: ${INIT_SYSTEM})..."
 
@@ -586,13 +657,14 @@ EOF
 # 服务进程是否活着（systemd / openrc / sysv / 裸进程 四层兜底）
 svc_status_running() {
     case "$INIT_SYSTEM" in
-        systemd) systemctl is-active --quiet cns-server 2>/dev/null && return 0 ;;
-        openrc)  rc-service cns-server status >/dev/null 2>&1 && return 0 ;;
+        systemd) systemctl is-active --quiet "$SVC_NAME" 2>/dev/null && return 0 ;;
+        openrc)  rc-service "$SVC_NAME" status >/dev/null 2>&1 && return 0 ;;
     esac
-    if [ -f /run/cns-server.pid ]; then
-        kill -0 "$(cat /run/cns-server.pid)" 2>/dev/null && return 0
+    # pidfile 与进程名都从真实路径推导，避免匹配到别的 cns-server
+    if [ -f "/run/${SVC_NAME}.pid" ]; then
+        kill -0 "$(cat "/run/${SVC_NAME}.pid")" 2>/dev/null && return 0
     fi
-    pgrep -f 'cns-server' >/dev/null 2>&1
+    pgrep -f "$(basename "$BIN_PATH")" >/dev/null 2>&1
 }
 
 # 重启后必须确认「真的在监听」：进程活着 != 端口 bind 成功。
@@ -670,6 +742,7 @@ update_cns_server() {
     check_root
     detect_os
     detect_arch
+    detect_installed
     show_banner
     color_echo "$BLUE" "🔍 正在检查 cns-server 服务端更新 (架构: ${TARGET_ARCH})..."
 
