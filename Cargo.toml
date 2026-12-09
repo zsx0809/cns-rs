@@ -7,7 +7,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.3.1"
+version = "1.0.0"
 edition = "2021"
 # 交付形态是 CI 编译静态二进制发 Releases，不存在「下游用旧工具链自己编」的场景，
 # 所以这里跟 CI 实际使用的 stable 对齐，而不是虚标一个保守下限。

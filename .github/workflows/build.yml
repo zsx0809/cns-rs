@@ -1,5 +1,10 @@
 name: CI & Build
 
+# action-gh-release 需要 contents: write 才能创建 Release 并上传资产。
+# 不显式声明时，GITHUB_TOKEN 的权限取决于仓库默认设置，可能静默失败。
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ "main", "refactor/**" ]
