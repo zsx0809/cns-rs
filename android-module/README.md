@@ -53,8 +53,7 @@ KernelSU / APatch 可在模块列表点【操作 / Action】一键开关。
 >    eBPF 分支完全没接 —— 同一个配置项在两种模式下语义不同，是反复踩坑的根源。
 >
 > 因此 `redirect` / `tproxy` / `auto` 三个值已从客户端代码、模式 JSON、`config.ini`
-> 中一并删除。**填旧值会直接启动失败并打印迁移提示**，不会静默按 eBPF 跑
-> （那会让「以为自己在用 REDIRECT」的人完全查不出行为差异）。
+> 中一并删除。`config.ini` 里也不再读取 `tproxy_mode` 这个键。
 
 ## 防回环与 DNS 直连放行机制
 
@@ -96,8 +95,8 @@ KernelSU / APatch 可在模块列表点【操作 / Action】一键开关。
 > 直连放出去，用户访问别人同端口的服务就绕过了隧道。
 > 旧实现解析失败会静默退化成 `0`，于是判据被整个跳过 —— 客户端连服务端的连接
 > 被自己的 `connect4` 抓回本地监听端口，表现为 CPU 100%、握手永远超时且无任何日志。
-> 现在端口解析不出来会直接启动失败：`2a10:e780:11:13::1b4:13872` 这种裸 IPv6+端口
-> 写法是支持的，`[2a10:e780:11:13::1b4]:13872` 也可以。
+> 现在端口解析不出来会直接启动失败：`2001:db8:1:13::1b4:13872` 这种裸 IPv6+端口
+> 写法是支持的，`[2001:db8:1:13::1b4]:13872` 也可以。
 
 ### 已知取舍
 
@@ -123,22 +122,18 @@ KernelSU / APatch 可在模块列表点【操作 / Action】一键开关。
 3. **IPv6 现在由 eBPF 原生接管，不需要促退。**
    `cns_connect6` 把目标改写成 `[::1]:proxy_port`，与 v4 完全对称；
    `get_original_dst_with_ebpf` 用 `ClientTupleKey{family, port, ip_raw[16]}` 统一回查，
-   v4/v6 走同一张 `tuple_dst_map`。旧版那条 `CNS_V6_OUT` 0ms REJECT 链已删除
-   （它的存在目的就是「v6 劫持不了就赶紧退回 v4」，现在没这个问题了）。
-   `stop_rules` 仍会清理设备上可能残留的 `CNS_V6_OUT`，兼容从旧版升级。
+   v4/v6 走同一张 `tuple_dst_map`。
 
 ### 改错了怎么判断
 
 开启脚本会先跑一致性自检，输出形如：
 
 ```
-❌ config.ini 的 tproxy_mode='redirect' 已不再支持。
-   iptables REDIRECT / TPROXY 两条劫持路径已从 cns-client 中整体删除，
-   现在只有 eBPF（cgroup/connect4 + connect6）一种。
-   → 修法：把 config.ini 里的 tproxy_mode 改成 'ebpf'，或整行删掉（默认即 eBPF）。
+❌ 透明代理端口不一致：脚本用 7750，modes/英国E.json 写的是 7751
+   → 修法：检查 modes/英国E.json 的 tproxy_listen 与脚本的 derive_ports()
 ```
 
-自检不通过时**不会**改动任何 iptables 规则、也不会启动 `cns-client`（网络保持原状），
+自检不通过时**不会**启动 `cns-client`（网络保持原状），
 所以「开启失败」是安全的失败方式：照着提示改完文件再开启一次即可。
 
 ## 检测项
@@ -150,6 +145,6 @@ KernelSU / APatch 可在模块列表点【操作 / Action】一键开关。
 
 | 现象 | 原因 | 处理 |
 | :--- | :--- | :--- |
-| 开启后全网断流 | 回环：服务端端口没被放行 | 确认 `modes/*.json` 的 `cns_server` 端口写对（脚本会自动放行） |
+| 开启后全网断流 | 回环：服务端地址没进 BPF 白名单 | 确认 `modes/*.json` 的 `cns_server` 端口写对（客户端启动时自动写入） |
 | 网页图片时好时坏 | DNS 应答粘包/隧道游标错位（v0.1.x 的缺陷） | 升级到 v0.2.0 |
 | 刷入后 `cns-client` 无法执行 | 非 arm64 设备 | 本模块仅支持 aarch64 |
