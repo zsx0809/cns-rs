@@ -3,9 +3,11 @@
 # Cargo.lock 必须入库：本项目是 binary 工作区，锁死依赖版本才能让
 # 「Releases 里的静态二进制」与「CI 重编」产出行为一致。
 
-# Private mode configs
+# Private mode configs：仓库里只放 BD.json / CX.json / 联通.json（占位符版）。
+# 任何填了真实 cns_server / 口令的模式文件都不许入库 —— 部署时按设备现写。
 android-module/modes/美国.json
 android-module/modes/英国.json
+android-module/modes/英国E.json
 *.secret.json
 android-module/Core/cns-client
 
