@@ -217,7 +217,7 @@ def collect_entries(binary: str | None, keep_existing_binary: bool) -> list[tupl
         if rel.startswith("modes/") and rel.endswith(".json"):
             data = load_json(full)
             if isinstance(data, dict):
-                for key in ("cns_server", "tproxy_listen", "dns_listen"):
+                for key in ("cns_server", "tproxy_listen"):
                     if key in data and not isinstance(data[key], str):
                         sys.exit(f"✗ {rel} 的 {key} 必须是字符串")
     return entries
