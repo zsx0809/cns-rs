@@ -35,3 +35,6 @@ crates/cns-client/bpf/*.o
 
 # 审计临时备份（不入库）
 /.audit-backup/
+
+# 发布产物验证目录（本地核对 sha256 / 解压检查用，不入库）
+/.rel-verify/
