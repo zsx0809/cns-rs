@@ -543,7 +543,7 @@ fn resolve_server_endpoint(cns_server: &str) -> Result<(Vec<IpAddr>, u16), Strin
     if ep.port == 0 {
         return Err(format!(
             "cns_server '{cns_server}' 未指定端口；eBPF 模式必须显式写出服务端端口\
-             （例如 [2a10:e780:11:13::1b4]:13872），否则无法构造隧道连接"
+             （例如 [2001:db8:1:13::1b4]:13872），否则无法构造隧道连接"
         ));
     }
     let port = ep.port;
@@ -753,15 +753,15 @@ mod tests {
 
     #[test]
     fn test_resolve_server_ips_v6_bracketed() {
-        let (ips, port) = resolve_server_endpoint("[2a10:e780:11:13::1b4]:13872").unwrap();
-        assert_eq!(ips, vec!["2a10:e780:11:13::1b4".parse::<IpAddr>().unwrap()]);
+        let (ips, port) = resolve_server_endpoint("[2001:db8:1:13::1b4]:13872").unwrap();
+        assert_eq!(ips, vec!["2001:db8:1:13::1b4".parse::<IpAddr>().unwrap()]);
         assert_eq!(port, 13872, "服务端端口必须原样带出来，白名单要按 IP+端口匹配");
     }
 
     #[test]
     fn test_resolve_server_ips_v6_bare() {
-        let (ips, port) = resolve_server_endpoint("2a10:e780:11:13::1b4:13872").unwrap();
-        assert_eq!(ips, vec!["2a10:e780:11:13::1b4".parse::<IpAddr>().unwrap()]);
+        let (ips, port) = resolve_server_endpoint("2001:db8:1:13::1b4:13872").unwrap();
+        assert_eq!(ips, vec!["2001:db8:1:13::1b4".parse::<IpAddr>().unwrap()]);
         assert_eq!(port, 13872);
     }
 
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn test_resolve_server_ips_requires_port() {
         assert!(resolve_server_endpoint("1.2.3.4").is_err());
-        assert!(resolve_server_endpoint("[2a10:e780:11:13::1b4]").is_err());
+        assert!(resolve_server_endpoint("[2001:db8:1:13::1b4]").is_err());
     }
 
     /// `::ffff:a.b.c.d` 字面量必须归一成 v4。

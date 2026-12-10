@@ -1254,12 +1254,12 @@ mod tests {
     /// 纯 v6 服务端只登记一条 family=10，不能凭空造出 v4 记录
     #[test]
     fn allow_keys_v6_registers_only_native() {
-        let ip: IpAddr = "2a10:e780:11:13::1b4".parse().unwrap();
+        let ip: IpAddr = "2001:db8:1:13::1b4".parse().unwrap();
         let keys = build_allow_keys(&[ip], 13872);
         assert_eq!(keys.len(), 1);
         let (family, _, raw) = keys[0].unpack();
         assert_eq!(family, 10);
-        let expect = "2a10:e780:11:13::1b4".parse::<std::net::Ipv6Addr>().unwrap();
+        let expect = "2001:db8:1:13::1b4".parse::<std::net::Ipv6Addr>().unwrap();
         assert_eq!(raw, expect.octets());
     }
 
@@ -1330,7 +1330,7 @@ mod tests {
     /// CPU 100%、日志无 error。测试里必须钉住字节序，不能只钉住「端口相等」。
     #[test]
     fn allow_keys_encode_port_in_network_order() {
-        let ip: IpAddr = "2a10:e780:11:13::1b4".parse().unwrap();
+        let ip: IpAddr = "2001:db8:1:13::1b4".parse().unwrap();
         let keys = build_allow_keys(&[ip], 13872);
         assert_eq!(keys.len(), 1);
         let (family, port, raw) = keys[0].unpack();
