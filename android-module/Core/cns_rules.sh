@@ -2,33 +2,28 @@
 # cns-rs 透明代理调度脚本
 #
 # 架构原则：
-#   1. 唯一劫持路径 = eBPF（cgroup/connect4 + connect6）。iptables REDIRECT 与
-#      TPROXY 两条老路径已从客户端代码中整体删除，原因见
-#      crates/cns-client/src/inbound/tproxy.rs 的模块文档（IPv6 无 ip6table_nat、
-#      与 netd 抢 fwmark 死锁、两套实现各写一半）。本脚本因此不再生成任何
-#      nat/mangle 分流规则，只做三件事：探测环境、拉起进程、清理历史残留。
+#   1. 唯一劫持路径 = eBPF（cgroup/connect4 + connect6），**本脚本不写任何
+#      iptables 规则**。iptables REDIRECT 与 TPROXY 两条老路径已从客户端代码
+#      中整体删除，原因见 crates/cns-client/src/inbound/tproxy.rs 的模块文档
+#      （IPv6 无 ip6table_nat、与 netd 抢 fwmark 死锁、两套实现各写一半）。
+#      本脚本只做四件事：探测环境、拉起进程、核对内核挂载、清理自身残留。
 #   2. UDP 全程直连：BPF 只挂 3 个 TCP 钩子，`ctx->type != SOCK_STREAM`
-#      直接 return 1。UDP/53 与 UDP/443 都不进隧道、也不拦截，
-#      不需要也不应该再写 iptables 规则。
-#   3. 服务端端口从 modes/<模式>.json 的 cns_server 提取后灌进 BPF 配置表，
-#      内核侧据此放行自身隧道连接，防自连成环。
-#   4. 所有清理动作幂等：stop 会尽力删除 CNS_NAT / CNS_TP_* / CNS_V6_OUT 等
-#      历史 chain 与 fwmark 策略路由，兼容「从旧版 REDIRECT 升级上来」的设备。
-#   5. 启动前一致性自检 preflight_check()。
+#      直接 return 1。UDP/53 与 UDP/443 都不进隧道、也不拦截。
+#   3. 服务端直连放行由 **cns-client** 完成：启动时把 cns_server 的全部
+#      A/AAAA 记录 + 服务端端口写进 allow_ip_map，内核查表决定放行。
+#      脚本只做「解析出来打一行核对日志」，不生成任何规则。
+#   4. 启动前一致性自检 preflight_check()。
 #
-# 注意：allowApps / allowWifi 两个开关目前只在旧 iptables 实现里存在，eBPF
-# 模式下尚未生效（cgroup/cgroup_sock_addr 拿不到出口网卡，UID 过滤需要额外的
-# BPF 白名单表）。在补齐之前，eBPF 模式会劫持全机 TCP 出站，逃逸口只有
-# GID 3004 与 cns-client 自身 PID。
+# 注意：allowApps / allowWifi 两个开关尚未生效（cgroup_sock_addr 拿不到出口
+# 网卡，UID 过滤需要额外的 BPF 白名单表）。当前逃逸口只有 GID 3004 与
+# cns-client 自身 PID。
 
 export PATH="/system/bin:/system/xbin:/sbin:/data/data/com.termux/files/usr/bin:$PATH"
 
 DIR="${0%/*}"
 cd "$DIR" || exit 1
-# 转成绝对路径：下面 sanitize_table() 用 "$DIR/.sanitize.*" 建临时文件，
-# 若 DIR 是相对路径（`./Core`），cd 之后它会变成 `./Core/Core/.sanitize.*`
-# → 目录不存在，重定向失败，netd 特殊规则清理静默失效。
-# 之前 stop 时刷出的「can't create ./Core/.sanitize.v4.nat」就是这个。
+# 转成绝对路径：脚本后续按 $DIR 读写 client.pid / client.log / state 文件，
+# 若 DIR 是相对路径（`./Core`），cd 之后相对路径会再套一层变成 `./Core/Core/*`。
 DIR=$(pwd)
 
 # ---------- 配置载入 ----------
@@ -59,10 +54,6 @@ json_get() {
     sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1
 }
 
-json_get_bool() {
-    sed -E -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' "$1" 2>/dev/null | head -n 1
-}
-
 # 取数字型字段（JSON 里不带引号的值，如 "gid": 3004）
 json_get_num() {
     sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -n 1
@@ -78,47 +69,6 @@ port_of() {
         ''|*[!0-9]*) _p="" ;;
     esac
     printf '%s' "$_p"
-}
-
-# ---------- 内核能力探测 ----------
-# 只为「清理历史残留」服务：旧版 REDIRECT / TPROXY 在 nat/mangle/filter 三张表里
-# 都留下过 chain，stop 时必须按各表实际可用性逐张清理，否则升级后旧规则会继续生效。
-probe_v6() {
-    HAS_V6_NAT=0; HAS_V6_MANGLE=0; HAS_V6_FILTER=0
-    ip6tables -w -t nat -L    >/dev/null 2>&1 && HAS_V6_NAT=1
-    ip6tables -w -t mangle -L >/dev/null 2>&1 && HAS_V6_MANGLE=1
-    ip6tables -w -L           >/dev/null 2>&1 && HAS_V6_FILTER=1
-}
-
-# ---------- iptables 封装 ----------
-setup_tools() {
-    probe_v6
-    # stop 路径清理工具集：必须包含 ip6tables 以彻底清理历史促退规则与残留 chain
-    TOOLS_CLEAN="iptables"
-    if [ "$HAS_V6_NAT" = "1" ] || [ "$HAS_V6_MANGLE" = "1" ] || [ "$HAS_V6_FILTER" = "1" ]; then
-        TOOLS_CLEAN="iptables ip6tables"
-    fi
-}
-
-HAS_V6_NAT=0; HAS_V6_MANGLE=0; HAS_V6_FILTER=0
-setup_tools
-
-# add <tool> <table> <chain> <rule...>：不存在才加，避免重复堆积
-add() {
-    tool="$1"; shift
-    table="$1"; shift
-    chain="$1"; shift
-    if $tool -w -t "$table" -C "$chain" "$@" >/dev/null 2>&1; then
-        return 0
-    fi
-    $tool -w -t "$table" -A "$chain" "$@" 2>/dev/null
-}
-
-del_all() {
-    tool="$1"; shift
-    table="$1"; shift
-    chain="$1"; shift
-    while $tool -w -t "$table" -D "$chain" "$@" >/dev/null 2>&1; do :; done
 }
 
 # ---------- 从模式配置推导服务端地址与端口 ----------
@@ -163,21 +113,17 @@ resolve_server() {
     esac
     # ---- 服务端地址解析：仅用于启动日志核对，**不是规则来源** ----
     #
-    # v0.3.2 起，「服务端直连放行」由 cns-client 自己在 BPF 里完成：
-    # 启动时它把 cns_server 的**全部** A/AAAA 记录写进 allow_ip_map，
-    # 内核对每个 connect 查表决定是否放行。脚本这边不再生成任何放行规则。
+    # 「服务端直连放行」由 cns-client 自己在 BPF 里完成：启动时它把 cns_server
+    # 的**全部** A/AAAA 记录 + 服务端端口写进 allow_ip_map，内核对每个 connect
+    # 查表决定是否放行。脚本这边不生成任何放行规则。
     #
-    # v0.3.3 收紧：白名单键从「只有 IP」改为「IP + 服务端端口」。同一台 VPS 上的
-    # 其他端口（SSH / 面板 / 别的代理口）不再绕过隧道，免流场景不再泄漏真实 IP。
+    # 白名单键是「IP + 服务端端口」：同一台 VPS 上的其他端口（SSH / 面板 /
+    # 别的代理口）不会绕过隧道，免流场景不泄漏真实 IP。
     #
-    # 历史遗留：旧 iptables 实现靠 SERVER_IPS 逐条生成 `-d <ip> -j RETURN`，
-    # 换成 eBPF 后那套规则全删了，但这个变量还在算 —— 算完即弃，注释却仍写着
-    # 「逐条放行」，读代码的人会误以为它有作用。现在保留解析，但只出现在
-    # start_rules 的核对日志里，并明确标注权威方是客户端。
-    #
-    # 仍然保留的原因：现场排查「隧道连接为什么成环」时，第一件事就是对比
-    # 「脚本看到的解析结果」与「客户端写进 BPF 表的结果」。两边不一致通常意味着
-    # 设备 DNS 与客户端解析路径不同（例如 dnsmasq 劫持 / IPv6 优先），值得一眼看见。
+    # 这个变量算完即弃，只出现在 start_rules 的核对日志里。
+    # 保留的原因：排查「隧道连接为什么成环」时，第一件事就是对比「脚本看到的
+    # 解析结果」与「客户端写进 BPF 表的结果」。两边不一致通常意味着设备 DNS
+    # 与客户端解析路径不同（dnsmasq 劫持 / IPv6 优先），值得一眼看见。
     SERVER_IPS=""
     case "$SERVER_HOST" in
         *[0-9]*.*|*:*:*)
@@ -197,16 +143,10 @@ resolve_server() {
 
 # ---------- 端口一律以模式 JSON 为唯一真源 ----------
 # config.ini 里的 tproxy_port 只在用户显式填写时才作为覆盖项，
-# 避免出现「iptables 抓一个端口、cns-client 听另一个端口」的经典断流。
+# 避免出现「客户端 -t 听一个端口、JSON 写另一个端口」的经典断流。
 derive_ports() {
     _tp=$(port_of "$(json_get "$CONF" tproxy_listen)")
     [ -z "$_tp" ] && _tp="7750"
-
-    _sp=$(json_get "$CONF" socks5_listen)
-    case "$_sp" in
-        *:*) _sp="${_sp##*:}" ;;
-        *)   _sp="" ;;
-    esac
 
     # config.ini 显式覆盖 tproxy 端口时，同步改写传给客户端的 -t，两边永远一致
     case "$TPORT_OVERRIDE" in
@@ -215,16 +155,15 @@ derive_ports() {
     esac
 
     tproxy_port="$_tp"
-    SOCKS_PORT="$_sp"
 }
 
 GID_OWNER="${GID_OWNER:-3004}"
 
 # ---------- 启动期一致性自检（A 项）----------
 # 背景：同一批运行参数有两个副本 —— config.ini 与 modes/<模式>.json。
-#       只改一边不会有任何报错，但会让「iptables 按 A 抓包、客户端按 B 解析原始目的」，
+#       只改一边不会有任何报错，但会让「客户端按 A 监听、脚本按 B 探活」，
 #       表现为全断网且 client.log 里没有 error（最难排查的那类故障）。
-# 本函数在生成任何规则之前把这些值对齐。返回 0 = 可以继续；1 = 必须中止启动。
+# 本函数在拉起客户端之前把这些值对齐。返回 0 = 可以继续；1 = 必须中止启动。
 preflight_check() {
     _bad=0
 
@@ -241,7 +180,7 @@ preflight_check() {
             echo "    但 JSON 里仍是 $_jlp —— 任何不带 -t 的启动方式（手敲命令 / 旧脚本）会听在 $_jlp，届时两边分叉。"
             echo "   → 建议：把 $CONF 的 tproxy_listen 端口同步改成 $tproxy_port"
         else
-            echo "❌ 透明代理端口不一致：规则用 $tproxy_port，$CONF 写的是 $_jlp"
+            echo "❌ 透明代理端口不一致：脚本用 $tproxy_port，$CONF 写的是 $_jlp"
             echo "   → 修法：检查 $CONF 的 tproxy_listen 与脚本的 derive_ports()"
             _bad=1
         fi
@@ -252,7 +191,7 @@ preflight_check() {
     if [ -z "$_jgid" ]; then
         echo "⚠️  $CONF 未声明 gid（客户端靠脚本传入的 -g $GID_OWNER 防回环）"
     elif [ "$_jgid" != "$GID_OWNER" ]; then
-        echo "⚠️  GID 不一致：脚本用 -g $GID_OWNER 启动并在 iptables 里按 $GID_OWNER 放行，"
+        echo "⚠️  GID 不一致：脚本用 -g $GID_OWNER 启动（BPF 程序按此 GID 放行防自连），"
         echo "    但 $CONF 写的是 \"gid\": $_jgid（被 -g 覆盖，不生效）"
         echo "   → 建议：把 $CONF 的 gid 改成 $GID_OWNER，或直接删掉该字段"
     fi
@@ -263,33 +202,16 @@ preflight_check() {
         echo "   → 修法：写成 \"cns_server\": \"你的服务端IP:1254\"（域名也支持）"
         _bad=1
     elif [ "$modeName" = "CX" ]; then
-        echo "ℹ️  电信彩信直连模式 (免自建 VPS) → 放行 TCP $SERVER_PORT（$SERVER_HOST）"
+        echo "ℹ️  电信彩信直连模式 (免自建 VPS) → 直连 TCP $SERVER_PORT（$SERVER_HOST）"
     elif [ "$modeName" = "BD" ]; then
-        echo "ℹ️  联通百度直连模式 (免自建 VPS) → 放行 TCP $SERVER_PORT（$SERVER_HOST）"
+        echo "ℹ️  联通百度直连模式 (免自建 VPS) → 直连 TCP $SERVER_PORT（$SERVER_HOST）"
     else
-        echo "ℹ️  服务端真源: $CONF cns_server=$SERVER_ENDPOINT → 放行 TCP $SERVER_PORT（$SERVER_HOST）"
-    fi
-
-    # ---- 4) 只读核对历史残留 ----
-    # 这一段只读（iptables -S），不增删任何规则；发现旧版 REDIRECT / TPROXY 的
-    # chain 还在就提示一句，start_rules 会调 stop_rules 把它们整表清掉。
-    if command -v iptables >/dev/null 2>&1; then
-        _live_nat=$(iptables -w -t nat -S CNS_NAT 2>/dev/null)
-        if [ -n "$_live_nat" ]; then
-            echo "ℹ️  检测到旧版 REDIRECT 的 nat CNS_NAT 残留（本次启动会整表清理）："
-            echo "$_live_nat" | sed 's/^-A /     /' | head -n 6
-        fi
-        if iptables -w -t mangle -S CNS_TP_OUT >/dev/null 2>&1; then
-            echo "ℹ️  检测到旧版 TPROXY 的 mangle CNS_TP_* 残留，本次启动会一并清理"
-        fi
-        if iptables -w -t filter -S CNS_V6_OUT >/dev/null 2>&1; then
-            echo "ℹ️  检测到旧版 IPv6 促退链 CNS_V6_OUT 残留，本次启动会一并清理"
-        fi
+        echo "ℹ️  服务端真源: $CONF cns_server=$SERVER_ENDPOINT → 直连 TCP $SERVER_PORT（$SERVER_HOST）"
     fi
 
     if [ "$_bad" != "0" ]; then
         echo ""
-        echo "❌ 一致性自检未通过，已中止启动：没有改动任何 iptables 规则，也没有启动 cns-client。"
+        echo "❌ 一致性自检未通过，已中止启动：没有启动 cns-client。"
         echo "   当前网络保持原状；按上面提示改完文件后再执行一次开启即可。"
         return 1
     fi
@@ -314,13 +236,10 @@ start_rules() {
             ;;
     esac
 
-    # A 项：自检必须在「拆旧会话 / 生成新规则」之前。配错时什么都不动，最省事也最安全。
+    # A 项：自检必须在「拆旧会话 / 拉起新进程」之前。配错时什么都不动，最省事也最安全。
     if ! preflight_check; then
         return 1
     fi
-
-    # 确定模式后重新探测并刷新工具列表与 IPv6 支持位
-    setup_tools
 
     stop_rules >/dev/null 2>&1
 
@@ -380,9 +299,9 @@ start_rules() {
     fi
     echo "✓ cns-client 已就绪 (PID: $PID)"
 
-    echo "⚙️ 劫持方式: eBPF（cgroup/connect4 + connect6，内核系统调用层双栈零 iptables）"
-    echo "   放行判据全部在 BPF 程序内：仅服务端自身 IP、回环、链路本地、本进程 PID/GID"
-    echo "   ⚠️  不再按端口放行（旧版按 53/7750 放行会把任意主机的同端口直连出去，已删除）"
+    echo "⚙️ 劫持方式: eBPF（cgroup/connect4 + connect6，内核系统调用层双栈，零 iptables）"
+    echo "   放行判据全部在 BPF 程序内：仅服务端自身 IP+端口、回环、链路本地、本进程 PID/GID"
+    echo "   ⚠️  不按端口放行（按 53/7750 放行会把任意主机的同端口直连出去）"
     # 核对：脚本侧解析结果 vs 客户端写入 BPF 白名单的结果。
     # 权威方是客户端（它把全部 A/AAAA + 服务端端口灌进 allow_ip_map）；
     # 这里打印只为便于对比。
@@ -393,51 +312,23 @@ start_rules() {
         echo "      解析路径不同（dnsmasq 劫持 / IPv6 优先），以 client.log 为准"
     fi
     if [ "$allowWifi" = "1" ]; then
-        echo "   ⚠️  allowWifi=1 在 eBPF 模式下暂不生效（cgroup 层拿不到出口网卡）"
+        echo "   ⚠️  allowWifi=1 暂不生效（cgroup 层拿不到出口网卡）"
     fi
     if [ -n "$allowApps" ]; then
-        echo "   ⚠️  allowApps='$allowApps' 在 eBPF 模式下暂不生效（UID 白名单尚未进 BPF 表）"
+        echo "   ⚠️  allowApps='$allowApps' 暂不生效（UID 白名单尚未进 BPF 表）"
     fi
 
-    # 8. UDP：**不做任何拦截**
+    # UDP：**不做任何处理**
     #
-    # QUIC (UDP/443) 与 DNS (UDP/53) 全部直连。理由：
-    #   * eBPF 模式只劫持 TCP，UDP 本来就进不了隧道，拦掉 UDP/443 并不能「促退」，
-    #     只会让运营商本身封 UDP 的场景多一层报错；
-    #   * 停机卡状态下 UDP 直连不计费，没有拦截的必要；
-    #   * DNS 走 connect(UDP/53) 直连运营商内网，~30ms，比本地中继更快也更稳。
-    #
-    # 曾经的 blockQuic=1 → DROP/REJECT 规则已移除。若某台设备确实需要压掉 QUIC，
-    # 手工加一条 `iptables -I OUTPUT -p udp --dport 443 -j REJECT` 即可。
+    # QUIC (UDP/443) 与 DNS (UDP/53) 全部直连。BPF 程序里 `ctx->type !=
+    # SOCK_STREAM` 直接 return 1，UDP 根本不进钩子的处理分支。
 
-    echo "🌐 IPv6 代理转发: 启用 (eBPF 双栈内核系统调用层原生透明代理，无需促退)"
-
-    # 9. MSS 钳制，避免跨国链路大包分片丢包
-    add iptables mangle POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    echo "🌐 IPv6 代理转发: 启用 (eBPF 双栈内核系统调用层原生透明代理)"
 
     echo "✓ 分流规则已就绪"
     status_check
     echo ""
     run_tests
-}
-
-# 针对 Android netd 破坏表（quota2/-m bpf 导致 -F/-X 失败）的自动修复
-sanitize_table() {
-    _proto="$1" # v4 | v6
-    _tbl="$2"   # 表名
-    case "$_proto" in
-        v4) _s=iptables-save;  _r=iptables-restore  ;;
-        v6) _s=ip6tables-save; _r=ip6tables-restore ;;
-        *) return 0 ;;
-    esac
-    if command -v "$_s" >/dev/null 2>&1 && command -v "$_r" >/dev/null 2>&1; then
-        _tmp="$DIR/.sanitize.$_proto.$_tbl"
-        "$_s" -t "$_tbl" 2>/dev/null | grep -vE 'quota2|-m bpf' > "$_tmp" 2>/dev/null || true
-        if [ -s "$_tmp" ]; then
-            "$_r" < "$_tmp" 2>/dev/null || true
-        fi
-        rm -f "$_tmp"
-    fi
 }
 
 # 彻底清理残留的 CNS eBPF 程序（防异常退出时内核残留导致断网）
@@ -562,53 +453,10 @@ for cgroup_path in cgroups:
 stop_rules() {
     echo "🛑 关闭免流模式并还原网络..."
 
-    # 1. 修复 Android netd 特殊规则干扰
-    sanitize_table v4 nat
-    sanitize_table v4 filter
-    sanitize_table v4 mangle
-    sanitize_table v6 filter
+    # 本脚本不写任何 iptables 规则，所以这里也没有规则要删。
+    # 唯一需要还原的是「进程」与「内核 eBPF 挂载」。
 
-    # 2. 用 $TOOLS_CLEAN 深度清理所有分流规则
-    for tool in $TOOLS_CLEAN; do
-        del_all "$tool" nat OUTPUT -j CNS_NAT
-        $tool -w -t nat -F CNS_NAT 2>/dev/null
-        $tool -w -t nat -X CNS_NAT 2>/dev/null
-
-        del_all "$tool" mangle PREROUTING -j CNS_TP_PRE
-        $tool -w -t mangle -F CNS_TP_PRE 2>/dev/null
-        $tool -w -t mangle -X CNS_TP_PRE 2>/dev/null
-
-        del_all "$tool" mangle OUTPUT -j CNS_TP_OUT
-        $tool -w -t mangle -F CNS_TP_OUT 2>/dev/null
-        $tool -w -t mangle -X CNS_TP_OUT 2>/dev/null
-
-        del_all "$tool" mangle PREROUTING -j CNS_TP
-        $tool -w -t mangle -F CNS_TP 2>/dev/null
-        $tool -w -t mangle -X CNS_TP 2>/dev/null
-
-        # QUIC 拦截形态全量清理
-        del_all "$tool" filter OUTPUT -p udp --dport 443 -j DROP
-        del_all "$tool" filter OUTPUT -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
-        del_all "$tool" filter OUTPUT -p udp --dport 443 -j REJECT
-
-        # IPv6 促退链全量清理
-        del_all "$tool" filter OUTPUT -j CNS_V6_OUT
-        $tool -w -t filter -F CNS_V6_OUT 2>/dev/null || true
-        $tool -w -t filter -X CNS_V6_OUT 2>/dev/null || true
-    done
-
-    # 3. MSS 钳制与路由表清理
-    del_all iptables mangle POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-    if command -v ip >/dev/null 2>&1; then
-        while ip rule del fwmark 0x1/0x1 lookup 100 pref 100 2>/dev/null; do :; done
-        while ip rule del fwmark 0x1/0x1 lookup 100 2>/dev/null; do :; done
-        while ip -6 rule del fwmark 0x1/0x1 lookup 100 pref 100 2>/dev/null; do :; done
-        while ip -6 rule del fwmark 0x1/0x1 lookup 100 2>/dev/null; do :; done
-        ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null
-        ip -6 route del local ::/0 dev lo table 100 2>/dev/null
-    fi
-
-    # 4. 彻底终止客户端进程（pid + 精确进程名双保险）
+    # 1. 彻底终止客户端进程（pid + 精确进程名双保险）
     PID=$(cat client.pid 2>/dev/null)
     if [ -n "$PID" ] && [ -d "/proc/$PID" ]; then
         kill "$PID" 2>/dev/null
@@ -622,10 +470,10 @@ stop_rules() {
     killall -9 cns-client 2>/dev/null || true
     rm -f client.pid
 
-    # 5. 清理残留 eBPF 挂载（防强杀导致内核孤儿挂载拦截断网）
+    # 2. 清理残留 eBPF 挂载（防强杀导致内核孤儿挂载拦截断网）
     clean_ebpf
 
-    echo "✓ 分流规则与后台进程已彻底还原，网络恢复系统直连。"
+    echo "✓ 后台进程与内核钩子已彻底还原，网络恢复系统直连。"
     if [ "$modeName" = "CX" ]; then
         echo "💡 提示：若使用了彩信模式 (CX)，请记得将手机 APN 切换回通用模式 (如 ctnet) 以恢复正常上网。"
     fi
@@ -1027,18 +875,23 @@ run_tests() {
     fi
 
     echo "-------------------------------------"
+    # 只统计**真实故障**。
+    #
+    # `os error 32`(EPIPE) 与 `os error 104`(ECONNRESET) 是对端正常关闭的翻译：
+    # CDN / 大厂服务端回收 keep-alive 连接、App 主动 close 都会产生，
+    # 每次都出现且随后立刻重连成功。把这两个当异常会让「检测」永远报警，
+    # 真正的故障反而被淹没 —— 之前就是 `grep -i error` 把 `os error 104` 算进去了。
     [ -f client.log ] && {
-        LASTERR=$(grep -icE "error|refused|timed out" client.log 2>/dev/null)
-        [ "${LASTERR:-0}" != "0" ] && echo "⚠️  client.log 中有 ${LASTERR} 条异常记录，建议查看"
+        _hard=$(grep -acE "handshake write TIMEOUT|handshake failed|handshake rejected|read idle timeout|connection closed before response header" client.log 2>/dev/null)
+        _pump=$(grep -aE "pump FAILED" client.log 2>/dev/null | grep -avE "os error (32|104)\)" | wc -l)
+        LASTERR=$(( ${_hard:-0} + ${_pump:-0} ))
+        if [ "$LASTERR" != "0" ]; then
+            echo "⚠️  client.log 中有 ${LASTERR} 条真实故障，建议查看"
+        else
+            echo "✓ client.log 无真实故障（对端正常关闭不计）"
+        fi
     }
     echo "🎉 检测完毕。"
-}
-
-# status / test 用：解析模式
-# 劫持方式已固定为 eBPF，这里不再需要从 config.ini 读值；保留函数只为让
-# status/test 两个入口的调用形式保持一致（未来若加回别的实现，改这里即可）。
-resolve_mode_soft() {
-    return 0
 }
 
 # ---------- 残留检查：**不看 pid**，只看内核里还有没有我们的 prog ----------
@@ -1167,9 +1020,9 @@ ebpf_report() {
 case "$1" in
     start)  start_rules ;;
     stop)   stop_rules ;;
-    status) derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; status_check ;;
-    ebpf)   derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; ebpf_report ;;
-    test)   derive_ports 2>/dev/null; resolve_server 2>/dev/null; resolve_mode_soft; run_tests ;;
+    status) derive_ports 2>/dev/null; resolve_server 2>/dev/null; status_check ;;
+    ebpf)   derive_ports 2>/dev/null; resolve_server 2>/dev/null; ebpf_report ;;
+    test)   derive_ports 2>/dev/null; resolve_server 2>/dev/null; run_tests ;;
     residue) ebpf_residue ;;
     restart) stop_rules >/dev/null 2>&1; start_rules ;;
     *)
