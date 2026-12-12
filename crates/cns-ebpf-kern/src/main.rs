@@ -44,7 +44,7 @@
 #![no_builtins]
 
 use aya_ebpf::{
-    bindings::{bpf_redirect, bpf_sock_addr},
+    bindings::bpf_sock_addr,
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_get_smp_processor_id,
         bpf_get_socket_cookie, bpf_ktime_get_ns,
@@ -261,21 +261,26 @@ fn is_v4_mapped(w0: u32, w1: u32, w2: u32) -> bool {
 #[inline(always)]
 fn allow_ip4_hit(ip4: u32, port_net: u16) -> bool {
     let mut k = AllowIpKey::new_v4(ip4, port_net);
-    if ALLOW_IP.get(&k).is_some() {
+    // SAFETY: `ALLOW_IP` 是 LRU hash，`get` 返回借用指针；这里只判空不持有，
+    // 借用在下一次 map 操作前就结束。
+    if unsafe { ALLOW_IP.get(&k) }.is_some() {
         return true;
     }
     k.port = 0;
-    ALLOW_IP.get(&k).is_some()
+    // SAFETY: 同上。
+    unsafe { ALLOW_IP.get(&k) }.is_some()
 }
 
 #[inline(always)]
 fn allow_ip6_hit(w: [u32; 4], port_net: u16) -> bool {
     let mut k = AllowIpKey::new_v6(w, port_net);
-    if ALLOW_IP.get(&k).is_some() {
+    // SAFETY: 同 `allow_ip4_hit`。
+    if unsafe { ALLOW_IP.get(&k) }.is_some() {
         return true;
     }
     k.port = 0;
-    ALLOW_IP.get(&k).is_some()
+    // SAFETY: 同上。
+    unsafe { ALLOW_IP.get(&k) }.is_some()
 }
 
 /// 公共放行判定。`true` = 放行（不改写）。
@@ -744,7 +749,11 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
     // 7. 塞回本机：127/8 是本机地址，redirect 到 lo 后由协议栈本地投递
     //
     // SAFETY: `ctx` 有效；`lo_ifindex` 已校验非 0；helper 无副作用。
-    unsafe { bpf_redirect(lo_ifindex, REDIRECT_FLAGS) as i32 }
+    //
+    // 【路径必须是 `aya_ebpf::bindings::bpf_redirect`】
+    // 它不是 `helpers` 里的封装（那里只有 probe_read 系列与 pid/gid），
+    // 而是架构相关 bindings 里生成的裸 helper。
+    unsafe { aya_ebpf::bindings::bpf_redirect(lo_ifindex, REDIRECT_FLAGS) as i32 }
 }
 
 // ============================================================================
