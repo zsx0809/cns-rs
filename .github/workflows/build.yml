@@ -69,7 +69,12 @@ jobs:
         run: |
           set -euo pipefail
           cd crates/cns-ebpf-kern
-          RUSTC_BOOTSTRAP=1 cargo build --release --target bpfel-unknown-none
+          # 【必须带 -Z build-std=core】
+          #
+          # `bpfel-unknown-none` 是裸目标，rustup 不提供预编译的 core —— 必须
+          # 从源码编。RUSTC_BOOTSTRAP=1 只解锁 -Z 选项，**不会**自动启用
+          # build-std，少了这一项就报 `can't find crate for 'core'`。
+          RUSTC_BOOTSTRAP=1 cargo build --release --target bpfel-unknown-none -Z build-std=core
           mkdir -p ../cns-ebpf/prebuilt
           cp target/bpfel-unknown-none/release/cns-ebpf-kern ../cns-ebpf/prebuilt/cns_ebpf_kern.o
           ls -l ../cns-ebpf/prebuilt/

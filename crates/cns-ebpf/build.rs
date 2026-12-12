@@ -88,8 +88,21 @@ fn main() {
 /// 调 cargo 把内核 crate 编到 `bpfel-unknown-none`。
 fn build_kernel(kern: &Path, dst: &Path) {
     let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    cmd.current_dir(kern)
-        .args(["build", "--release", "--target", "bpfel-unknown-none"]);
+    cmd.current_dir(kern).args([
+        "build",
+        "--release",
+        "--target",
+        "bpfel-unknown-none",
+        // 【必须显式带 -Z build-std=core】
+        //
+        // `bpfel-unknown-none` 是裸目标，rustup 不提供预编译的 core，必须从
+        // 源码编。`RUSTC_BOOTSTRAP=1` 只解锁 `-Z` 选项，**不会**自动启用
+        // build-std —— 少了这一项就报 `can't find crate for 'core'`，
+        // 而错误信息只会说「the target may not be installed」，完全指不到
+        // 真正原因。
+        "-Z",
+        "build-std=core",
+    ]);
 
     // `-Z build-std=core` 需要 nightly 通道；用 RUSTC_BOOTSTRAP 在 stable 上解锁。
     cmd.env("RUSTC_BOOTSTRAP", "1");
