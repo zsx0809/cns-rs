@@ -103,16 +103,20 @@ struct CgroupHandle {
 /// **必须长期持有**：BPF 程序在 attach 后仍然查 map，提前 drop 会让内核里的
 /// 程序读到已释放的 map，行为不可预测（通常是查表恒 miss，表现为「劫持失效」）。
 pub struct EbpfManager {
-    bpf: Ebpf,
+    /// 加载好的 eBPF 对象。
+    ///
+    /// # 为什么套 `Mutex`
+    ///
+    /// 所有公开方法都收 `&self`（调用方是 `Arc<EbpfManager>`，tproxy 会话与
+    /// 心跳任务并发使用）。而 aya 的 `map_mut()` / `program_mut()` 要
+    /// `&mut Ebpf`。
+    ///
+    /// 试过 dup map fd 绕开 `&mut`，但 `aya::maps::Map` 是枚举、`MapData::fd`
+    /// 是 `pub(crate)` —— 拿不到稳定 fd。`Mutex` 是唯一干净的路。
+    ///
+    /// 锁竞争不是问题：心跳 1 秒一次，查询只在建连时一次。
+    bpf: std::sync::Mutex<Ebpf>,
     cgroup: Vec<CgroupHandle>,
-    /// 各 map 的 fd 快照（dup 出来的）。
-    ///
-    /// # 为什么要单独存一份
-    ///
-    /// `heartbeat()` 收 `&self`（调用方是 `Arc<EbpfManager>`），而
-    /// `Ebpf::map_mut()` 要 `&mut Ebpf`。dup 一份 fd 就能在不碰 `&mut` 的
-    /// 情况下直接发 `BPF_MAP_UPDATE_ELEM` syscall。
-    map_fds: std::collections::HashMap<&'static str, RawFd>,
     /// TC 是否已挂载（用于 Drop 时决定是否摘 clsact）
     tc_attached: bool,
 }
@@ -290,58 +294,9 @@ impl EbpfManager {
         // ---- 8. 落盘挂载状态 ----
         Self::write_state(&cgroup_handles);
 
-        // ---- 9. dup 各 map fd（供心跳等 `&self` 路径直接发 syscall）----
-        //
-        // # 为什么需要 dup
-        //
-        // `heartbeat()` / `lookup_*` 都收 `&self`（调用方是 `Arc<EbpfManager>`），
-        // 而 `Ebpf::map_mut()` 要 `&mut Ebpf`。dup 一份 fd 就能在不碰 `&mut`
-        // 的情况下直接发 `BPF_MAP_*` syscall。
-        //
-        // # 为什么先 try_from 再取 fd
-        //
-        // `aya::maps::Map` 是个枚举，本身没有 `fd()` 方法 —— 只有具体类型
-        // （`Array` / `HashMap` …）通过内部 `MapFd` 暴露 fd。所以先转成
-        // 具体类型拿 fd，再 drop 包装（fd 已 dup，包装 drop 不影响）。
-        let mut map_fds = std::collections::HashMap::new();
-
-        // `Map` 是枚举，只有具体类型才暴露 `fd()`。按实际类型逐个转换 ——
-        // 类型参数不影响底层 fd，但 `try_from` 会校验 map 类型是否匹配。
-        macro_rules! grab_fd {
-            ($name:expr, $ty:ty) => {{
-                let Some(map) = bpf.map_mut($name) else {
-                    continue;
-                };
-                match <$ty>::try_from(map) {
-                    Ok(m) => {
-                        // SAFETY: `m.fd()` 返回有效 `MapFd`；dup 返回新 fd 或 -1。
-                        let new_fd = unsafe { libc::dup(m.fd().as_fd().as_raw_fd()) };
-                        if new_fd >= 0 {
-                            map_fds.insert($name, new_fd);
-                        }
-                    }
-                    Err(e) => debug!("{}: 取 fd 失败（类型不符）：{e}", $name),
-                }
-            }};
-        }
-
-        // 心跳与配置是 Array
-        grab_fd!(MAP_HEARTBEAT, aya::maps::Array<&mut aya::maps::Map, u64>);
-        grab_fd!(MAP_CONFIG, aya::maps::Array<&mut aya::maps::Map, u32>);
-        // 两张查找表是 HashMap（内核侧是 LRU，用户态按普通 hash 读）
-        grab_fd!(
-            MAP_UDP_TARGET,
-            aya::maps::HashMap<&mut aya::maps::Map, u32, OrigDst>
-        );
-        grab_fd!(
-            MAP_TUPLE_DST,
-            aya::maps::HashMap<&mut aya::maps::Map, ClientTuple, OrigDst>
-        );
-
         Ok(Self {
-            bpf,
+            bpf: std::sync::Mutex::new(bpf),
             cgroup: cgroup_handles,
-            map_fds,
             tc_attached,
         })
     }
@@ -653,13 +608,6 @@ impl EbpfManager {
     ///
     /// 建议 1~2 秒调一次；超过 [`cns_ebpf_common::HEARTBEAT_DEAD_NS`]（10 秒）
     /// 未刷新即视为死亡。
-    ///
-    /// # 为什么签名是 `&self` 而不是 `&mut self`
-    ///
-    /// 调用方用 `Arc<EbpfManager>` 共享（tproxy 会话、心跳任务都要用）。
-    /// `aya::maps::Array::set` 本身只需要 `&self`（走 syscall，不碰 Rust 侧
-    /// 可变状态），这里把 map 句柄缓存在 `Mutex` 里即可 —— 比要求整个
-    /// `EbpfManager` 可变更干净，也不影响并发查询。
     pub fn heartbeat(&self) -> Result<(), EbpfError> {
         // SAFETY: 语义等价于 clock_gettime(CLOCK_MONOTONIC)。
         let now = unsafe {
@@ -670,48 +618,17 @@ impl EbpfManager {
             (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
         };
 
-        let fd = *self
-            .map_fds
-            .get(MAP_HEARTBEAT)
+        let mut guard = self
+            .bpf
+            .lock()
+            .map_err(|_| EbpfError::Load("eBPF 对象锁中毒".to_string()))?;
+        let map = guard
+            .map_mut(MAP_HEARTBEAT)
             .ok_or_else(|| EbpfError::Elf(format!("map {MAP_HEARTBEAT}")))?;
-        Self::array_set_u64(fd, 0, now)
-    }
-
-    /// 直接对 map fd 写一个 u64（`Array<u64>` 的单元素写入）。
-    ///
-    /// 不经过 aya 的 `Array` 包装，避免为了心跳再借一次 `&mut Ebpf`。
-    fn array_set_u64(map_fd: RawFd, index: u32, value: u64) -> Result<(), EbpfError> {
-        #[repr(C)]
-        struct AttrMapOp {
-            map_fd: u32,
-            pad0: u32,
-            key: u64,
-            value_or_next_key: u64,
-            flags: u64,
-        }
-
-        let key = index;
-        let attr = AttrMapOp {
-            map_fd: map_fd as u32,
-            pad0: 0,
-            key: &key as *const u32 as u64,
-            value_or_next_key: &value as *const u64 as u64,
-            flags: 0, // BPF_ANY
-        };
-
-        // SAFETY: `attr` 布局与内核 `bpf_attr` 的 `BPF_MAP_UPDATE_ELEM` 分支一致；
-        // `key`/`value` 都是有效栈变量，调用期间存活。
-        let ret = unsafe {
-            libc::syscall(
-                sys::SYS_BPF,
-                sys::BPF_MAP_UPDATE_ELEM,
-                &attr as *const AttrMapOp as *const libc::c_void,
-                std::mem::size_of::<AttrMapOp>(),
-            )
-        };
-        if ret != 0 {
-            return Err(EbpfError::Io(io::Error::last_os_error()));
-        }
+        let mut arr: aya::maps::Array<_, u64> = aya::maps::Array::try_from(map)
+            .map_err(|e| EbpfError::Load(format!("{MAP_HEARTBEAT} 类型不符：{e}")))?;
+        arr.set(0, &now, 0)
+            .map_err(|e| EbpfError::Load(format!("写心跳：{e}")))?;
         Ok(())
     }
 
@@ -720,7 +637,7 @@ impl EbpfManager {
     /// 这是入站链路上唯一的目标来源。没有它就无法知道 App 想连哪里 —— 因为
     /// 内核已经把 `connect()` 的目标换成了 `127.0.0.1:proxy_port`。
     ///
-    /// 查到即删（同 `lookup_udp_target`，走裸 syscall 避开 `&mut` 借用）。
+    /// 查到即删：tuple 表是 LRU，留着只会挤掉新条目。
     pub fn lookup_orig_dst(&self, peer_addr: std::net::SocketAddr) -> io::Result<OrigDst> {
         let key = match peer_addr {
             std::net::SocketAddr::V4(v4) => ClientTuple::new_v4(
@@ -732,19 +649,24 @@ impl EbpfManager {
             }
         };
 
-        let fd = *self
-            .map_fds
-            .get(MAP_TUPLE_DST)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("map {MAP_TUPLE_DST}")))?;
+        let mut guard = self
+            .bpf
+            .lock()
+            .map_err(|_| io::Error::other("eBPF 对象锁中毒"))?;
+        let map = guard.map_mut(MAP_TUPLE_DST).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("map {MAP_TUPLE_DST}"))
+        })?;
+        let mut map: aya::maps::HashMap<_, ClientTuple, OrigDst> =
+            aya::maps::HashMap::try_from(map)
+                .map_err(|e| io::Error::other(format!("{MAP_TUPLE_DST} 类型不符：{e}")))?;
 
-        let mut val = OrigDst::default();
-        sys::map_lookup(fd, &key, &mut val).map_err(|e| {
+        let val = map.get(&key, 0).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("tuple_dst 查不到 {peer_addr}: {e}"),
             )
         })?;
-        let _ = sys::map_delete(fd, &key);
+        let _ = map.remove(&key);
         Ok(val)
     }
 
@@ -753,28 +675,25 @@ impl EbpfManager {
     /// 用户态 relay 收到发往 `127.a.b.c:UDP_PORT` 的包后，从 `IP_PKTINFO`
     /// 取出真实目的地址，解出 slot，调这里查原始目标。
     ///
-    /// # 为什么用裸 syscall 而不是 aya 的 `LruHashMap::remove`
-    ///
-    /// `remove` 要 `&mut map`，而 `self.bpf` 只能借出 `&`（调用方是
-    /// `Arc<EbpfManager>`，多个会话并发查）。这里走 `BPF_MAP_LOOKUP_ELEM`
-    /// + `BPF_MAP_DELETE_ELEM`，两次 syscall 都不碰 Rust 侧状态。
-    ///
-    /// 「查到即删」的语义保留：relay 是单线程消费的，同一条 slot 不会被
-    /// 并发查第二次。
+    /// 查到即删（同 `lookup_orig_dst`）。
     pub fn lookup_udp_target(&self, slot: u32) -> io::Result<OrigDst> {
-        let fd = *self
-            .map_fds
-            .get(MAP_UDP_TARGET)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("map {MAP_UDP_TARGET}")))?;
+        let mut guard = self
+            .bpf
+            .lock()
+            .map_err(|_| io::Error::other("eBPF 对象锁中毒"))?;
+        let map = guard.map_mut(MAP_UDP_TARGET).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("map {MAP_UDP_TARGET}"))
+        })?;
+        let mut map: aya::maps::HashMap<_, u32, OrigDst> = aya::maps::HashMap::try_from(map)
+            .map_err(|e| io::Error::other(format!("{MAP_UDP_TARGET} 类型不符：{e}")))?;
 
-        let mut val = OrigDst::default();
-        sys::map_lookup(fd, &slot, &mut val).map_err(|e| {
+        let val = map.get(&slot, 0).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("udp_target 查不到 slot {slot:#x}: {e}"),
             )
         })?;
-        let _ = sys::map_delete(fd, &slot);
+        let _ = map.remove(&slot);
         Ok(val)
     }
 
@@ -819,15 +738,7 @@ impl Drop for EbpfManager {
             self.tc_attached = false;
         }
 
-        // 3. 关闭 dup 出的 map fd
-        for (name, fd) in &self.map_fds {
-            // SAFETY: fd 由 dup 得到，由我们负责关闭。
-            unsafe { libc::close(*fd) };
-            let _ = name;
-        }
-        self.map_fds.clear();
-
-        // 4. 清理状态文件
+        // 3. 清理状态文件
         let _ = std::fs::remove_file(Self::state_file_path());
 
         info!("eBPF 已全部解挂");
