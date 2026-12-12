@@ -17,7 +17,18 @@ android-module/Core/cns-client
 
 
 # 本地构建配置：镜像源/链接器因人而异，不入库
-.cargo/
+#
+# 【例外：config.toml 必须入库】
+# 它里面的 `[target.bpfel-unknown-none] runner = "bpf-linker"` 是编内核程序的
+# 必要配置 —— 不入库的话 CI 上 `build.rs` 调 cargo 编 BPF 会报
+# 「unknown target / 找不到链接器」，而且错误信息完全指不到这里。
+.cargo/*
+!.cargo/config.toml
+
+# eBPF 内核程序产物：由 build.rs 现场编译或 CI 预置，不入库
+crates/cns-ebpf/prebuilt/*.o
+crates/cns-ebpf-kern/target/
+
 
 # 产物：dist/ 一律不入库。
 #

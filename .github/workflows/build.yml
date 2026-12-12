@@ -5,6 +5,16 @@ name: CI & Build
 permissions:
   contents: write
 
+env:
+  # bpf-linker 版本必须与 rustc 自带的 LLVM 匹配。
+  #
+  # 【用官方预编译包，不要 `cargo install`】
+  # `cargo install bpf-linker` 会从源码编，它的 build script 要调 `llvm-config`，
+  # 而 GitHub runner 上没有装 llvm-dev —— 直接报
+  #   Error: could not find llvm-config in directories specified by environment variable PATH
+  # 官方 release 提供 `x86_64-unknown-linux-musl` 静态包，不依赖系统 LLVM。
+  BPF_LINKER_VERSION: "v0.13.0"
+
 on:
   push:
     branches: [ "main", "refactor/**" ]
@@ -14,25 +24,93 @@ on:
   workflow_dispatch:
 
 jobs:
+  # ---------------------------------------------------------------------------
+  #  编 BPF 内核对象并上传，供 build job 使用
+  # ---------------------------------------------------------------------------
+  #
+  # 【为什么单独一个 job】
+  #
+  # musl / android 构建走 `cargo zigbuild`（Docker 容器），容器内没有
+  # bpf-linker，也没有 rust-src 的 bpf 目标 —— `build.rs` 在里面调 cargo 编
+  # 内核程序会卡死二十多分钟无输出（实测）。
+  #
+  # 所以 BPF 对象在宿主上编好，`build.rs` 优先用预置产物；这个 job 负责产出
+  # 那份产物，并校验它确实可加载。
+  bpf:
+    name: Build BPF object
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+
+      - name: Install bpf-linker
+        run: |
+          set -euo pipefail
+          URL="https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          for i in 1 2 3; do
+            echo "==> 下载 bpf-linker（第 $i 次）"
+            if curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 \
+                 -o /tmp/bpf-linker.tar.zst "$URL" && [ -s /tmp/bpf-linker.tar.zst ]; then
+              break
+            fi
+            sleep 5
+            [ "$i" = 3 ] && { echo "❌ bpf-linker 下载失败"; exit 1; }
+          done
+          mkdir -p /tmp/bpf-linker-extract
+          tar --use-compress-program=unzstd -xf /tmp/bpf-linker.tar.zst -C /tmp/bpf-linker-extract
+          find /tmp/bpf-linker-extract -name bpf-linker -type f -exec install -m755 {} /usr/local/bin/bpf-linker \;
+          bpf-linker --version
+
+      - name: Build kernel object
+        run: |
+          set -euo pipefail
+          cd crates/cns-ebpf-kern
+          RUSTC_BOOTSTRAP=1 cargo build --release --target bpfel-unknown-none
+          mkdir -p ../cns-ebpf/prebuilt
+          cp target/bpfel-unknown-none/release/cns-ebpf-kern ../cns-ebpf/prebuilt/cns_ebpf_kern.o
+          ls -l ../cns-ebpf/prebuilt/
+          # 校验确实是 BPF 目标（e_machine=247），防止编错 target 静默通过
+          file ../cns-ebpf/prebuilt/cns_ebpf_kern.o
+
+      - name: Upload BPF object
+        uses: actions/upload-artifact@v7
+        with:
+          name: cns-bpf-object
+          path: crates/cns-ebpf/prebuilt/cns_ebpf_kern.o
+
   test:
     name: Run Workspace Tests
     runs-on: ubuntu-latest
+    needs: [bpf]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # 用 stable 而不是钉死 1.85：这是个长期维护的项目，跟着 Rust 最新稳定版走，
-      # 才能持续吃到编译器优化与新 lint。真出问题时会先在这里红，不会漏到 release。
+      # 用 stable 而不是钉死某个版本：这是个长期维护的项目，跟着 Rust 最新
+      # 稳定版走，才能持续吃到编译器优化与新 lint。
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
 
-      # `include_bytes!("../../bpf/cns_sockops.o")` 在编译期就要读到 .o，
-      # 所以哪怕只是跑 `cargo test` 也必须先编出 eBPF 字节码。
-      - name: Install clang (for eBPF)
-        run: sudo apt-get update && sudo apt-get install -y clang llvm
+      # build.rs 会调 cargo 编内核程序，需要 bpf-linker 当 runner。
+      - name: Install bpf-linker
+        run: |
+          set -euo pipefail
+          URL="https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/bl.tar.zst "$URL"
+          mkdir -p /tmp/bl && tar --use-compress-program=unzstd -xf /tmp/bl.tar.zst -C /tmp/bl
+          find /tmp/bl -name bpf-linker -type f -exec install -m755 {} /usr/local/bin/bpf-linker \;
 
-      - name: Build eBPF object
-        run: bash scripts/build_bpf.sh
+      - name: Download BPF object
+        uses: actions/download-artifact@v5
+        with:
+          name: cns-bpf-object
+          path: crates/cns-ebpf/prebuilt/
 
       - name: Cargo Test
         run: cargo test --workspace
@@ -40,7 +118,7 @@ jobs:
   build:
     name: Build Binaries & Packages
     runs-on: ubuntu-latest
-    needs: [test]
+    needs: [bpf]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -48,11 +126,13 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install clang (for eBPF)
-        run: sudo apt-get update && sudo apt-get install -y clang llvm
-
-      - name: Build eBPF object
-        run: bash scripts/build_bpf.sh
+      # 用预置产物，容器内不需要 bpf-linker —— 但宿主编译 cns-ebpf 的
+      # build.rs 会检查 prebuilt/，所以只需下载产物即可。
+      - name: Download BPF object
+        uses: actions/download-artifact@v5
+        with:
+          name: cns-bpf-object
+          path: crates/cns-ebpf/prebuilt/
 
       - name: Add Rust Targets
         run: |

@@ -1,0 +1,37 @@
+[package]
+# 【不能继承 workspace.package】本 crate 在 workspace 的 `exclude` 里，
+# 被 exclude 的成员找不到 workspace root，`version.workspace = true` 会报
+#   failed to find a workspace root
+# 所以字段全部写死，改的时候与根 Cargo.toml 手动对齐。
+name = "cns-ebpf-kern"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+description = "cns-rs · eBPF 内核程序（aya-ebpf，编到 bpfel-unknown-none）"
+
+[dependencies]
+aya-ebpf = "0.3"
+cns-ebpf-common = { path = "../cns-ebpf-common" }
+
+# 【必须 bin crate，不能 lib】
+#
+# 实测过三种形态，只有 bin 对：
+#   · `crate-type = ["staticlib"]` → 产出 .a，不是可加载对象
+#   · `cargo rustc -- --emit=obj`  → 产出 .o，但 aya 报 `error parsing ELF data`
+#   · bin crate + `.cargo/config.toml` 里 `[target.bpfel-unknown-none] runner`
+#     → 正确形态，产物 section 是 `cgroup/connect4` + `maps`
+#
+# bin crate 要求有 `src/main.rs`，且只能写 `#![no_std] #![no_main]` +
+# `#[panic_handler]`，不能有常规 `main` 函数。
+
+[profile.release]
+# 【`lto = true` 是必须的】
+#
+# 不开 LTO 时 LLVM 会保留跨函数的调用，而 aya 的加载器不支持
+# `BPF_PSEUDO_CALL` 的子程序地址回填。踩过：verifier 报
+# `jump out of range from insn 8 to 717`，报错位置完全误导。
+lto = true
+opt-level = 3
+debug = false
+panic = "abort"

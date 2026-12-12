@@ -63,10 +63,16 @@ pub fn get_original_dst_with_ebpf(
     };
 
     let peer = stream.peer_addr()?;
-    let addr = mgr.lookup_orig_dst(peer).map_err(|e| {
+    let dst = mgr.lookup_orig_dst(peer).map_err(|e| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("eBPF map lookup failed for peer {peer}: {e}"),
+        )
+    })?;
+    let addr = crate::ebpf::orig_dst_to_socket_addr(&dst).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("eBPF map returned malformed OrigDst for peer {peer}: {e}"),
         )
     })?;
 

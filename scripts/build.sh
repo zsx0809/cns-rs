@@ -228,11 +228,11 @@ if [ "$BUILD_SERVER" = "1" ]; then
 fi
 
 if [ "$BUILD_CLIENT" = "1" ]; then
-    # 客户端二进制里用 include_bytes! 内嵌了 eBPF 字节码，所以必须先编 .o。
-    # `.o` 不入库（.gitignore 里挡掉），唯一真源是 bpf/cns_sockops.c —— 这样
-    # 「改了 .c 忘了重编 .o」这个坑在结构上就不存在了。
-    log "编译 eBPF 字节码 (cns_sockops.c -> cns_sockops.o)"
-    bash "$ROOT/scripts/build_bpf.sh"
+    # 客户端二进制里用 include_bytes! 内嵌了 eBPF 字节码。
+    #
+    # eBPF 内核程序现在是 Rust（aya-ebpf），由 `crates/cns-ebpf/build.rs` 在
+    # 构建期编出来，不需要单独的预编译步骤 —— 但前提是本机有 bpf-linker。
+    # 没有的话 build.rs 会直接 panic 并给出安装提示，这里不必重复检查。
     build_android
 fi
 

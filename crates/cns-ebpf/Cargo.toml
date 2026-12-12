@@ -1,0 +1,21 @@
+[package]
+name = "cns-ebpf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "cns-rs · eBPF 加载器（aya）：cgroup TCP 钩子 + TC UDP 钩子"
+
+[dependencies]
+cns-ebpf-common = { workspace = true }
+aya = { workspace = true }
+libc = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+# 构建期要用 cargo 命令编内核程序，不需要额外 crate：
+# 纯 std::process::Command 就够，引 aya-build 反而多一层间接。

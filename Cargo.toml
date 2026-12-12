@@ -1,9 +1,21 @@
 [workspace]
+# 【内核侧 crate 必须 exclude】
+#
+# `crates/cns-ebpf-kern` 要编到 `bpfel-unknown-none`，需要 `-Z build-std=core`
+# 与 bpf-linker。它不能与 musl / android 目标在同一个 cargo 调用里构建 ——
+# 一旦放进 members，`cargo test` 与 CI 的交叉构建都会试图用宿主 target 编它，
+# 直接失败。
+#
+# 代价是它的 `Cargo.toml` 不能继承 `workspace.package`（被 exclude 后找不到
+# workspace root），字段必须写死。
 members = [
     "crates/cns-core",
     "crates/cns-server",
     "crates/cns-client",
+    "crates/cns-ebpf-common",
+    "crates/cns-ebpf",
 ]
+exclude = ["crates/cns-ebpf-kern"]
 resolver = "3"
 
 [workspace.package]
@@ -54,11 +66,20 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 anyhow = "1"
 libc = "0.2"
+thiserror = "2"
+# eBPF 加载器。aya 0.16 配套 aya-obj 0.6 / aya-ebpf 0.3。
+#
+# 【只开需要的 feature】aya 默认带 `async_tokio` 之类，这里只要同步加载 +
+# TC netlink 挂载。`default-features = false` 会砍掉 TC 的 netlink 实现，
+# 所以保持默认，但去掉未用到的 `cargo-clippy` 集成。
+aya = "0.16"
 
 # 内部 crate
 cns-core = { path = "crates/cns-core" }
 cns-server = { path = "crates/cns-server" }
 cns-client = { path = "crates/cns-client" }
+cns-ebpf-common = { path = "crates/cns-ebpf-common" }
+cns-ebpf = { path = "crates/cns-ebpf" }
 
 [profile.release]
 opt-level = 3

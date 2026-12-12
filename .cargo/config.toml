@@ -1,0 +1,21 @@
+# ==============================================================================
+#  cns-rs · cargo 目标配置
+# ==============================================================================
+#
+# 【为什么放在仓库根】
+#
+# `cargo` 只从**当前工作目录向上的第一个 `.cargo/config.toml`** 读配置。
+# `crates/cns-ebpf/build.rs` 用 `current_dir(kern)` 调 cargo，它会从
+# `crates/cns-ebpf-kern/` 向上找到仓库根这份。
+#
+# 【runner 的作用】
+#
+# `-target bpfel-unknown-none` 的链接器不是 ld，而是 bpf-linker：
+# 它把 LLVM 生成的 BPF ELF 做一遍 reloc 处理，产出内核能直接加载的对象。
+# 没有 runner，cargo 会尝试用宿主 ld 链接，报一堆不认识的 target。
+#
+# 安装：从 https://github.com/aya-rs/bpf-linker/releases 下预编译静态包，
+# 不要 `cargo install bpf-linker` —— 它的 build script 要调 `llvm-config`，
+# 而大多数环境没装 llvm-dev。
+[target.bpfel-unknown-none]
+runner = "bpf-linker"

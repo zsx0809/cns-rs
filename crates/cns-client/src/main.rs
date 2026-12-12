@@ -287,9 +287,24 @@ async fn main() -> anyhow::Result<()> {
         let (srv_ips, srv_port) =
             resolve_server_endpoint(&config.cns_server).map_err(|e| anyhow::anyhow!(e))?;
         let my_pid = std::process::id();
-        match EbpfManager::load_and_attach(&cgroup_dir, p, g, &srv_ips, srv_port, my_pid) {
+        // UDP 接管：TC 把出站 UDP 改写到本地中继。中继端口与 TCP 分开
+        // （UDP/TCP 是不同 5 元组空间，分开只为日志更好排查）。
+        let udp_relay_port = p.wrapping_add(1);
+        match EbpfManager::load_and_attach(
+            &cgroup_dir,
+            p,
+            udp_relay_port,
+            g,
+            &srv_ips,
+            srv_port,
+            my_pid,
+            config.enable_udp_tunnel,
+        ) {
             Ok(mgr) => {
-                info!("eBPF mode initialized successfully on {cgroup_dir:?}");
+                info!(
+                    "eBPF mode initialized on {cgroup_dir:?} (udp_hijack={})",
+                    mgr.udp_hijack_active()
+                );
                 Arc::new(mgr)
             }
             Err(e) => {
@@ -297,6 +312,27 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
+
+    // ---- 3b. TC 心跳 ----
+    //
+    // TC 过滤器不随进程退出自动解绑，所以必须周期写心跳；超过 10 秒没心跳
+    // TC 程序就 fail-open（UDP 退回直连）。
+    //
+    // 【心跳任务失败不致命】写心跳失败只意味着 UDP 会退回直连，TCP 不受影响。
+    if ebpf_mgr.udp_hijack_active() {
+        let hb_mgr = Arc::clone(&ebpf_mgr);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if let Err(e) = hb_mgr.heartbeat() {
+                    warn!("eBPF 心跳写入失败：{e}（UDP 将在 10 秒后退回直连）");
+                    break;
+                }
+            }
+        });
+    }
 
     // ---- 4. 启动各 inbound ----
     if let Some(listener) = socks5_listener {

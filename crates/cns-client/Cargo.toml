@@ -10,6 +10,9 @@ description = "CuteBi Network Suite client: transparent proxy + SOCKS5 + DNS rel
 
 [dependencies]
 cns-core = { workspace = true }
+# eBPF 加载器：cgroup TCP 钩子 + TC UDP 钩子
+cns-ebpf = { workspace = true }
+cns-ebpf-common = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 bytes = { workspace = true }
