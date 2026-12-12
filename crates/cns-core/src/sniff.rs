@@ -304,8 +304,20 @@ pub const PEEK_LIMIT: usize = 5 + 16384;
 /// 直接按 `PEEK_LIMIT` 开 16 KiB 等于每条连接白占 16 KiB。
 const PROBE_SIZE: usize = 512;
 
-/// 首包读取的超时（超时后按已读内容继续决策，杜绝半开连接挂起）
-pub const PEEK_TIMEOUT: Duration = Duration::from_secs(2);
+/// 首包读取的总超时。
+///
+/// 正常路径下这个值**永远不生效**：App 连上后立刻 write，第一次 `read` 就返回
+/// 完整首包（ClientHello 约 200~1500 字节、HTTP 头同理，都在一个 MSS 附近），
+/// 循环一次即退出，嗅探开销是 0。
+///
+/// 它只兜「App 发了半截就停住」这一种罕见情况：连接已建立、数据只到一部分、
+/// 剩下永远不来。旧值 2 秒意味着这类连接每条白等 2 秒 —— 而等 2 秒和等 200ms
+/// 的结果一样（都拿不到 Host），纯属给网络加税。
+///
+/// 不能设 0：`deadline` 会立即过期，第一次 `timeout_at` 直接超时并返回空 buf，
+/// 嗅探等于被关掉，所有连接退化成 IP 直连。200ms 覆盖跨 RTT 的分段重传，
+/// 又不至于在死连接上拖时间。
+pub const PEEK_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 首块字节的协议判定结果。
 ///
@@ -680,5 +692,54 @@ mod tests {
         let mut cursor: &[u8] = b"";
         let buf = read_peek_bounded(&mut cursor, PEEK_LIMIT, PEEK_TIMEOUT).await.unwrap();
         assert!(buf.is_empty());
+    }
+
+    /// 半截首包：对端发了 HTTP 方法前缀就停住，剩下的永远不来。
+    ///
+    /// 这是 PEEK_TIMEOUT 唯一真正生效的场景。断言两件事：
+    /// 1. 会退出（不会挂到天荒地老）；
+    /// 2. 退出时刻由 PEEK_TIMEOUT 决定，且已读字节原样带出供降级决策。
+    ///
+    /// 旧值 2 秒意味着这类连接每条白等 2 秒，而等 2 秒和等 200ms 都拿不到 Host。
+    #[tokio::test]
+    async fn peek_gives_up_on_stalled_partial_header() {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        // 只发 "GET"（仍是方法名真前缀 → Undecided → 必须等超时）
+        server.write_all(b"GET").await.unwrap();
+
+        let started = std::time::Instant::now();
+        let buf = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_peek_bounded(&mut client, PEEK_LIMIT, PEEK_TIMEOUT),
+        )
+        .await
+        .expect("必须由 PEEK_TIMEOUT 退出，不能无限挂起")
+        .unwrap();
+        let took = started.elapsed();
+
+        assert_eq!(buf, b"GET", "已读字节必须原样带出");
+        // 定时器精度有毫秒级抖动，给 20ms 容差
+        assert!(
+            took >= PEEK_TIMEOUT - Duration::from_millis(20),
+            "不该早于超时退出: {took:?}"
+        );
+        assert!(took < Duration::from_secs(1), "超时值必须真的生效，实际 {took:?}");
+        assert_eq!(Sniffer::sniff(&buf), SniffResult::Unknown);
+    }
+
+    /// 正常路径必须是零等待：完整首包一次到齐时，绝不能因为超时逻辑引入延迟。
+    #[tokio::test]
+    async fn peek_has_no_added_latency_on_complete_first_packet() {
+        let hello = build_client_hello(Some(b"example.com"), 0);
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        server.write_all(&hello).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let buf = read_peek_bounded(&mut client, PEEK_LIMIT, PEEK_TIMEOUT).await.unwrap();
+        let took = started.elapsed();
+
+        assert_eq!(buf, hello);
+        // 完整首包不该等满超时，必须立即返回
+        assert!(took < PEEK_TIMEOUT, "完整首包不该等超时: {took:?}");
     }
 }
