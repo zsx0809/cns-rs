@@ -47,7 +47,7 @@ use aya_ebpf::{
     bindings::bpf_sock_addr,
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_get_smp_processor_id,
-        bpf_get_socket_cookie, bpf_ktime_get_ns,
+        bpf_get_socket_cookie, bpf_ktime_get_ns, bpf_redirect,
     },
     macros::{cgroup_sock_addr, classifier, map, sock_ops},
     maps::{Array, LruHashMap, PerCpuArray},
@@ -749,11 +749,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
     // 7. 塞回本机：127/8 是本机地址，redirect 到 lo 后由协议栈本地投递
     //
     // SAFETY: `ctx` 有效；`lo_ifindex` 已校验非 0；helper 无副作用。
-    //
-    // 【路径必须是 `aya_ebpf::bindings::bpf_redirect`】
-    // 它不是 `helpers` 里的封装（那里只有 probe_read 系列与 pid/gid），
-    // 而是架构相关 bindings 里生成的裸 helper。
-    unsafe { aya_ebpf::bindings::bpf_redirect(lo_ifindex, REDIRECT_FLAGS) as i32 }
+    unsafe { bpf_redirect(lo_ifindex, REDIRECT_FLAGS) as i32 }
 }
 
 // ============================================================================
