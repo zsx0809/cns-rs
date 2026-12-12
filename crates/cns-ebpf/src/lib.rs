@@ -38,14 +38,13 @@ use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use aya::programs::tc::{self, SchedClassifier, TcAttachType};
-use aya::programs::{CgroupSockAddr, SockOps};
 use aya::Ebpf;
 use tracing::{debug, info, warn};
 
 use cns_ebpf_common::{
     AllowIpKey, ClientTuple, OrigDst, CFG_ENABLED, CFG_IPV6, CFG_LO_IFINDEX, CFG_PROXY_GID,
     CFG_PROXY_TGID, CFG_TCP_PORT, CFG_UDP_ON, CFG_UDP_PORT, MAP_ALLOW_IP, MAP_CONFIG,
-    MAP_COOKIE_DST, MAP_HEARTBEAT, MAP_TUPLE_DST, MAP_UDP_TARGET, PROG_CONNECT4, PROG_CONNECT6,
+    MAP_HEARTBEAT, MAP_TUPLE_DST, MAP_UDP_TARGET, PROG_CONNECT4, PROG_CONNECT6,
     PROG_SOCKOPS, PROG_TC_EGRESS,
 };
 
@@ -116,8 +115,6 @@ pub struct EbpfManager {
     map_fds: std::collections::HashMap<&'static str, RawFd>,
     /// TC 是否已挂载（用于 Drop 时决定是否摘 clsact）
     tc_attached: bool,
-    /// TC 挂载的接口名（解挂要用）
-    tc_iface: String,
 }
 
 impl EbpfManager {
@@ -275,7 +272,6 @@ impl EbpfManager {
 
         // ---- 7. 挂 TC（UDP）----
         let mut tc_attached = false;
-        let tc_iface = String::from("lo");
         if enable_udp && udp_relay_port != 0 {
             match Self::attach_tc(&mut bpf) {
                 Ok(()) => {
@@ -295,23 +291,58 @@ impl EbpfManager {
         Self::write_state(&cgroup_handles);
 
         // ---- 9. dup 各 map fd（供心跳等 `&self` 路径直接发 syscall）----
+        //
+        // # 为什么需要 dup
+        //
+        // `heartbeat()` / `lookup_*` 都收 `&self`（调用方是 `Arc<EbpfManager>`），
+        // 而 `Ebpf::map_mut()` 要 `&mut Ebpf`。dup 一份 fd 就能在不碰 `&mut`
+        // 的情况下直接发 `BPF_MAP_*` syscall。
+        //
+        // # 为什么先 try_from 再取 fd
+        //
+        // `aya::maps::Map` 是个枚举，本身没有 `fd()` 方法 —— 只有具体类型
+        // （`Array` / `HashMap` …）通过内部 `MapFd` 暴露 fd。所以先转成
+        // 具体类型拿 fd，再 drop 包装（fd 已 dup，包装 drop 不影响）。
         let mut map_fds = std::collections::HashMap::new();
-        for name in [MAP_HEARTBEAT, MAP_CONFIG, MAP_UDP_TARGET, MAP_TUPLE_DST] {
-            if let Some(map) = bpf.map(name) {
-                // SAFETY: `map.fd()` 返回有效 fd；dup 返回新 fd 或 -1。
-                let new_fd = unsafe { libc::dup(map.fd().as_fd().as_raw_fd()) };
-                if new_fd >= 0 {
-                    map_fds.insert(name, new_fd);
+
+        // `Map` 是枚举，只有具体类型才暴露 `fd()`。按实际类型逐个转换 ——
+        // 类型参数不影响底层 fd，但 `try_from` 会校验 map 类型是否匹配。
+        macro_rules! grab_fd {
+            ($name:expr, $ty:ty) => {{
+                let Some(map) = bpf.map_mut($name) else {
+                    continue;
+                };
+                match <$ty>::try_from(map) {
+                    Ok(m) => {
+                        // SAFETY: `m.fd()` 返回有效 `MapFd`；dup 返回新 fd 或 -1。
+                        let new_fd = unsafe { libc::dup(m.fd().as_fd().as_raw_fd()) };
+                        if new_fd >= 0 {
+                            map_fds.insert($name, new_fd);
+                        }
+                    }
+                    Err(e) => debug!("{}: 取 fd 失败（类型不符）：{e}", $name),
                 }
-            }
+            }};
         }
+
+        // 心跳与配置是 Array
+        grab_fd!(MAP_HEARTBEAT, aya::maps::Array<&mut aya::maps::Map, u64>);
+        grab_fd!(MAP_CONFIG, aya::maps::Array<&mut aya::maps::Map, u32>);
+        // 两张查找表是 HashMap（内核侧是 LRU，用户态按普通 hash 读）
+        grab_fd!(
+            MAP_UDP_TARGET,
+            aya::maps::HashMap<&mut aya::maps::Map, u32, OrigDst>
+        );
+        grab_fd!(
+            MAP_TUPLE_DST,
+            aya::maps::HashMap<&mut aya::maps::Map, ClientTuple, OrigDst>
+        );
 
         Ok(Self {
             bpf,
             cgroup: cgroup_handles,
             map_fds,
             tc_attached,
-            tc_iface,
         })
     }
 
@@ -330,24 +361,24 @@ impl EbpfManager {
         let mut arr: aya::maps::Array<_, u32> = aya::maps::Array::try_from(map)
             .map_err(|e| EbpfError::Load(format!("{MAP_CONFIG} 类型不符：{e}")))?;
 
-        arr.set(CFG_TCP_PORT, proxy_port as u32, 0)
+        arr.set(CFG_TCP_PORT, &(proxy_port as u32), 0)
             .map_err(|e| EbpfError::Load(format!("写 CFG_TCP_PORT：{e}")))?;
-        arr.set(CFG_UDP_PORT, udp_relay_port as u32, 0)
+        arr.set(CFG_UDP_PORT, &(udp_relay_port as u32), 0)
             .map_err(|e| EbpfError::Load(format!("写 CFG_UDP_PORT：{e}")))?;
-        arr.set(CFG_PROXY_GID, proxy_gid, 0)
+        arr.set(CFG_PROXY_GID, &proxy_gid, 0)
             .map_err(|e| EbpfError::Load(format!("写 CFG_PROXY_GID：{e}")))?;
-        arr.set(CFG_PROXY_TGID, proxy_pid, 0)
+        arr.set(CFG_PROXY_TGID, &proxy_pid, 0)
             .map_err(|e| EbpfError::Load(format!("写 CFG_PROXY_TGID：{e}")))?;
-        arr.set(CFG_ENABLED, 1, 0)
+        arr.set(CFG_ENABLED, &1u32, 0)
             .map_err(|e| EbpfError::Load(format!("写 CFG_ENABLED：{e}")))?;
-        arr.set(CFG_IPV6, 1, 0)
+        arr.set(CFG_IPV6, &1u32, 0)
             .map_err(|e| EbpfError::Load(format!("写 CFG_IPV6：{e}")))?;
-        arr.set(CFG_UDP_ON, u32::from(enable_udp), 0)
+        arr.set(CFG_UDP_ON, &u32::from(enable_udp), 0)
             .map_err(|e| EbpfError::Load(format!("写 CFG_UDP_ON：{e}")))?;
 
         // lo 的 ifindex —— TC 的 bpf_redirect 目标
         let lo_ifindex = Self::if_index("lo").unwrap_or(1);
-        arr.set(CFG_LO_IFINDEX, lo_ifindex, 0)
+        arr.set(CFG_LO_IFINDEX, &lo_ifindex, 0)
             .map_err(|e| EbpfError::Load(format!("写 CFG_LO_IFINDEX：{e}")))?;
 
         Ok(())
@@ -376,8 +407,8 @@ impl EbpfManager {
         let map = bpf
             .map_mut(MAP_ALLOW_IP)
             .ok_or_else(|| EbpfError::Load(format!("map {MAP_ALLOW_IP}")))?;
-        let mut map: aya::maps::LruHashMap<_, AllowIpKey, u8> =
-            aya::maps::LruHashMap::try_from(map)
+        let mut map: aya::maps::HashMap<_, AllowIpKey, u8> =
+            aya::maps::HashMap::try_from(map)
                 .map_err(|e| EbpfError::Load(format!("{MAP_ALLOW_IP} 类型不符：{e}")))?;
 
         let port_net = server_port.to_be();
@@ -455,9 +486,8 @@ impl EbpfManager {
         match prog {
             aya::programs::Program::CgroupSockAddr(p) => dup_fd!(p),
             aya::programs::Program::SockOps(p) => dup_fd!(p),
-            other => Err(EbpfError::Load(format!(
-                "{name} 类型不符：期望 cgroup_sock_addr / sock_ops，实际 {}",
-                other.name()
+            _ => Err(EbpfError::Load(format!(
+                "{name} 类型不符：期望 cgroup_sock_addr / sock_ops"
             ))),
         }
     }
@@ -495,10 +525,9 @@ impl EbpfManager {
             .ok_or_else(|| EbpfError::Elf(PROG_TC_EGRESS.to_string()))?;
         let prog: &mut SchedClassifier = match prog {
             aya::programs::Program::SchedClassifier(p) => p,
-            other => {
+            _ => {
                 return Err(EbpfError::Load(format!(
-                    "{PROG_TC_EGRESS} 类型不符：期望 sched_cls，实际 {}",
-                    other.name()
+                    "{PROG_TC_EGRESS} 类型不符：期望 sched_cls"
                 )))
             }
         };
@@ -510,9 +539,17 @@ impl EbpfManager {
 
         let mut ok = 0usize;
         for iface in &ifaces {
+            // 【aya 的 NetworkInterface 要 `&CStr`，不是 `&str`】
+            //
+            // 0.16 起接口名走 `impl Into<NetworkInterface>`，而 `From<&CStr>`
+            // 是唯一稳定的来源 —— `&str` 没有实现（无法表达「不含 NUL」）。
+            let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
+                continue;
+            };
+
             // clsact 必须先建，否则 netlink attach 报 EINVAL。
             // 已经存在时返回 EEXIST —— 视为成功。
-            match tc::qdisc_add_clsact(iface.as_str()) {
+            match tc::qdisc_add_clsact(cname.as_c_str()) {
                 Ok(()) => debug!("{iface}: clsact 已建立"),
                 Err(e) => {
                     let s = e.to_string();
@@ -522,7 +559,7 @@ impl EbpfManager {
                 }
             }
 
-            match prog.attach(iface.as_str(), TcAttachType::Egress) {
+            match prog.attach(cname.as_c_str(), TcAttachType::Egress) {
                 Ok(_) => {
                     ok += 1;
                     debug!("{iface}: TC egress 已挂载");
@@ -745,11 +782,6 @@ impl EbpfManager {
     pub fn udp_hijack_active(&self) -> bool {
         self.tc_attached
     }
-
-    /// 把 cookie 记录清掉（连接失败时调用，避免 LRU 被孤儿条目占满）。
-    pub fn forget_cookie(&self, _cookie: u64) {
-        // cookie 由 sockops 消费并删除，这里保留接口给调用方对齐语义。
-    }
 }
 
 impl Drop for EbpfManager {
@@ -774,9 +806,12 @@ impl Drop for EbpfManager {
         // 「UDP 全部静默丢弃」。
         if self.tc_attached {
             for iface in Self::list_ifaces() {
+                let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
+                    continue;
+                };
                 // 按程序名摘除，失败不阻断（接口可能已经消失）
                 let _ = tc::qdisc_detach_program(
-                    iface.as_str(),
+                    cname.as_c_str(),
                     TcAttachType::Egress.into(),
                     PROG_TC_EGRESS,
                 );
@@ -794,7 +829,6 @@ impl Drop for EbpfManager {
 
         // 4. 清理状态文件
         let _ = std::fs::remove_file(Self::state_file_path());
-        let _ = &self.tc_iface;
 
         info!("eBPF 已全部解挂");
     }
