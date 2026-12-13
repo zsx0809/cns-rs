@@ -750,13 +750,16 @@ mod tests {
     }
 
     #[test]
-    fn orig_dst_udp_layout_matches_bpf2socks() {
-        assert_eq!(core::mem::size_of::<OrigDstUdp>(), 24);
+    fn orig_dst_udp_layout() {
+        // family(1) + protocol(1) + port(2) + addr(16) + flags(1) + reserved(3)
+        // + uid(4) = 28。reserved 那 3 字节不是 padding，是为了让 uid 落在
+        // 4 字节对齐边界上 —— 内核侧 `stx` 32 位写要求对齐。
+        assert_eq!(core::mem::size_of::<OrigDstUdp>(), 28);
         assert_eq!(core::mem::offset_of!(OrigDstUdp, family), 0);
         assert_eq!(core::mem::offset_of!(OrigDstUdp, port), 2);
         assert_eq!(core::mem::offset_of!(OrigDstUdp, addr), 4);
         assert_eq!(core::mem::offset_of!(OrigDstUdp, flags), 20);
-        assert_eq!(core::mem::offset_of!(OrigDstUdp, uid), 24 - 4);
+        assert_eq!(core::mem::offset_of!(OrigDstUdp, uid), 24);
     }
 
     #[test]
