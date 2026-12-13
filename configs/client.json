@@ -15,5 +15,7 @@
   "timeout_seconds": 60,
 
   "buffer_pool_cap": 64,
-  "tun_mtu": 1350
+  "tun_mtu": 1350,
+
+  "dns_upstream": "[2001:4860:4860::8888]:53"
 }

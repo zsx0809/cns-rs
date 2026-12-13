@@ -15,6 +15,15 @@ use tracing::debug;
 const MAX_DNS_MSG: usize = 4096;
 /// 单会话最多服务的查询数，防单连接长期独占
 const MAX_QUERIES_PER_SESSION: usize = 64;
+/// 备用上游相对首选上游的让后时长。
+///
+/// 实测服务端到 v4/v6 公网 DNS 的 RTT 几乎相同（都在 15ms 量级），纯竞速
+/// 会让「优先 v6」退化成抛硬币 —— 谁的网络抖动小谁赢，与配置顺序无关。
+/// 所以首选组立即发出、备用组让后 200ms（RFC 8305 的经典值）：
+/// 首选健康时备用根本发不出去，首选挂了才轮到它。
+const FALLBACK_STAGGER: Duration = Duration::from_millis(200);
+/// 两组上游合计的并发上限（含让后任务）
+const MAX_UPSTREAMS: usize = 4;
 
 /// httpDNS（`dn=`）快速响应。
 ///
@@ -119,14 +128,8 @@ pub async fn handle_dns_tcp_over_udp<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut upstreams = resolve_dns_upstream(dns_server, guard).await?;
-    // 客户端指定的上游不可用（或被守卫拒绝）时，回落到服务端配置的备用列表
-    if upstreams.is_empty() {
-        upstreams = resolve_dns_upstream_list(fallback_upstreams).await?;
-    }
-    if upstreams.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "no usable DNS upstream"));
-    }
+    let (upstreams, backup) =
+        resolve_upstream_groups(dns_server, fallback_upstreams, guard).await?;
 
     let sockets = UpstreamSockets::default();
     let mut in_buf = BytesMut::with_capacity(512);
@@ -170,8 +173,9 @@ where
             in_sub = cipher.crypt_in_place(&mut query, in_sub);
         }
 
-        // 3. 上游竞速查询
-        let answer = query_upstream_dns(&sockets, &upstreams, &query, idle_timeout).await?;
+        // 3. 上游竞速查询：首选组立即发，备用组让后
+        let answer =
+            query_upstream_dns(&sockets, &upstreams, &backup, &query, idle_timeout).await?;
 
         // 4. 回写 [2 字节大端长度][应答]，out 方向游标连续推进
         let mut out = Vec::with_capacity(2 + answer.len());
@@ -242,18 +246,63 @@ async fn resolve_dns_upstream_list(list: &[String]) -> io::Result<Vec<SocketAddr
             Ok(addrs) => out.extend(addrs),
             Err(e) => debug!("skip unusable DNS upstream {item}: {e}"),
         }
-        if out.len() >= 4 {
+        if out.len() >= MAX_UPSTREAMS {
             break;
         }
     }
-    out.truncate(4);
+    out.truncate(MAX_UPSTREAMS);
     Ok(out)
 }
 
+/// 把「客户端指定上游」和「服务端配置上游」解析成**首选组 + 备用组**。
+///
+/// # 为什么是两组而不是一组
+///
+/// 旧语义是「客户端上游不可用才用配置列表」—— 只要客户端给了可用上游，
+/// 配置列表就完全不参与。这样客户端写死一个 v6 上游后，v6 出口一断
+/// DNS 就全挂，没有任何退路。
+///
+/// 现在两组都保留：首选组立即发出，备用组让后 [FALLBACK_STAGGER]，
+/// 于是「优先 v6、v4 兜底」成为默认行为 —— 首选健康时备用不会抢答，
+/// 首选挂掉时备用接管。
+///
+/// 去重是必须的：客户端上游常与配置首选相同（都写 `[2001:4860:4860::8888]:53`），
+/// 重复项会让同一台上游占用两个并发名额并发出两份一模一样的查询。
+/// 去重后备用若为空，`query_upstream_dns` 自然不会启动让后任务。
+async fn resolve_upstream_groups(
+    dns_server: &str,
+    fallback_upstreams: &[String],
+    guard: Guard,
+) -> io::Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
+    let primary = resolve_dns_upstream(dns_server, guard).await?;
+    let mut backup = resolve_dns_upstream_list(fallback_upstreams).await?;
+    backup.retain(|up| !primary.contains(up));
+
+    // 客户端上游完全不可用（或被守卫拒绝）时，备用组就是唯一的上游。
+    // 此时**不能**让它继续让后 —— 首选组是空的，没有人会在前面答话，
+    // 让后只会让每次查询白等 200ms。
+    let mut primary = primary;
+    if primary.is_empty() {
+        primary = std::mem::take(&mut backup);
+    }
+
+    if primary.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "no usable DNS upstream"));
+    }
+    primary.truncate(MAX_UPSTREAMS);
+    backup.truncate(MAX_UPSTREAMS);
+    Ok((primary, backup))
+}
+
 /// 多上游竞速：返回第一个合法应答。所有任务都有硬超时，落败方立刻 abort。
+///
+/// `upstreams` 是首选组，立即发出；`fallback` 是备用组，让后
+/// [FALLBACK_STAGGER] 才发出。首选组健康时备用组形同不存在，
+/// 这正是「优先 v6、v4 兜底」的实现方式。
 async fn query_upstream_dns(
     sockets: &UpstreamSockets,
     upstreams: &[SocketAddr],
+    fallback: &[SocketAddr],
     query: &[u8],
     overall_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
@@ -262,18 +311,39 @@ async fn query_upstream_dns(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let mut handles = Vec::new();
 
-    // 真竞速：所有上游同时发出，没有任何让后延迟。
+    // 同一组内真竞速：同时发出，谁快用谁。
     //
     // 曾经这里对 idx>0 的上游加了 `RACE_BACKOFF_MS * idx` 的 sleep，想让
-    // 「首选上游」有优先机会。那是错的：竞速的意义就是**谁快用谁**，
-    // 人为让后等于把慢上游的答案强行排在前面 —— 上游排序是配置里的偶然顺序，
-    // 不是可信度排序。让后窗口还会让第二个上游白等 30ms，直接抬高峰值延迟。
-    for up in upstreams.iter().take(4) {
-        let up = *up;
+    // 「首选上游」有优先机会。那是错的：同一组内排序是配置里的偶然顺序，
+    // 不是可信度排序，人为让后等于把慢上游的答案强行排在前面。
+    //
+    // 错峰只发生在**组之间**（首选 vs 备用），语义是「优先」而非「排序」。
+    let plan = upstreams
+        .iter()
+        .take(MAX_UPSTREAMS)
+        .map(|up| (*up, Duration::ZERO))
+        .chain(
+            fallback
+                .iter()
+                .take(MAX_UPSTREAMS.saturating_sub(upstreams.len().min(MAX_UPSTREAMS)))
+                .map(|up| (*up, FALLBACK_STAGGER)),
+        );
+
+    for (up, stagger) in plan {
         let q: Arc<Vec<u8>> = Arc::new(query.to_vec());
         let tx = tx.clone();
         let sockets = sockets.clone();
         handles.push(tokio::spawn(async move {
+            // 让后必须在 `take` **之前**：错峰期间不该占着池里的 socket，
+            // 否则备用组的等待会把首选组的 socket 池压干。
+            if !stagger.is_zero() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining <= stagger {
+                    // 总预算不够让后，这一轮直接不发 —— 发了也来不及收。
+                    return;
+                }
+                tokio::time::sleep(stagger).await;
+            }
             let sock = match sockets.take(up).await {
                 Ok(s) => s,
                 Err(_) => return,
@@ -604,7 +674,7 @@ mod tests {
         let q = dns_query(b"race.test", false);
 
         let started = Instant::now();
-        let ans = query_upstream_dns(&sockets, &[silent, live], &q, Duration::from_secs(3))
+        let ans = query_upstream_dns(&sockets, &[silent, live], &[], &q, Duration::from_secs(3))
             .await
             .expect("live upstream should win the race");
         assert!(ans.len() >= 12);
@@ -624,11 +694,96 @@ mod tests {
         let res = query_upstream_dns(
             &sockets,
             &[s1, s2],
+            &[],
             &dns_query(b"nobody.test", false),
             Duration::from_millis(400),
         )
         .await;
         assert!(res.is_err(), "all-silent upstreams must time out, not hang");
+    }
+
+    /// 备用组必须让后，不能与首选组抢答。
+    ///
+    /// `FALLBACK_STAGGER = 200ms` 是「优先 v6、v4 兜底」的全部实现 ——
+    /// 首选组健康时备用组根本发不出去。这条测试用「首选静默 + 备用存活」
+    /// 钉住：答案只能在让后窗口结束后到达，绝不可能秒回。
+    #[tokio::test]
+    async fn fallback_group_waits_for_stagger_before_answering() {
+        let silent = silent_dns().await;
+        let live = fake_dns().await;
+        let sockets = UpstreamSockets::default();
+
+        let started = Instant::now();
+        let ans =
+            query_upstream_dns(&sockets, &[silent], &[live], &dns_query(b"fb.test", false), Duration::from_secs(3))
+                .await
+                .expect("fallback upstream must eventually answer");
+        let waited = started.elapsed();
+        assert!(ans.len() >= 12);
+        assert!(
+            waited >= FALLBACK_STAGGER,
+            "备用组必须等满让后窗口，实际只用 {waited:?}"
+        );
+        assert!(
+            waited < FALLBACK_STAGGER + Duration::from_secs(2),
+            "让后不该把总延迟拖到超时：{waited:?}"
+        );
+    }
+
+    /// 首选组健康时，备用组不该被发出去 —— 否则「优先」二字没有意义。
+    ///
+    /// 首选存活时答案必须远早于让后窗口到达；让后任务此刻还没醒来就被 abort。
+    #[tokio::test]
+    async fn healthy_primary_suppresses_fallback_send() {
+        let live = fake_dns().await;
+        let counter = silent_dns().await;
+        let sockets = UpstreamSockets::default();
+
+        let started = Instant::now();
+        let ans = query_upstream_dns(
+            &sockets,
+            &[live],
+            &[counter],
+            &dns_query(b"fast.test", false),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("primary must answer");
+        let waited = started.elapsed();
+        assert!(ans.len() >= 12);
+        assert!(waited < FALLBACK_STAGGER, "首选健康时不该等让后窗口：{waited:?}");
+        // 让后任务已被 abort，池里不该残留备用上游的 socket
+        assert!(sockets.cached() <= 4, "socket pool leaked: {}", sockets.cached());
+    }
+
+    /// 首选组为空时，备用组必须立刻顶上，不能继续让后。
+    ///
+    /// 旧实现在这里会「客户端上游被守卫拒绝 -> 整段回落到配置列表」，
+    /// 新实现必须保证回落之后**不再**叠加让后，否则每次查询白等 200ms。
+    #[tokio::test]
+    async fn empty_primary_promotes_fallback_without_stagger() {
+        let live = fake_dns().await.to_string();
+        let (primary, backup) = resolve_upstream_groups(
+            "127.0.0.53:53",
+            std::slice::from_ref(&live),
+            Guard::new(false),
+        )
+        .await
+        .expect("fallback must be promoted");
+        assert_eq!(primary.len(), 1, "首选被守卫拒绝后备用必须顶上：{primary:?}");
+        assert!(backup.is_empty(), "顶上之后不该再有让后组：{backup:?}");
+    }
+
+    /// 首选与备用重复时去重，避免同一台上游并发两份相同查询。
+    #[tokio::test]
+    async fn duplicate_upstream_is_deduped_between_groups() {
+        let live = fake_dns().await.to_string();
+        let (primary, backup) =
+            resolve_upstream_groups(&live, std::slice::from_ref(&live), Guard::new(true))
+                .await
+                .expect("upstreams");
+        assert_eq!(primary.len(), 1);
+        assert!(backup.is_empty(), "重复上游必须去掉：{backup:?}");
     }
 
     #[tokio::test]

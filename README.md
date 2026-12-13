@@ -196,7 +196,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zsx0809/cns-rs/main/install.
   "udp_timeout": 30,
   "enable_dns_tcp_over_udp": true,
   "enable_tfo": false,
-  "dns_upstream": ["8.8.8.8:53"],
+  "dns_upstream": ["[2001:4860:4860::8888]:53", "[2606:4700:4700::1111]:53", "8.8.8.8:53"],
   "prefer_family": "auto",
   "outbound_mss": 1260,
   "happy_eyeballs_ms": 200

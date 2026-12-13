@@ -90,6 +90,12 @@ pub struct ClientConfig {
     ///
     /// 这条查询走服务端的 `DnsTcpOverUdp`：TCP 流上 `[2字节长度][DNS报文]`，
     /// 由服务端转成 UDP 打给它自己配置的 `dns_upstream` 再回写。
+    ///
+    /// # 首选 / 兜底
+    ///
+    /// 这里指定的上游是**首选组**，服务端配置的 `dns_upstream` 列表是**备用组**
+    /// （让后 200ms 才发出）。默认 v6 首选、v4 兜底：v6 出口正常时 v4 那条
+    /// 根本不会发出去，v6 断掉时自动落到 v4，不会让 DNS 全挂。
     #[serde(default = "default_dns_upstream")]
     pub dns_upstream: String,
 }
@@ -122,7 +128,9 @@ fn default_pool_cap() -> usize {
     64
 }
 fn default_dns_upstream() -> String {
-    "8.8.8.8:53".to_string()
+    // v6 首选。服务端把这里指定的上游当**首选组**立即发出，配置里的
+    // `dns_upstream` 列表作为备用组让后 200ms —— 所以 v6 挂掉时会自动落到 v4。
+    "[2001:4860:4860::8888]:53".to_string()
 }
 
 impl Default for ClientConfig {
@@ -227,6 +235,27 @@ impl ClientConfig {
                 "tun_mtu={} 非法：0=不钳制，或 1280..=1500（4G/5G 建议 1350）",
                 self.tun_mtu
             );
+        }
+        // 写错的 DNS 上游不会在启动时报错，而是等到第一条查询才静默失败 ——
+        // 表现成「TCP 正常、网页打不开」，排查成本极高。空串是合法的
+        // （= 不接管 DNS），非空则必须是带端口的 `host:port`。
+        //
+        // 这里**不**自动补 `:53`：拼 CONNECT 时用的是原始字符串，
+        // 校验时补了端口而使用时不补，会变成两套语义。
+        // 端口必须是 53 —— 服务端靠 `ends_with(":53")` 识别 DnsTcpOverUdp。
+        let dns = self.dns_upstream.trim();
+        if !dns.is_empty() {
+            let addr: std::net::SocketAddr = dns.parse().map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid dns_upstream '{dns}': {e} (expected `host:port`, IPv6 needs brackets)"
+                )
+            })?;
+            if addr.port() != 53 {
+                anyhow::bail!(
+                    "dns_upstream '{dns}' 的端口必须是 53：服务端靠 `:53` 结尾识别 \
+                     DnsTcpOverUdp 会话，其它端口会走普通 TCP 隧道"
+                );
+            }
         }
 
         Ok(())
@@ -441,5 +470,50 @@ mod tests {
         // 单 \n 输入必须被升级为 CRLF
         let out = normalize_header("GET / HTTP/1.1\nHost: a\n");
         assert_eq!(String::from_utf8(out).unwrap(), "GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+
+    /// 默认上游必须是 v6 —— 「优先 v6、v4 兜底」里 v6 这一半的落点。
+    #[test]
+    fn default_dns_upstream_is_ipv6_port_53() {
+        let cfg = ClientConfig::default();
+        let addr: std::net::SocketAddr =
+            cfg.dns_upstream.parse().expect("默认 dns_upstream 必须可解析");
+        assert!(addr.is_ipv6(), "默认上游必须是 v6，实际 {}", cfg.dns_upstream);
+        assert_eq!(addr.port(), 53);
+        assert!(cfg.dns_upstream.ends_with(":53"), "服务端靠 :53 结尾分流");
+    }
+
+    /// 写错的 dns_upstream 必须在启动时就被拒，而不是等第一条查询静默失败。
+    #[test]
+    fn validate_rejects_broken_dns_upstream() {
+        // 空串合法（= 不接管 DNS）
+        ClientConfig { dns_upstream: String::new(), ..Default::default() }.validate().unwrap();
+
+        // 缺端口：拼出来的 CONNECT 目标不以 :53 结尾，服务端会当成普通 TCP
+        let e = ClientConfig { dns_upstream: "8.8.8.8".to_string(), ..Default::default() }
+            .validate()
+            .unwrap_err();
+        assert!(e.to_string().contains("dns_upstream"), "{e}");
+
+        // v6 少了方括号
+        assert!(ClientConfig {
+            dns_upstream: "2001:4860:4860::8888:53".to_string(),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        // 端口不是 53：服务端不会识别成 DnsTcpOverUdp
+        let e = ClientConfig { dns_upstream: "8.8.8.8:5353".to_string(), ..Default::default() }
+            .validate()
+            .unwrap_err();
+        assert!(e.to_string().contains("53"), "{e}");
+
+        // 合法形态
+        for up in ["[2001:4860:4860::8888]:53", "8.8.8.8:53"] {
+            ClientConfig { dns_upstream: up.to_string(), ..Default::default() }
+                .validate()
+                .unwrap();
+        }
     }
 }
