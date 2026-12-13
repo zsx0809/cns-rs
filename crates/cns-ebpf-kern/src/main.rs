@@ -64,7 +64,7 @@ use aya_ebpf::{
     bindings::bpf_sock_addr,
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_get_socket_cookie,
-        bpf_ktime_get_ns,
+        bpf_ktime_get_ns, bpf_redirect,
     },
     macros::{cgroup_sock_addr, map, sock_ops},
     maps::{Array, LruHashMap, PerCpuArray},
@@ -141,7 +141,7 @@ static TOKEN_REV: LruHashMap<TokenRevKey, TokenValue> =
 /// 3 = handle_egress 命中（回程）
 /// 4 = handle_forward 命中（正向）
 /// 5 = token 表写入成功
-/// 6 = rewrite 完成
+/// 6 = rewrite 完成（含 redirect）
 /// 7 = 因 dst 是 token / 中继端口 / loopback 而放行
 #[map(name = "cns_dbg_cnt")]
 static DBG: PerCpuArray<u64> = PerCpuArray::with_max_entries(8, 0);
@@ -717,6 +717,39 @@ const AF_INET6: u8 = 10;
 
 /// TC 动作。
 const TC_ACT_OK: i32 = 0;
+
+/// 把 skb 塞回 `lo`，让协议栈按新目的地址重新做本地投递。
+///
+/// # 【只改 dst 不够，必须 redirect】
+///
+/// TC egress 的执行时机在**路由已选定之后**：内核已经根据原始目标选好了
+/// 出接口（比如 `rmnet_data4`），我们在钩子里把 `dst` 改成 `127.128.x.x`，
+/// 内核不会重新路由，而是照旧把包从 `rmnet_data4` 发出去 —— 一个带着
+/// `127.128.x.x` 目的地址的包发到基带上，必然被丢弃。
+///
+/// 实测症状：`dbg tc` 显示 `fwd`/`written` 一直在涨（改写确实发生了），
+/// 但 relay 的 `to_tunnel` 恒为 0 —— 包改完就掉进了物理网卡。
+///
+/// 所以改写之后必须 `bpf_redirect(lo_ifindex, 0)`：把包重新注入协议栈，
+/// 这次目的地址是 `127/8`（v4）或 `fd7a::/64` 的 local 路由（v6），
+/// 内核会判定为本地投递并交给 relay 的 socket。
+///
+/// 对照 `steer-android`：它最后一行就是
+/// `return bpf_redirect(lo_idx, rflags);`，注释写着「塞回本机」。
+#[inline(always)]
+fn redirect_to_lo() -> i32 {
+    match cfg(CFG_LO_IFINDEX) {
+        // flags = 0：从 egress 方向注入。`BPF_F_INGRESS` 是给 ingress 用的，
+        // 在 egress 钩子里传它会失败。
+        Some(lo) if lo != 0 => unsafe { bpf_redirect(lo, 0u64) as i32 },
+        // 拿不到 lo 的 ifindex 就保持原行为（包会被丢弃，但不至于改错方向）。
+        _ => TC_ACT_REDIRECT_FALLBACK,
+    }
+}
+
+/// `bpf_redirect` 不可用时的返回值。用 `TC_ACT_OK` 让包按原样继续，
+/// 比返回 `TC_ACT_SHOT` 更安全 —— 至少不会主动丢包。
+const TC_ACT_REDIRECT_FALLBACK: i32 = TC_ACT_OK;
 /// 丢包。仅在「确认是本模块的包但反查失败」时用 —— 其余一律放行。
 const TC_ACT_SHOT: i32 = 2;
 
@@ -997,6 +1030,16 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
     Some((src, dst))
 }
 
+/// 【`#[inline(always)]` 是必须的，不是优化】
+///
+/// 内核 BPF 的 `BPF-to-BPF` 调用**最多传 5 个参数**。第 6 个起 LLVM 会写到
+/// `r11 - 8` 开始的 outgoing 参数区，而 `r11` 在 eBPF 里是只读帧指针，
+/// verifier 直接报 `R11 is invalid`。实测出现在 `call pc+256` 之后，
+/// `stack depth 368` 只是伴随现象，不是根因。
+///
+/// 这些函数收的地址/端口都是「已经在寄存器里的标量」，内联后没有任何
+/// 真实调用，问题从根上消失。
+///
 /// **正向**：App 发出的 UDP → 改写目的地址为 token。
 ///
 /// 只在 egress 钩子里调用 —— 本机出站流量不经过 ingress。
@@ -1130,7 +1173,23 @@ fn ingress_rewrite(
     }
     dbg_bump(5);
 
-    rewrite_dst(ctx, l3, l4, family, original_addr, &token16, original_port, to_net16(relay_port))
+    // 先改写，再 redirect —— 顺序不能反：`bpf_redirect` 之后 skb 就交给
+    // 内核重新注入了，再改内容不会生效。
+    let ret = rewrite_dst(
+        ctx,
+        l3,
+        l4,
+        family,
+        original_addr,
+        &token16,
+        original_port,
+        to_net16(relay_port),
+    );
+    if ret == TC_ACT_OK {
+        dbg_bump(6);
+        return redirect_to_lo();
+    }
+    ret
 }
 
 /// 构造 token hash 的输入 key。
@@ -1434,16 +1493,6 @@ fn write_addr_v6(
     TC_ACT_OK
 }
 
-/// 【`#[inline(always)]` 是必须的，不是优化】
-///
-/// 内核 BPF 的 `BPF-to-BPF` 调用**最多传 5 个参数**。第 6 个起 LLVM 会写到
-/// `r11 - 8` 开始的 outgoing 参数区，而 `r11` 在 eBPF 里是只读帧指针，
-/// verifier 直接报 `R11 is invalid`。实测出现在 `call pc+256` 之后，
-/// `stack depth 368` 只是伴随现象，不是根因。
-///
-/// 这些函数收的地址/端口都是「已经在寄存器里的标量」，内联后没有任何
-/// 真实调用，问题从根上消失。
-///
 /// egress 钩子：**两个方向都在这里**。
 ///
 /// # 【本机 App 的出站 UDP 只经过 egress，不经过 ingress】
