@@ -607,17 +607,39 @@ const BPF_F_PSEUDO_HDR: u64 = 0x10;
 
 /// IPv4 头部字段偏移（从 skb data 起算，假设以太网 + 无 IP 选项 ihl=5）。
 ///
-/// 【为什么假设 ETH_HLEN = 14】Android 上出站流量恒为以太网封装（无线驱动
-/// 也是 `ETH_P_IP`）。若某天出现 VLAN 标签（802.1Q），偏移会整体后移 4 字节，
-/// 此时 `ctx.load(IPH_PROTO_OFF)` 读到的不是协议号 —— 自然落进「非 UDP」
-/// 分支直接放行，不会误改写。fail-open 是刻意的。
-const ETH_HLEN: usize = 14;
+/// 【clsact 的 data 起点**不含**以太网头】
+///
+/// 这是本模块最容易踩的一个坑，实测确认（`cns_udp_target_map` 恒为 0 条、
+/// `udp_seq_map` 计数器恒为 0 —— TC 从未改写任何包）：
+///
+/// `tc clsact egress` 拿到的 skb，`ctx.data()` 指向的是 **IP 头第一个字节**，
+/// 不是以太网头。这与 `XDP`（含 eth）和 `tc ingress`（含 eth）都不同。
+///
+/// 所以偏移必须是 `0 + IP 头内偏移`，写成 14 会让 `ctx.load(9)` 读到 IP 头
+/// 里的 `total_len` 高字节，永远不等于 17（UDP），程序一路 fail-open，
+/// 表面上「挂载成功」但一个包都不处理。
+///
+/// 若某天需要兼容带 eth 的场景，正确做法是读 `skb->protocol` 或用
+/// `bpf_skb_load_bytes` 配合动态偏移 —— 而不是把 14 写死。
+const ETH_HLEN: usize = 0;
+
+/// IP 头首字节（version + ihl）。
+const IPH_VIHL_OFF: usize = ETH_HLEN;
+
+/// 以下偏移全部按 **ihl = 5**（无 IP 选项，20 字节头）计算。
+///
+/// 带选项的 IPv4 包（ihl > 5）很少见，但一旦出现，UDP 头会整体后移。
+/// 程序在入口处检查 `ihl == 5`，不等于就 fail-open 放行 —— 宁可不管，
+/// 绝不按错误偏移改写（那会破坏包内容，比不处理严重得多）。
 const IPH_PROTO_OFF: usize = ETH_HLEN + 9;
 const IPH_CHECK_OFF: usize = ETH_HLEN + 10;
 const IPH_DADDR_OFF: usize = ETH_HLEN + 16;
 const UDP_OFF: usize = ETH_HLEN + 20;
 const UDP_DPORT_OFF: usize = UDP_OFF + 2;
 const UDP_CHECK_OFF: usize = UDP_OFF + 6;
+
+/// ihl 的标准值：20 字节 IP 头（无选项）。
+const IPH_IHL_STD: u8 = 5;
 
 /// `IPPROTO_UDP` = 17
 const IPPROTO_UDP: u8 = 17;
@@ -693,7 +715,21 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    // 2. 只处理 IPv4 UDP
+    // 2. 版本与头长检查
+    //
+    // `ctx.data()` 指向 IP 头首字节（clsact egress 不含以太网头），
+    // 首字节高 4 位是 version、低 4 位是 ihl（头长，单位 32 位）。
+    let vihl: u8 = match ctx.load(IPH_VIHL_OFF) {
+        Ok(v) => v,
+        Err(_) => return TC_ACT_OK,
+    };
+    // 只处理 IPv4 + 无选项头（ihl=5，20 字节）。
+    // 带选项的包放行 —— 我们的偏移是按 ihl=5 算的，硬套会破坏包内容。
+    if (vihl >> 4) != 4 || (vihl & 0x0f) != IPH_IHL_STD {
+        return TC_ACT_OK;
+    }
+
+    // 3. 只处理 UDP
     let proto: u8 = match ctx.load(IPH_PROTO_OFF) {
         Ok(v) => v,
         Err(_) => return TC_ACT_OK,
@@ -702,7 +738,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    // 3. 读出所有需要的值到标量（之后不再解引用包指针）
+    // 4. 读出所有需要的值到标量（之后不再解引用包指针）
     let old_daddr: u32 = match ctx.load(IPH_DADDR_OFF) {
         Ok(v) => v,
         Err(_) => return TC_ACT_OK,
@@ -716,7 +752,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         Err(_) => return TC_ACT_OK,
     };
 
-    // 4. 放行判定
+    // 5. 放行判定
     if is_v4_loopback(old_daddr) || is_v4_linklocal(old_daddr) {
         return TC_ACT_OK;
     }
@@ -740,7 +776,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         _ => return TC_ACT_OK,
     };
 
-    // 5. 分配 slot 并登记原始目标
+    // 6. 分配 slot 并登记原始目标
     let slot = alloc_slot();
     let val = OrigDst::from_v4(old_daddr, old_dport);
     if UDP_TARGET.insert(&slot, &val, 0).is_err() {
@@ -749,7 +785,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    // 6. 改写目的地址与端口
+    // 7. 改写目的地址与端口
     //
     // 顺序有讲究：先改地址（同时更新 L3/L4 校验和），再改端口。
     // 每一步失败都直接放行 —— 半改的包比不改更糟。
@@ -804,7 +840,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    // 7. 塞回本机：127/8 是本机地址，redirect 到 lo 后由协议栈本地投递
+    // 8. 塞回本机：127/8 是本机地址，redirect 到 lo 后由协议栈本地投递
     //
     // SAFETY: `ctx` 有效；`lo_ifindex` 已校验非 0；helper 无副作用。
     unsafe { bpf_redirect(lo_ifindex, REDIRECT_FLAGS) as i32 }
