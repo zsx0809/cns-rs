@@ -419,14 +419,23 @@ impl EbpfManager {
     /// `Ebpf`。手写 `BPF_PROG_ATTACH` 需要的是裸 fd，而解挂时 `Ebpf` 可能
     /// 已经被 drop。dup 一份自己持有，Drop 时统一 close。
     fn take_prog_fd(bpf: &mut Ebpf, name: &str) -> Result<RawFd, EbpfError> {
-        // 按程序名取出，但 attach 走手写 syscall —— 所以只要拿到 fd。
         let prog = bpf
             .program_mut(name)
             .ok_or_else(|| EbpfError::Elf(name.to_string()))?;
 
-        // 不同程序类型的 ProgramFd 都实现 AsFd；用宏统一处理三种类型。
-        macro_rules! dup_fd {
+        // 【必须先 load()，再 fd()】
+        //
+        // `Ebpf::load()` 只做 ELF 解析、map 创建与重定位 —— 程序本身**还没**
+        // 进内核。不调 `prog.load()` 直接 `fd()` 会得到
+        //   `the program is not loaded`
+        // （实机踩到：启动日志里 eBPF 初始化失败，就是这一条）。
+        //
+        // 我们的 attach 走手写 `BPF_PROG_ATTACH`，aya 的 `attach()` 用不上，
+        // 但 `load()` 这一步仍是必需的 —— 它才真正发 `BPF_PROG_LOAD`。
+        macro_rules! load_then_dup {
             ($p:expr) => {{
+                $p.load()
+                    .map_err(|e| EbpfError::Load(format!("{name} load: {e}")))?;
                 let fd = $p.fd().map_err(|e| EbpfError::Load(format!("{name} fd: {e}")))?;
                 let raw = fd.as_fd().as_raw_fd();
                 // SAFETY: `raw` 是有效 fd；dup 返回新 fd 或 -1。
@@ -439,8 +448,8 @@ impl EbpfManager {
         }
 
         match prog {
-            aya::programs::Program::CgroupSockAddr(p) => dup_fd!(p),
-            aya::programs::Program::SockOps(p) => dup_fd!(p),
+            aya::programs::Program::CgroupSockAddr(p) => load_then_dup!(p),
+            aya::programs::Program::SockOps(p) => load_then_dup!(p),
             _ => Err(EbpfError::Load(format!(
                 "{name} 类型不符：期望 cgroup_sock_addr / sock_ops"
             ))),
@@ -486,6 +495,11 @@ impl EbpfManager {
                 )))
             }
         };
+
+        // 同 cgroup 那边：`Ebpf::load()` 只是解析，程序还没进内核。
+        // 不 load 直接 attach 会得到 `the program is not loaded`。
+        prog.load()
+            .map_err(|e| EbpfError::Load(format!("{PROG_TC_EGRESS} load: {e}")))?;
 
         let ifaces = Self::list_ifaces();
         if ifaces.is_empty() {
