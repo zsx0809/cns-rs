@@ -491,8 +491,8 @@ async fn main() -> anyhow::Result<()> {
                 // 全 0 = 程序根本没被执行；enter>0 而 pass_gate=0 = 心跳或开关没就绪。
                 if let Some(d) = dbg_mgr.debug_counters() {
                     info!(
-                        "dbg tc enter={} gate={} udp={} rev={} fwd={} written={}",
-                        d[0], d[1], d[2], d[3], d[4], d[5]
+                        "dbg tc enter={} gate={} udp={} rev={} fwd={} written={} redir={} no_lo={} tok_dst={} lo_dst={}",
+                        d[0], d[1], d[2], d[3], d[4], d[5], d[8], d[9], d[10], d[11]
                     );
                 }
             }

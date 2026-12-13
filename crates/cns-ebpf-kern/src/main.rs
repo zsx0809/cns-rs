@@ -143,8 +143,12 @@ static TOKEN_REV: LruHashMap<TokenRevKey, TokenValue> =
 /// 5 = token 表写入成功
 /// 6 = rewrite 完成（含 redirect）
 /// 7 = 因 dst 是 token / 中继端口 / loopback 而放行
+/// 8 = redirect_to_lo 拿到 lo ifindex 并调用 bpf_redirect
+/// 9 = redirect_to_lo 拿不到 lo ifindex（走了 fallback）
+/// 10 = 正向判据命中「dst 已在 token 前缀内」（说明第二次经过）
+/// 11 = 正向判据命中「dst 是 loopback 但非 token」
 #[map(name = "cns_dbg_cnt")]
-static DBG: PerCpuArray<u64> = PerCpuArray::with_max_entries(8, 0);
+static DBG: PerCpuArray<u64> = PerCpuArray::with_max_entries(12, 0);
 
 /// 给调试计数器 +1。
 #[inline(always)]
@@ -741,9 +745,15 @@ fn redirect_to_lo() -> i32 {
     match cfg(CFG_LO_IFINDEX) {
         // flags = 0：从 egress 方向注入。`BPF_F_INGRESS` 是给 ingress 用的，
         // 在 egress 钩子里传它会失败。
-        Some(lo) if lo != 0 => unsafe { bpf_redirect(lo, 0u64) as i32 },
+        Some(lo) if lo != 0 => {
+            dbg_bump(8);
+            unsafe { bpf_redirect(lo, 0u64) as i32 }
+        }
         // 拿不到 lo 的 ifindex 就保持原行为（包会被丢弃，但不至于改错方向）。
-        _ => TC_ACT_REDIRECT_FALLBACK,
+        _ => {
+            dbg_bump(9);
+            TC_ACT_REDIRECT_FALLBACK
+        }
     }
 }
 
@@ -1082,9 +1092,11 @@ fn handle_forward(ctx: &TcContext) -> i32 {
                 original_addr[3],
             ]);
             if is_token_addr_v4(d) {
+                dbg_bump(10);
                 return TC_ACT_OK;
             }
             if is_v4_loopback(d) || is_v4_linklocal(d) {
+                dbg_bump(11);
                 return TC_ACT_OK;
             }
         }

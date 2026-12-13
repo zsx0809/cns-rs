@@ -779,11 +779,11 @@ impl EbpfManager {
     ///
     /// 返回 8 个值，语义见内核程序的 `DBG` map 注释。
     /// 排查完就删掉 —— 这不是长期接口。
-    pub fn debug_counters(&self) -> Option<[u64; 8]> {
+    pub fn debug_counters(&self) -> Option<[u64; 12]> {
         let mut guard = self.bpf.lock().ok()?;
         let map = guard.map_mut("cns_dbg_cnt")?;
         let arr: aya::maps::PerCpuArray<_, u64> = aya::maps::PerCpuArray::try_from(map).ok()?;
-        let mut out = [0u64; 8];
+        let mut out = [0u64; 12];
         for (i, slot) in out.iter_mut().enumerate() {
             let v = arr.get(&(i as u32), 0).ok()?;
             // 多核要累加（PerCpuValues 可 Deref 到 &[u64]）。
