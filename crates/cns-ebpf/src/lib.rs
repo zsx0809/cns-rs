@@ -753,6 +753,47 @@ impl EbpfManager {
     pub fn udp_hijack_active(&self) -> bool {
         self.tc_attached
     }
+
+    /// 立即关闭 UDP 接管：摘掉所有网卡上的 TC 程序，并把配置开关置 0。
+    ///
+    /// # 什么时候必须调这个
+    ///
+    /// 用户态 UDP 中继起不来时（端口被占、隧道建不起来）。此时 TC 若继续把
+    /// UDP 改写到没人监听的端口，内核会回 ICMP port unreachable —— **全机
+    /// UDP（含 DNS）直接失效**，比不挂 TC 严重得多。
+    ///
+    /// 实机踩到过：TC 挂上但 relay 没起，`/proc/net/snmp` 的 `Udp NoPorts`
+    /// 一路涨，表现为「开了代理所有 App 都解析不了域名」。
+    ///
+    /// # 顺序
+    ///
+    /// 先置配置开关（内核程序立刻 fail-open 走放行），再摘 filter。
+    /// 反过来会有一个极短窗口：filter 还在、但已判定为「不该接管」——
+    /// 这个方向是安全的（fail-open 就是放行）。
+    pub fn disable_udp_hijack(&self) {
+        // 1. 先把内核侧的 UDP 开关关掉（TC 程序下一次执行就放行）
+        if let Ok(mut guard) = self.bpf.lock() {
+            if let Some(map) = guard.map_mut(MAP_CONFIG) {
+                if let Ok(mut arr) = aya::maps::Array::<_, u32>::try_from(map) {
+                    let _ = arr.set(CFG_UDP_ON, &0u32, 0);
+                }
+            }
+        }
+
+        // 2. 再摘掉各网卡上的 filter
+        for iface in Self::list_ifaces() {
+            let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
+                continue;
+            };
+            let _ = tc::qdisc_detach_program(
+                cname.as_c_str(),
+                TcAttachType::Egress.into(),
+                PROG_TC_EGRESS,
+            );
+        }
+
+        warn!("UDP 接管已关闭（TC filter 已摘除，UDP 退回直连）");
+    }
 }
 
 impl Drop for EbpfManager {

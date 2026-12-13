@@ -3,10 +3,10 @@ use cns_client::config::ClientConfig;
 use cns_client::ebpf::EbpfManager;
 use cns_client::inbound::{
     apply_process_gid, get_original_dst_with_ebpf, register_associate, Socks5Command,
-    Socks5Handshake, UdpAssociates, UdpRelay,
+    Socks5Handshake, TcUdpRelay, UdpAssociates, UdpRelay,
 };
 use cns_client::logutil::info_throttled;
-use cns_client::outbound::CnsClientTunnel;
+use cns_client::outbound::{CnsClientTunnel, MuxTunnel};
 use cns_core::crypto::CuteBiCipher;
 use cns_core::transport::{create_tcp_listener, tune_tcp_stream, BufferPool, ListenOptions};
 use std::fs;
@@ -332,6 +332,59 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         });
+    }
+
+    // ---- 3c. TC 劫持的 UDP 中继 ----
+    //
+    // 【这一块不能省】TC 程序把出站 UDP 改写到 127.a.b.c:udp_relay_port，
+    // 若用户态没有监听那个端口，内核会回 ICMP port unreachable —— 全机 UDP
+    // （含 DNS）直接失效。实测踩到过：TC 挂上但 relay 没起，
+    // `/proc/net/snmp` 的 `Udp NoPorts` 一路涨。
+    //
+    // 所以「挂 TC」与「起 relay」必须原子：只要 udp_hijack_active 为真，
+    // 就必须把 relay 拉起来；relay 起不来就立刻关掉 UDP 接管。
+    if ebpf_mgr.udp_hijack_active() {
+        let relay_port = tproxy_port.unwrap_or(7750).wrapping_add(1);
+        // 走 httpUDP 隧道：开一条 mux，回包从 channel 出来
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        match MuxTunnel::open(&config, &cipher, Some(tx.clone())).await {
+            Ok(tunnel) => match TcUdpRelay::bind(relay_port, Arc::clone(&ebpf_mgr), tx).await {
+                Ok(relay) => {
+                    info!("TC UDP relay listening on 0.0.0.0:{relay_port}");
+                    let relay = Arc::new(relay);
+
+                    // 隧道回包 → 发给 App
+                    let r2 = Arc::clone(&relay);
+                    let mut rx = rx;
+                    handles.push(tokio::spawn(async move {
+                        while let Some(pkt) = rx.recv().await {
+                            let _ = r2.deliver_from_tunnel(&pkt);
+                        }
+                    }));
+
+                    // 收包主循环
+                    let r3 = Arc::clone(&relay);
+                    handles.push(tokio::spawn(async move {
+                        if let Err(e) = r3.run().await {
+                            warn!("TC UDP relay exited: {e}");
+                        }
+                    }));
+
+                    // tunnel 由回包通道持有，这里不需要额外保活
+                    let _ = tunnel;
+                }
+                Err(e) => {
+                    // 【关键】relay 起不来必须立刻关掉 UDP 接管，
+                    // 否则 UDP 会被改写到没人听的端口 —— 比不挂更糟。
+                    warn!("TC UDP relay 绑定失败：{e}；立即关闭 UDP 接管");
+                    ebpf_mgr.disable_udp_hijack();
+                }
+            },
+            Err(e) => {
+                warn!("TC UDP relay 隧道建立失败：{e}；关闭 UDP 接管");
+                ebpf_mgr.disable_udp_hijack();
+            }
+        }
     }
 
     // ---- 4. 启动各 inbound ----
