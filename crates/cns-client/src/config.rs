@@ -94,7 +94,7 @@ pub struct ClientConfig {
     /// # 首选 / 兜底
     ///
     /// 这里指定的上游是**首选组**，服务端配置的 `dns_upstream` 列表是**备用组**
-    /// （让后 200ms 才发出）。默认 v6 首选、v4 兜底：v6 出口正常时 v4 那条
+    /// （让后一个 RTT，约 20ms，才发出）。默认 v6 首选、v4 兜底：v6 出口正常时 v4 那条
     /// 根本不会发出去，v6 断掉时自动落到 v4，不会让 DNS 全挂。
     #[serde(default = "default_dns_upstream")]
     pub dns_upstream: String,
@@ -129,7 +129,7 @@ fn default_pool_cap() -> usize {
 }
 fn default_dns_upstream() -> String {
     // v6 首选。服务端把这里指定的上游当**首选组**立即发出，配置里的
-    // `dns_upstream` 列表作为备用组让后 200ms —— 所以 v6 挂掉时会自动落到 v4。
+    // `dns_upstream` 列表作为备用组让后一个 RTT（约 20ms）—— 所以 v6 挂掉时会自动落到 v4。
     "[2001:4860:4860::8888]:53".to_string()
 }
 

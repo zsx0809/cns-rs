@@ -17,11 +17,31 @@ const MAX_DNS_MSG: usize = 4096;
 const MAX_QUERIES_PER_SESSION: usize = 64;
 /// 备用上游相对首选上游的让后时长。
 ///
-/// 实测服务端到 v4/v6 公网 DNS 的 RTT 几乎相同（都在 15ms 量级），纯竞速
-/// 会让「优先 v6」退化成抛硬币 —— 谁的网络抖动小谁赢，与配置顺序无关。
-/// 所以首选组立即发出、备用组让后 200ms（RFC 8305 的经典值）：
-/// 首选健康时备用根本发不出去，首选挂了才轮到它。
-const FALLBACK_STAGGER: Duration = Duration::from_millis(200);
+/// # 取值依据：一个 RTT，不是 RFC 8305 的 250ms
+///
+/// Happy Eyeballs 的 250ms 是给 **TCP 握手**用的 —— 那个数值要覆盖 SYN
+/// 丢失后的重传窗口，而 SYN 重传是秒级的，所以起步窗口只能给大。
+///
+/// 这里的查询是 **UDP 单包一问一答**：没有握手、没有重传。所以尺度只有 RTT。
+/// 实测服务端到公网 v4/v6 DNS 都在 15ms 量级，取 20ms 约等于 1.3 个 RTT：
+/// 首选正常时答案已经在路上、备用还来不及发出；首选丢包时只多等 20ms。
+///
+/// 【为什么不取更大】UDP 不重传 —— 首选丢包就永远不会应答，此时整个解析
+/// 只能等备用组接管，而备用组要等满窗口才开始发。窗口直接叠加到用户可感知
+/// 的首屏延迟上：
+///
+/// ```text
+/// 首选丢包 + 200ms 窗口 → 200 + 15 = 215ms
+/// 首选丢包 +  20ms 窗口 →  20 + 15 =  35ms
+/// ```
+///
+/// 跨境链路丢包率不低，这 180ms 差别会稳定出现在每次冷查询上。
+///
+/// 【代价】上游的**递归**解析（未缓存域名）耗时远超一个 RTT，此时备用组
+/// 会在首选还没答完时就发出，等价于两组竞速。这是可接受的：v6/v4 两条
+/// 上游都是 Google/Cloudflare 的公共递归，答案一致，竞速只带来更低延迟；
+/// 「优先 v6」在缓存命中的热路径上依然成立。
+const FALLBACK_STAGGER: Duration = Duration::from_millis(20);
 /// 两组上游合计的并发上限（含让后任务）
 const MAX_UPSTREAMS: usize = 4;
 
@@ -280,7 +300,7 @@ async fn resolve_upstream_groups(
 
     // 客户端上游完全不可用（或被守卫拒绝）时，备用组就是唯一的上游。
     // 此时**不能**让它继续让后 —— 首选组是空的，没有人会在前面答话，
-    // 让后只会让每次查询白等 200ms。
+    // 让后只会让每次查询白等一个窗口。
     let mut primary = primary;
     if primary.is_empty() {
         primary = std::mem::take(&mut backup);
@@ -306,6 +326,31 @@ async fn query_upstream_dns(
     query: &[u8],
     overall_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
+    query_upstream_dns_staggered(
+        sockets,
+        upstreams,
+        fallback,
+        query,
+        overall_timeout,
+        FALLBACK_STAGGER,
+    )
+    .await
+}
+
+/// [query_upstream_dns] 的可注入让后窗口版本。
+///
+/// 生产调用永远走 [FALLBACK_STAGGER]（20ms）。测试需要别的窗口，因为
+/// 20ms 与 loopback 往返延迟同量级 —— 「首选健康时不该等满窗口」这类
+/// 断言会被调度抖动打成随机失败。把窗口作为参数注入，测试就能用远大于
+/// loopback 抖动的值来稳定验证时序语义，而不是靠运气。
+async fn query_upstream_dns_staggered(
+    sockets: &UpstreamSockets,
+    upstreams: &[SocketAddr],
+    fallback: &[SocketAddr],
+    query: &[u8],
+    overall_timeout: Duration,
+    fallback_stagger: Duration,
+) -> io::Result<Vec<u8>> {
     let hard_cap = overall_timeout.min(Duration::from_secs(5));
     let deadline = Instant::now() + hard_cap;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -326,7 +371,7 @@ async fn query_upstream_dns(
             fallback
                 .iter()
                 .take(MAX_UPSTREAMS.saturating_sub(upstreams.len().min(MAX_UPSTREAMS)))
-                .map(|up| (*up, FALLBACK_STAGGER)),
+                .map(|up| (*up, fallback_stagger)),
         );
 
     for (up, stagger) in plan {
@@ -704,28 +749,36 @@ mod tests {
 
     /// 备用组必须让后，不能与首选组抢答。
     ///
-    /// `FALLBACK_STAGGER = 200ms` 是「优先 v6、v4 兜底」的全部实现 ——
-    /// 首选组健康时备用组根本发不出去。这条测试用「首选静默 + 备用存活」
-    /// 钉住：答案只能在让后窗口结束后到达，绝不可能秒回。
+    /// 让后窗口是「优先 v6、v4 兜底」的全部实现 —— 首选组健康时备用组
+    /// 根本发不出去。这条测试用「首选静默 + 备用存活」钉住：答案只能在
+    /// 让后窗口结束后到达，绝不可能秒回。
+    ///
+    /// 窗口注入成 150ms（而不是生产的 20ms）：loopback 往返本身就有抖动，
+    /// 30ms 以内无法区分「等了窗口」和「刚好慢」，断言会变成随机失败。
+    /// 这里验证的是**时序语义**，不是那个具体常量值。
     #[tokio::test]
     async fn fallback_group_waits_for_stagger_before_answering() {
+        const TEST_STAGGER: Duration = Duration::from_millis(150);
         let silent = silent_dns().await;
         let live = fake_dns().await;
         let sockets = UpstreamSockets::default();
 
         let started = Instant::now();
-        let ans =
-            query_upstream_dns(&sockets, &[silent], &[live], &dns_query(b"fb.test", false), Duration::from_secs(3))
-                .await
-                .expect("fallback upstream must eventually answer");
+        let ans = query_upstream_dns_staggered(
+            &sockets,
+            &[silent],
+            &[live],
+            &dns_query(b"fb.test", false),
+            Duration::from_secs(3),
+            TEST_STAGGER,
+        )
+        .await
+        .expect("fallback upstream must eventually answer");
         let waited = started.elapsed();
         assert!(ans.len() >= 12);
+        assert!(waited >= TEST_STAGGER, "备用组必须等满让后窗口，实际只用 {waited:?}");
         assert!(
-            waited >= FALLBACK_STAGGER,
-            "备用组必须等满让后窗口，实际只用 {waited:?}"
-        );
-        assert!(
-            waited < FALLBACK_STAGGER + Duration::from_secs(2),
+            waited < TEST_STAGGER + Duration::from_secs(2),
             "让后不该把总延迟拖到超时：{waited:?}"
         );
     }
@@ -735,23 +788,26 @@ mod tests {
     /// 首选存活时答案必须远早于让后窗口到达；让后任务此刻还没醒来就被 abort。
     #[tokio::test]
     async fn healthy_primary_suppresses_fallback_send() {
+        // 窗口取 500ms：远大于 loopback 往返，首选若正常必然赢在窗口之前。
+        const TEST_STAGGER: Duration = Duration::from_millis(500);
         let live = fake_dns().await;
         let counter = silent_dns().await;
         let sockets = UpstreamSockets::default();
 
         let started = Instant::now();
-        let ans = query_upstream_dns(
+        let ans = query_upstream_dns_staggered(
             &sockets,
             &[live],
             &[counter],
             &dns_query(b"fast.test", false),
             Duration::from_secs(3),
+            TEST_STAGGER,
         )
         .await
         .expect("primary must answer");
         let waited = started.elapsed();
         assert!(ans.len() >= 12);
-        assert!(waited < FALLBACK_STAGGER, "首选健康时不该等让后窗口：{waited:?}");
+        assert!(waited < TEST_STAGGER, "首选健康时不该等让后窗口：{waited:?}");
         // 让后任务已被 abort，池里不该残留备用上游的 socket
         assert!(sockets.cached() <= 4, "socket pool leaked: {}", sockets.cached());
     }
@@ -759,7 +815,7 @@ mod tests {
     /// 首选组为空时，备用组必须立刻顶上，不能继续让后。
     ///
     /// 旧实现在这里会「客户端上游被守卫拒绝 -> 整段回落到配置列表」，
-    /// 新实现必须保证回落之后**不再**叠加让后，否则每次查询白等 200ms。
+    /// 新实现必须保证回落之后**不再**叠加让后，否则每次查询白等一个窗口。
     #[tokio::test]
     async fn empty_primary_promotes_fallback_without_stagger() {
         let live = fake_dns().await.to_string();
@@ -784,6 +840,32 @@ mod tests {
                 .expect("upstreams");
         assert_eq!(primary.len(), 1);
         assert!(backup.is_empty(), "重复上游必须去掉：{backup:?}");
+    }
+
+    /// 生产让后窗口必须是一个 RTT 量级，不能退回到 Happy Eyeballs 的 250ms。
+    ///
+    /// # 为什么钉住这个值
+    ///
+    /// 曾经这里写的是 200ms —— 直接照抄 RFC 8305。但那个数值是给 **TCP 握手**
+    /// 的，要覆盖 SYN 重传窗口；本场景是 UDP 单包查询，**不重传**：
+    /// 首选丢包就永远不应答，整条解析只能等备用组，而备用组要等满窗口才发。
+    /// 于是窗口长度直接叠加到用户可感知的延迟上（200+15 vs 20+15）。
+    ///
+    /// 上界 50ms 的依据：服务端到公网 DNS 实测 15ms 量级，1.3~3 个 RTT
+    /// 足够让健康的首选抢在备用之前答完。超过这个量级就等于把「优先」
+    /// 变成了「丢包时必然多等一截」。
+    #[test]
+    fn staggered_window_stays_within_one_rtt() {
+        assert!(
+            FALLBACK_STAGGER <= Duration::from_millis(50),
+            "让后窗口 {:?} 过大：UDP 不重传，窗口直接叠加到丢包时的解析延迟",
+            FALLBACK_STAGGER
+        );
+        assert!(
+            FALLBACK_STAGGER >= Duration::from_millis(5),
+            "让后窗口 {:?} 太小：与 loopback/同机房抖动同量级，首选会被备用抢答",
+            FALLBACK_STAGGER
+        );
     }
 
     #[tokio::test]

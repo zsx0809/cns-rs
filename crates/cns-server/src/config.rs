@@ -174,8 +174,8 @@ fn default_dial_timeout() -> u64 {
 fn default_dns_upstream() -> Vec<String> {
     // 顺序即优先级：v6 首选、v4 兜底。
     //
-    // `handle_dns_tcp_over_udp` 把前 N 个当首选组立即发出、其余让后 200ms，
-    // 所以列表头部的 v6 上游健康时，v4 那条根本发不出去。
+    // `handle_dns_tcp_over_udp` 把前 N 个当首选组立即发出、其余让后一个 RTT
+    // （20ms），所以列表头部的 v6 上游健康时，v4 那条基本发不出去。
     //
     // 为什么优先 v6：服务端在英国，v6 出口是原生线路（实测 ping6 9.7ms），
     // v4 上游同样可达但走的是另一条路由；两者 RTT 相近，选 v6 是为了与
