@@ -100,22 +100,17 @@ static COOKIE_DST: LruHashMap<u64, OrigDst> = LruHashMap::with_max_entries(ENTRI
 static TUPLE_DST: LruHashMap<ClientTuple, OrigDst> =
     LruHashMap::with_max_entries(ENTRIES_TUPLE_DST, 0);
 
-/// 正向表：原始目标身份 → token 值。
+/// 反向表：token 地址 → 原始目标。
 ///
-/// # 为什么 key 是「身份」而不是自增编号
+/// # 为什么只有反向表，没有正向表
 ///
-/// 自增编号会让每个包换一个 token：同一目标的连续数据报被拆成多份，
-/// 回包时得维护多份会话，QUIC 多帧与 TCP 重传会互相覆盖。
-/// 这里用 `hash(ifindex, family, proto, client, original)` 作 key ——
-/// 纯函数、天然幂等，同一个 App 到同一个目标永远拿同一个 token。
-#[map(name = "cns_token_fwd_map")]
-static TOKEN_FWD: LruHashMap<TokenKey, TokenValue> =
-    LruHashMap::with_max_entries(ENTRIES_TOKEN, 0);
-
-/// 反向表：token 地址 + 客户端 → 原始目标。
+/// token 由 `hash(ifindex, family, proto, client, original)` 直接算出 ——
+/// **纯函数，天然幂等**，同一个 App 到同一个目标永远得到同一个 token，
+/// 不需要先查表确认。正向表（身份 → token）没有任何读取方：内核出站时
+/// 直接算，用户态只按 token 反查目标。留着它等于每个出站包都多一次
+/// `map_update`、多一次 44 字节 key 的栈拷贝。
 ///
-/// 与 [`TOKEN_FWD`] 一一对应：出站时写正向（查是否已有）并写反向，
-/// 回程（egress）按 token 地址查反向还原源地址。
+/// 出站写本表，回程（egress）与用户态 relay 按 token 地址查本表还原目标。
 #[map(name = "cns_token_rev_map")]
 static TOKEN_REV: LruHashMap<TokenRevKey, TokenValue> =
     LruHashMap::with_max_entries(ENTRIES_TOKEN, 0);
@@ -962,9 +957,20 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
     Some((src, dst))
 }
 
+/// 【`#[inline(always)]` 是必须的，不是优化】
+///
+/// 内核 BPF 的 `BPF-to-BPF` 调用**最多传 5 个参数**。第 6 个起 LLVM 会写到
+/// `r11 - 8` 开始的 outgoing 参数区，而 `r11` 在 eBPF 里是只读帧指针，
+/// verifier 直接报 `R11 is invalid`。实测出现在 `call pc+256` 之后，
+/// `stack depth 368` 只是伴随现象，不是根因。
+///
+/// 这些函数收的地址/端口都是「已经在寄存器里的标量」，内联后没有任何
+/// 真实调用，问题从根上消失。
+///
 /// **ingress**：App 发出的 UDP → 改写目的地址为 token。
 ///
 /// 判据：`dst` 不在 token 前缀内（是真实目标），且端口不是中继端口。
+#[inline(always)]
 fn handle_ingress(ctx: &TcContext) -> i32 {
     let Some((l3, family, _proto, l4)) = parse_packet(ctx) else {
         return TC_ACT_OK;
@@ -1033,14 +1039,13 @@ fn handle_ingress(ctx: &TcContext) -> i32 {
 
     // ---- 算 token、写表、改写 ----
     //
-    // 【整块拆成独立函数】不拆的话 key(44) + val(28) + rev_key(20) +
-    // client_addr/original_addr/token16(各16) 会同时占栈，实测栈深冲到
-    // 368 字节；再往上 LLVM 会用 r11（eBPF 只读帧指针）压栈，
-    // verifier 报 `R11 is invalid`。拆出去后大对象的作用域互不重叠。
+    // 拆成独立函数只为可读性；整条路径现在全是 `#[inline(always)]`，
+    // LLVM 会把它折叠回本函数，不产生任何 `BPF-to-BPF` 调用。
     ingress_rewrite(ctx, l3, l4, family, &client_addr, &original_addr, client_port, original_port)
 }
 
-/// ingress 的后半段：算 token、写两张表、改写包。单独成函数压栈。
+/// ingress 的后半段：算 token、写 token 表、改写包。
+#[inline(always)]
 fn ingress_rewrite(
     ctx: &TcContext,
     l3: usize,
@@ -1057,7 +1062,7 @@ fn ingress_rewrite(
     };
 
     // 【ifindex 恒填 0】aya 0.3 的 `TcContext` 不暴露 `skb->ifindex`，也
-    // 没有访问器。反表 key 本来就不含 ifindex（查询方拿不到），正向表让它
+    // 没有访问器。token 表 key 本来就不含 ifindex（查询方拿不到），让它
     // 参与 hash 只为「换网卡后重新分配 token」——收益抵不上拿不到值。
     // 填 0 的安全后果：同一 App 到同一目标在不同网卡共用同一 token，
     // 而 token 只标记 (client, target) 对，与出口网卡无关。
@@ -1065,7 +1070,6 @@ fn ingress_rewrite(
 
     let token16 = build_token(&key, family);
 
-    // 正向表：身份 → token 值
     let val = TokenValue {
         family,
         protocol: IPPROTO_UDP,
@@ -1075,10 +1079,6 @@ fn ingress_rewrite(
         original_addr: *original_addr,
         generation: 1,
     };
-    if TOKEN_FWD.insert(&key, &val, 0).is_err() {
-        // 写不进表就不要改写包 —— 否则包会被送到中继但查不到目标，等于静默丢包。
-        return TC_ACT_OK;
-    }
 
     // 反向表：token 地址 → 原始目标。key 只由 token 构成（查询方拿不到身份）。
     let rev_key = if family == AF_INET {
@@ -1095,19 +1095,11 @@ fn ingress_rewrite(
         return TC_ACT_OK;
     }
 
-    rewrite_dst(
-        ctx,
-        l3,
-        l4,
-        family,
-        original_addr,
-        &token16,
-        original_port,
-        to_net16(relay_port),
-    )
+    rewrite_dst(ctx, l3, l4, family, original_addr, &token16, original_port, to_net16(relay_port))
 }
 
-/// 构造正向表 key。
+/// 构造 token hash 的输入 key。
+#[inline(always)]
 fn build_key(
     family: u8,
     client_addr: &[u8; 16],
@@ -1139,6 +1131,7 @@ fn build_key(
 }
 
 /// 由 key 算出 token 的 16 字节表示。
+#[inline(always)]
 fn build_token(key: &TokenKey, family: u8) -> [u8; 16] {
     let h1 = hash_token_key(key, 0);
     if family == AF_INET {
@@ -1153,6 +1146,7 @@ fn build_token(key: &TokenKey, family: u8) -> [u8; 16] {
 /// **egress**：中继回程 → 把 token 源地址还原成原始目标。
 ///
 /// 判据：`src` 在 token 前缀内，且 `src_port == 中继端口`。
+#[inline(always)]
 fn handle_egress(ctx: &TcContext) -> i32 {
     let Some((l3, family, _proto, l4)) = parse_packet(ctx) else {
         return TC_ACT_OK;
@@ -1211,6 +1205,7 @@ fn handle_egress(ctx: &TcContext) -> i32 {
 ///
 /// 任何「可能改动 skb」的 helper 调用之后，直接包指针就失效。所以所有值
 /// 必须**先读进标量**再调 helper，本函数只接收标量与数组。
+#[inline(always)]
 fn rewrite_dst(
     ctx: &TcContext,
     l3: usize,
@@ -1229,6 +1224,7 @@ fn rewrite_dst(
 }
 
 /// 改写源地址与端口。
+#[inline(always)]
 fn rewrite_src(
     ctx: &TcContext,
     l3: usize,
@@ -1257,6 +1253,7 @@ fn rewrite_src(
 ///
 /// 拆成两个函数后，循环边界全是编译期常量，每个 `old_addr[N]` 都是常量
 /// 偏移，verifier 一次通过。
+#[inline(always)]
 fn write_addr_v4(
     ctx: &TcContext,
     addr_off: usize,
@@ -1316,6 +1313,7 @@ fn write_addr_v4(
 /// 【必须完全展开，不能写 `while k < 4`】即使 `k` 的边界是常量，`k * 4`
 /// 作为栈数组下标仍是 verifier 眼里的动态索引，会被拒绝。四个分段的
 /// 偏移必须逐个写成字面量。
+#[inline(always)]
 fn write_addr_v6(
     ctx: &TcContext,
     addr_off: usize,

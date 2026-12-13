@@ -73,9 +73,7 @@ pub const MAP_CONFIG: &str = "cns_config_map";
 pub const MAP_ALLOW_IP: &str = "cns_allow_ip_map";
 pub const MAP_COOKIE_DST: &str = "cns_cookie_dst_map";
 pub const MAP_TUPLE_DST: &str = "cns_tuple_dst_map";
-/// 正向表：原始目标身份 → token 值（含 token 地址与端口）
-pub const MAP_TOKEN_FWD: &str = "cns_token_fwd_map";
-/// 反向表：token 地址 + 客户端 → 原始目标
+/// token 表：token 地址 → 原始目标。出站写、回程与用户态读，双向唯一一张表。
 pub const MAP_TOKEN_REV: &str = "cns_token_rev_map";
 pub const MAP_HEARTBEAT: &str = "cns_heartbeat_map";
 
@@ -298,7 +296,7 @@ impl AllowIpKey {
 // * **v6**：`fd7a:7374:6572:6973::/64` + 后 64 位双 hash。ULA 段（`fd00::/8`）
 //   按 RFC 4193 就是给私有用途的，公网不会路由，本机路由表天然可达。
 //
-// hash 输入的 `OriginalKey` 含 `(ifindex, family, protocol, client, original)`，
+// hash 输入的 `TokenKey` 含 `(ifindex, family, protocol, client, original)`，
 // 所以**同一个 App 到同一个目标永远拿到同一个 token**，回包能稳定反查；
 // 而不同 App / 不同目标几乎不可能撞。
 //
@@ -306,7 +304,7 @@ impl AllowIpKey {
 //
 // 自增会让每个包换一个地址：同一目标的连续数据报被拆成多份 token，
 // 回包时得维护多份会话，且 TCP 重传 / QUIC 多帧会互相覆盖。
-// hash 是纯函数，天然幂等，两张表（正向/反向）一一对应。
+// hash 是纯函数，天然幂等，出站只需写一张 token 表。
 
 /// IPv4 token 前缀：`127.128.0.0/9`。前 9 位固定，后 23 位放 hash。
 pub const TOKEN_IPV4_PREFIX: [u8; 4] = [127, 128, 0, 0];
@@ -324,9 +322,6 @@ pub const TOKEN_IPV4_HOST_BITS: u32 = 23;
 pub const TOKEN_IPV6_PREFIX: [u8; 16] = [
     0xfd, 0x7a, 0x73, 0x74, 0x65, 0x72, 0x69, 0x73, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
-
-/// IPv6 token 的前缀字节数（前 8 字节固定，后 8 字节放双 hash）。
-pub const TOKEN_IPV6_PREFIX_BYTES: usize = 8;
 
 /// 地址族常量。
 pub const AF_INET: u8 = 2;
@@ -470,7 +465,7 @@ pub struct TokenValue {
 ///
 /// `const fn` 是必须的：内核程序在 verifier 侧要求全静态，运行时用不可变
 /// 的常量参数折叠能省一次完整计算。
-#[inline]
+#[inline(always)]
 pub const fn hash_token_key(key: &TokenKey, salt: u32) -> u32 {
     // 【按字段喂入，不对整个结构体做字节循环】
     //
@@ -503,7 +498,7 @@ pub const fn hash_token_key(key: &TokenKey, salt: u32) -> u32 {
 }
 
 /// FNV 步进一个 u32（4 字节，字面量展开）。
-#[inline]
+#[inline(always)]
 const fn mix_u32(mut h: u32, v: u32) -> u32 {
     let b = v.to_ne_bytes();
     h ^= b[0] as u32;
@@ -517,7 +512,7 @@ const fn mix_u32(mut h: u32, v: u32) -> u32 {
 }
 
 /// FNV 步进 16 字节地址。16 步全部手写，绝不出现运行时循环。
-#[inline]
+#[inline(always)]
 const fn mix_addr16(mut h: u32, a: &[u8; 16]) -> u32 {
     h ^= a[0] as u32;
     h = h.wrapping_mul(16_777_619);
@@ -558,7 +553,7 @@ const fn mix_addr16(mut h: u32, a: &[u8; 16]) -> u32 {
 ///
 /// hash 只取低 23 位塞进前缀主机位。**避开两个边界**：全 0（会撞 `x.x.x.0`
 /// 网段地址）与全 1（会撞广播），退回 hash 置换后的另一段。
-#[inline]
+#[inline(always)]
 pub const fn token_addr_v4(hash: u32) -> u32 {
     let host = hash & 0x007F_FFFF;
     let host = if host == 0 || host == 0x007F_FFFF {
@@ -572,14 +567,14 @@ pub const fn token_addr_v4(hash: u32) -> u32 {
 }
 
 /// 地址（网络序 u32）是否落在 IPv4 token 前缀内。
-#[inline]
+#[inline(always)]
 pub const fn is_token_addr_v4(addr_net: u32) -> bool {
     let host = u32::from_be(addr_net);
     (host & TOKEN_IPV4_MASK) == (0x7F80_0000 & TOKEN_IPV4_MASK)
 }
 
 /// 两个 hash → IPv6 标记地址。
-#[inline]
+#[inline(always)]
 pub const fn token_addr_v6(h1: u32, h2: u32) -> [u8; 16] {
     let mut out = TOKEN_IPV6_PREFIX;
     let a = h1.to_be_bytes();
@@ -596,16 +591,18 @@ pub const fn token_addr_v6(h1: u32, h2: u32) -> [u8; 16] {
 }
 
 /// 地址是否落在 IPv6 token 前缀内（只比前 8 字节）。
-#[inline]
+#[inline(always)]
 pub const fn is_token_addr_v6(addr: &[u8; 16]) -> bool {
-    let mut i = 0;
-    while i < TOKEN_IPV6_PREFIX_BYTES {
-        if addr[i] != TOKEN_IPV6_PREFIX[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    // 【不写 `while i < 16`】verifier 对动态下标的栈访问要求可证明，
+    // 循环虽然边界恒定，但展开后每条 `addr[i]` 都是常量偏移才最稳。
+    addr[0] == TOKEN_IPV6_PREFIX[0]
+        && addr[1] == TOKEN_IPV6_PREFIX[1]
+        && addr[2] == TOKEN_IPV6_PREFIX[2]
+        && addr[3] == TOKEN_IPV6_PREFIX[3]
+        && addr[4] == TOKEN_IPV6_PREFIX[4]
+        && addr[5] == TOKEN_IPV6_PREFIX[5]
+        && addr[6] == TOKEN_IPV6_PREFIX[6]
+        && addr[7] == TOKEN_IPV6_PREFIX[7]
 }
 
 // ============================================================================
