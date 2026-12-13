@@ -743,10 +743,18 @@ fn load_u16(ctx: &TcContext, off: usize) -> Option<u16> {
 /// 加偶数偏移仍是偶数），`u16` 天然对齐。
 #[inline(always)]
 fn load_u32(ctx: &TcContext, off: usize) -> Option<u32> {
-    let lo = load_u16(ctx, off)?;
-    let hi = load_u16(ctx, off + 2)?;
-    // 两者都是「按内存原样」读出的 u16（网络序字节躺成主机序 u16）。
-    // 小端机上低地址是低位，直接拼接即可；大端机同样成立（ne 语义一致）。
+    // 【不用 `?`】`?` 在 `#[inline(always)]` 的多层嵌套里会让 LLVM 生成
+    // `if r0 != 0 goto pc-1`（跳回自身）—— verifier 直接判死循环拒绝。
+    // 显式 match 让每个失败分支都跳到最后统一返回，控制流图线性。
+    let lo = match load_u16(ctx, off) {
+        Some(v) => v,
+        None => return None,
+    };
+    let hi = match load_u16(ctx, off + 2) {
+        Some(v) => v,
+        None => return None,
+    };
+    // 两者都是「按内存原样」读出的 u16。小端机上低地址是低位，直接拼接。
     Some(((hi as u32) << 16) | lo as u32)
 }
 
@@ -756,10 +764,22 @@ fn load_u32(ctx: &TcContext, off: usize) -> Option<u32> {
 /// `bpf_skb_load_bytes`，又回到零长度那个坑。
 #[inline(always)]
 fn load_addr16(ctx: &TcContext, off: usize) -> Option<[u8; 16]> {
-    let w0 = load_u32(ctx, off)?;
-    let w1 = load_u32(ctx, off + 4)?;
-    let w2 = load_u32(ctx, off + 8)?;
-    let w3 = load_u32(ctx, off + 12)?;
+    let w0 = match load_u32(ctx, off) {
+        Some(v) => v,
+        None => return None,
+    };
+    let w1 = match load_u32(ctx, off + 4) {
+        Some(v) => v,
+        None => return None,
+    };
+    let w2 = match load_u32(ctx, off + 8) {
+        Some(v) => v,
+        None => return None,
+    };
+    let w3 = match load_u32(ctx, off + 12) {
+        Some(v) => v,
+        None => return None,
+    };
     // 按 ne 语义摊回字节（与 transmute 等价，但下标全是字面量，
     // verifier 不用推导数组边界）。
     let b0 = w0.to_ne_bytes();
