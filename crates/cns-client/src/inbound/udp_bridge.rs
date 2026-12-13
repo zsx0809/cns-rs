@@ -452,9 +452,24 @@ impl UdpBridge {
         )
         .await?;
 
+        // 【必须按服务端相反的顺序做 cipher】
+        //
+        // 服务端 `handle_dns_tcp_over_udp` 先用 `in_sub` 解密 2 字节长度前缀，
+        // 再用同一个游标继续解密报文 —— 两段共用一条连续密钥流：
+        //
+        //   let mut len_bytes = [in_buf[0], in_buf[1]];
+        //   if !cipher.is_empty() { in_sub = cipher.crypt_in_place(&mut len_bytes, in_sub); }
+        //   ...
+        //   if !cipher.is_empty() { in_sub = cipher.crypt_in_place(&mut query, in_sub); }
+        //
+        // 所以客户端也必须把 `[长度][报文]` 当成**一整段连续数据**混淆，
+        // 不能只混淆报文。只混淆报文会让服务端把明文的前两字节当成长度，
+        // 读出 `invalid DNS message length 12319`（= 0x3017，正是 DNS 事务 ID）。
         let mut framed = Vec::with_capacity(2 + query.len());
         framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
         framed.extend_from_slice(query);
+        // 单向流游标从 0 起：这条 TCP 只承载一次往返。
+        let _ = dns.cipher.crypt_in_place(&mut framed, 0);
         stream.write_all(&framed).await?;
         stream.flush().await?;
 
@@ -475,6 +490,10 @@ impl UdpBridge {
             };
         }
 
+        // 【先解密长度前缀，再据此读报文】
+        // 应答方向与服务端 `out_sub` 对称：`[长度][报文]` 共用一条连续游标。
+        // 顺序写反会拿密文长度去分配缓冲区，得到天文数字或截断。
+        let out_sub = dns.cipher.crypt_in_place(&mut len_buf, 0);
         let answer_len = u16::from_be_bytes(len_buf) as usize;
         if answer_len == 0 || answer_len > MAX_DNS_MSG {
             return Err(io::Error::new(
@@ -494,6 +513,7 @@ impl UdpBridge {
             }
         }
         let _ = stream.shutdown().await;
+        let _ = dns.cipher.crypt_in_place(&mut answer, out_sub);
         Ok(answer)
     }
 
