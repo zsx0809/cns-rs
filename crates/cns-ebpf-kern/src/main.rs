@@ -736,7 +736,7 @@ fn is_token_addr_v6_u32(w: [u32; 4]) -> bool {
 #[inline(always)]
 fn random_token_v4() -> u32 {
     // SAFETY: helper 无副作用。
-    let r = bpf_get_prandom_u32();
+    let r = unsafe { bpf_get_prandom_u32() };
     token_addr_v4(r)
 }
 
@@ -744,9 +744,9 @@ fn random_token_v4() -> u32 {
 #[inline(always)]
 fn random_token_v6() -> [u32; 4] {
     // SAFETY: helper 无副作用。
-    let h1 = bpf_get_prandom_u32();
+    let h1 = unsafe { bpf_get_prandom_u32() };
     // SAFETY: 同上。
-    let h2 = bpf_get_prandom_u32();
+    let h2 = unsafe { bpf_get_prandom_u32() };
     let bytes = token_addr_v6(h1, h2);
     [
         u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
@@ -783,7 +783,7 @@ fn udp_connect4(sa: *mut bpf_sock_addr, dst_ip4: u32, dst_port_net: u16) -> Opti
     }
 
     // SAFETY: `user_ip4` / `user_port` 对 connect4 可写。
-    let cookie = bpf_get_socket_cookie(sa as *mut core::ffi::c_void);
+    let cookie = unsafe { bpf_get_socket_cookie(sa as *mut core::ffi::c_void) };
     let token_port_net = to_net16(bridge_port);
 
     // 先看 peer 缓存里有没有现成的 token（同一 socket 重连同一目标时复用）。
@@ -867,7 +867,7 @@ fn udp_connect6(sa: *mut bpf_sock_addr, w: [u32; 4], dst_port_net: u16) -> Optio
     }
 
     // SAFETY: helper 只读上下文。
-    let cookie = bpf_get_socket_cookie(sa as *mut core::ffi::c_void);
+    let cookie = unsafe { bpf_get_socket_cookie(sa as *mut core::ffi::c_void) };
     let token_port_net = to_net16(bridge_port);
 
     let pk = UdpPeerKey::new(cookie, AF_INET6);
