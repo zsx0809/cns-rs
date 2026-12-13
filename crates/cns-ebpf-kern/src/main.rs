@@ -698,43 +698,80 @@ fn heartbeat_alive() -> bool {
     }
 }
 
-/// 读 `u16`（网络序，原样返回）。
-///
-/// 【为什么用 `load_bytes` 而不是 `load::<u16>`】`load::<T>` 对非 8 字节
-/// 对齐的类型会走 `bpf_skb_load_bytes`，而 verifier 要求栈目标缓冲区
-/// **全部字节已初始化**（反汇编里 `fp-112=mmmm????` 的后 4 字节是 `?`，
-/// 正是被拒的那次调用）。读进一个已零初始化的定长数组可以避开这条要求。
-#[inline(always)]
-fn load_u16(ctx: &TcContext, off: usize) -> Option<u16> {
-    // 返回**网络序原值**（内存里那两个字节按 u16 原样读），与旧的
-    // `ctx.load::<u16>` 语义一致，调用处的 `to_be` / `to_net16` 不用改。
-    let mut b = [0u8; 2];
-    ctx.load_bytes(off, &mut b).ok()?;
-    Some(u16::from_ne_bytes(b))
-}
+// ============================================================================
+//  包内读取
+// ============================================================================
+//
+// 【只能用 `ctx.load::<T>()`，**不能**显式调 `ctx.load_bytes`】
+//
+// 实测两次踩反：
+//
+// * 用 `ctx.load_bytes(off, &mut [u8; 1])` 时，verifier 报
+//   `invalid zero-sized read` —— aya 的 `load_bytes` 会把长度限制成
+//   `min(buf.len(), skb->len - off)`，当 `skb->len == off` 时长度变成 0，
+//   而 `bpf_skb_load_bytes` 拒绝零长度读。反汇编里能看到
+//   `r4 = (ctx->len != 0) ? 1 : 0` 这个条件化长度，外加 `if r4 == 0` 分支。
+//
+// * 用 `ctx.load::<T>()` 时长度恒为编译期常量（`size_of::<T>()`），
+//   没有零长度问题；代价是偏移必须是 `T` 的对齐倍数，否则 LLVM 会拆成
+//   逐字节写，那又会被 verifier 拒（`(73) *(u8 *)(r1 +N) = r2` 序列表）。
+//
+// 所以：**只用对齐的 1/2/4 字节类型读，16 字节地址拆成 4 次 `u32` 读**。
 
 /// 读 1 字节。
 #[inline(always)]
 fn load_u8(ctx: &TcContext, off: usize) -> Option<u8> {
-    let mut b = [0u8; 1];
-    ctx.load_bytes(off, &mut b).ok()?;
-    Some(b[0])
+    ctx.load::<u8>(off).ok()
+}
+
+/// 读 2 字节（原样内存序）。
+#[inline(always)]
+fn load_u16(ctx: &TcContext, off: usize) -> Option<u16> {
+    ctx.load::<u16>(off).ok()
 }
 
 /// 读 4 字节（原样内存序）。
+///
+/// 【偏移必须按 2 字节对齐读，不能直接 `load::<u32>`】
+///
+/// `bpf_skb_load_bytes` / `ctx.load::<T>` 都要求访问不跨越 `skb->data_end`，
+/// 而对齐要求更严：当 `off` 不是 4 的倍数时（例如 v6 地址在 `l3=14` 处，
+/// 14+8=22），LLVM 会把一次 `u32` 读拆成 4 次单字节读，那正是 verifier
+/// 拒绝的 `(73) *(u8 *)(r1 +N) = r2` 序列。
+///
+/// 所以拆成两次 `u16` 读再拼 —— `off` 在这种场景下总是偶数（l3 ∈ {0,14}，
+/// 加偶数偏移仍是偶数），`u16` 天然对齐。
 #[inline(always)]
 fn load_u32(ctx: &TcContext, off: usize) -> Option<u32> {
-    let mut b = [0u8; 4];
-    ctx.load_bytes(off, &mut b).ok()?;
-    Some(u32::from_ne_bytes(b))
+    let lo = load_u16(ctx, off)?;
+    let hi = load_u16(ctx, off + 2)?;
+    // 两者都是「按内存原样」读出的 u16（网络序字节躺成主机序 u16）。
+    // 小端机上低地址是低位，直接拼接即可；大端机同样成立（ne 语义一致）。
+    Some(((hi as u32) << 16) | lo as u32)
 }
 
-/// 读 16 字节。
+/// 读 16 字节地址，拆成 4 次对齐的 `u32` 读。
+///
+/// 不用 `load::<[u8; 16]>()`：aya 对非 1/2/4/8 字节类型会退化成
+/// `bpf_skb_load_bytes`，又回到零长度那个坑。
 #[inline(always)]
-fn load_u128(ctx: &TcContext, off: usize) -> Option<[u8; 16]> {
-    let mut b = [0u8; 16];
-    ctx.load_bytes(off, &mut b).ok()?;
-    Some(b)
+fn load_addr16(ctx: &TcContext, off: usize) -> Option<[u8; 16]> {
+    let w0 = load_u32(ctx, off)?;
+    let w1 = load_u32(ctx, off + 4)?;
+    let w2 = load_u32(ctx, off + 8)?;
+    let w3 = load_u32(ctx, off + 12)?;
+    // 按 ne 语义摊回字节（与 transmute 等价，但下标全是字面量，
+    // verifier 不用推导数组边界）。
+    let b0 = w0.to_ne_bytes();
+    let b1 = w1.to_ne_bytes();
+    let b2 = w2.to_ne_bytes();
+    let b3 = w3.to_ne_bytes();
+    Some([
+        b0[0], b0[1], b0[2], b0[3],
+        b1[0], b1[1], b1[2], b1[3],
+        b2[0], b2[1], b2[2], b2[3],
+        b3[0], b3[1], b3[2], b3[3],
+    ])
 }
 
 /// 解析这个包：返回 `(l3 起点, family, 协议号, L4 起点)`。
@@ -827,8 +864,8 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
             dst = unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([d, 0, 0, 0]) };
         }
         _ => {
-            src = load_u128(ctx, l3 + IPV6_SADDR_IN)?;
-            dst = load_u128(ctx, l3 + IPV6_DADDR_IN)?;
+            src = load_addr16(ctx, l3 + IPV6_SADDR_IN)?;
+            dst = load_addr16(ctx, l3 + IPV6_DADDR_IN)?;
         }
     }
     Some((src, dst))
