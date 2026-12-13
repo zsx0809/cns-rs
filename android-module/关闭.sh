@@ -2,9 +2,16 @@
 # cns-rs 一键关闭脚本
 #
 # 关键语义：**关掉 ≠ 进程退出**。
-# eBPF 钩子挂在 cgroup 上，进程被 kill -9 时钩子不一定随之解除（取决于内核回收时机），
-# 残留钩子会把流量导到一个没人监听的端口 —— 用户看到的是「关了代理反而上不了网」。
-# 所以关闭后必须回头问内核一次，确认没有 cns 钩子残留。
+#
+# 两类内核挂载的回收机制不同，都要管：
+#
+#   · cgroup 程序（connect4/connect6/sock_ops）：用 bpf_link 挂载，进程退出时
+#     内核自动解绑。但 attach 后 fd 若被异常继承，回收可能延后。
+#   · **TC 过滤器**（cns_tc_egress）：挂在 qdisc 上，**进程死了也依然生效**。
+#     这是更危险的一类 —— 它会继续把 UDP 改写到没人监听的中继端口，
+#     全机 UDP（含 DNS）静默丢弃，而且完全没有日志。
+#
+# 所以关闭后必须回头问内核一次，确认两类都没有残留。
 #
 # ⚠️ 复核判据不能按程序名 grep "cns"：
 #   内核里的 prog_name 是 section 名推导出来的 `cgroup_connect4` / `cgroup_connect6` /
@@ -34,9 +41,10 @@ do_stop() {
         residue:*)
             _n="${_res#residue:}"
             echo ""
-            echo "⚠️  仍有 ${_n} 个本模块的 eBPF 钩子挂在 cgroup 上。"
-            echo "    这会导致「已关闭却上不了网」。尝试再次执行本脚本；"
-            echo "    若仍残留，重启设备是唯一可靠解法（钩子在进程 fd 全部关闭后由内核回收）。"
+            echo "⚠️  仍有 ${_n} 个本模块的 eBPF 钩子未回收（cgroup 程序或 TC 过滤器）。"
+            echo "    这会导致「已关闭却上不了网」—— TC 残留尤其严重，UDP 会被静默丢弃。"
+            echo "    尝试再次执行本脚本；若仍残留，重启设备是唯一可靠解法。"
+            echo "    手动摘 TC：tc filter del dev <网卡> egress"
             echo "    排查：$DIR/Core/cns_rules.sh ebpf"
             return 1
             ;;

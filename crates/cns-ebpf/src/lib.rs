@@ -292,7 +292,7 @@ impl EbpfManager {
         }
 
         // ---- 8. 落盘挂载状态 ----
-        Self::write_state(&cgroup_handles);
+        Self::write_state(&cgroup_handles, cgroup_path, tc_attached, udp_relay_port);
 
         Ok(Self {
             bpf: std::sync::Mutex::new(bpf),
@@ -579,38 +579,76 @@ impl EbpfManager {
     /// `prog_name` 只能取到 `cgroup_connect4` / `sockops` 这类由 section 名
     /// 推导的值，而 netd 开机就挂了同名程序 —— 脚本无法用名字区分「是我的
     /// 还是系统的」。prog id 是内核唯一分配的，能对上才说明是我们的。
-    fn write_state(handles: &[CgroupHandle]) {
+    /// 写挂载状态文件，供模块脚本核对「劫持是否真的生效」。
+    ///
+    /// # 格式必须与 `cns_rules.sh` 严格一致
+    ///
+    /// 脚本按 `sed -n "s/^key=//p"` 取值，逐行 `key=value`，无引号无空格：
+    ///
+    /// ```text
+    /// pid=<客户端 pid>
+    /// cgroup=<cgroup v2 路径>
+    /// connect4=<内核分配的 prog id>
+    /// connect6=<...>
+    /// sock_ops=<...>
+    /// tc_egress=<prog id>  或 missing
+    /// udp_hijack=1|0
+    /// ```
+    ///
+    /// # 为什么必须写 prog id 而不是 fd
+    ///
+    /// `prog_name` 是 `section_name.replace('/', '_')` 的产物 ——
+    /// `cgroup_connect4` / `cgroup_connect6` / `sockops`，**不含任何 cns 前缀**。
+    /// netd 开机时在同一 cgroup 上挂的程序生成的是同样的名字，按名字永远分不清。
+    /// prog id 是内核唯一分配的，才能精确比对。
+    ///
+    /// # `missing` 是真实结论，不是「不知道」
+    ///
+    /// attach 系统调用返回 0 但回查内核查不到时写 `missing`。脚本据此判
+    /// partial/missing，绝不误判成 ready。
+    fn write_state(handles: &[CgroupHandle], cgroup_path: &Path, tc_attached: bool, udp_port: u16) {
         let path = Self::state_file_path();
         let mut body = String::new();
-        body.push_str("# cns-rs eBPF 挂载状态（由加载器写入，勿手改）\n");
+
+        body.push_str(&format!("pid={}\n", std::process::id()));
+        body.push_str(&format!("cgroup={}\n", cgroup_path.display()));
+
         for h in handles {
-            body.push_str(&format!(
-                "{}={}\n",
-                h.label,
-                h.prog_fd // 这里写的是 dup 后的 fd，仅作调试参考
-            ));
+            // 回查内核，拿到真实挂在槽位上的 prog id
+            let id = match sys::query_attached(h.target_fd, h.attach_type) {
+                Some(ids) if !ids.is_empty() => ids[0].to_string(),
+                Some(_) => "missing".to_string(),
+                None => "?".to_string(),
+            };
+            body.push_str(&format!("{}={}\n", h.label, id));
         }
+
+        // TC 不在 cgroup 上，没有 prog id 可回查。
+        // 用「是否挂载成功 + 中继端口」两个事实表达状态。
+        body.push_str(&format!(
+            "tc_egress={}\n",
+            if tc_attached { "attached" } else { "missing" }
+        ));
+        body.push_str(&format!(
+            "udp_hijack={}\n",
+            if tc_attached && udp_port != 0 { 1 } else { 0 }
+        ));
+
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Err(e) = std::fs::write(&path, body) {
-            debug!("写 eBPF 状态文件失败（{}）：{e}", path.display());
+            warn!("写 eBPF 状态文件失败（{}）：{e}", path.display());
         }
     }
 
+    /// 状态文件路径。
+    ///
+    /// 【必须是 `/data/local/tmp/cns-ebpf.state`】—— `cns_rules.sh` 的
+    /// `ebpf_state_get` 硬编码了这个路径。改名会让脚本永远读不到状态，
+    /// 判定退化成 `missing`，表现为「功能正常但脚本报未挂载」。
     fn state_file_path() -> PathBuf {
-        for c in [
-            "/data/adb/modules/cns_rs/.ebpf_state",
-            "/data/local/tmp/cns-rs.ebpf_state",
-        ] {
-            let p = PathBuf::from(c);
-            if let Some(dir) = p.parent() {
-                if dir.exists() {
-                    return p;
-                }
-            }
-        }
-        PathBuf::from("/data/local/tmp/cns-rs.ebpf_state")
+        PathBuf::from("/data/local/tmp/cns-ebpf.state")
     }
 
     /// 刷新 TC 心跳。

@@ -30,8 +30,8 @@ run_all() {
         echo "──── 关闭后残留核对 ────"
         _res=$("$DIR/Core/cns_rules.sh" residue 2>/dev/null | head -1)
         case "$_res" in
-            clean)   echo "● 残留  : ✓ 内核里没有本模块的钩子" ;;
-            residue:*) echo "● 残留  : ⚠️ 仍有 ${_res#residue:} 个钩子挂在 cgroup 上，重启设备可确保回收" ;;
+            clean)   echo "● 残留  : ✓ 内核里没有本模块的钩子（cgroup 与 TC 均干净）" ;;
+            residue:*) echo "● 残留  : ⚠️ 仍有 ${_res#residue:} 个钩子未回收（cgroup 或 TC），重启设备可确保回收" ;;
             *)       echo "● 残留  : ? 无法核对（缺 python3 或状态文件）" ;;
         esac
     fi

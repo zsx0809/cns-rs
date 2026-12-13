@@ -448,6 +448,34 @@ for cgroup_path in cgroups:
     os.close(cg_fd)
 ' 2>/dev/null || true
     fi
+
+    # ---- TC 残留清理 ----
+    #
+    # 【TC 与 cgroup 的解绑机制不同，必须单独处理】
+    #
+    # cgroup 程序用 bpf_link 挂载，进程退出时内核自动解绑（kill -9 也一样）。
+    # **TC 过滤器不会** —— 它挂在 qdisc 上，进程死了依然生效。
+    #
+    # 残留的后果：TC 继续把 UDP 改写到已经没人监听的中继端口，全机 UDP
+    # （含 DNS）静默丢弃 —— 表现为「关了代理反而上不了网」，而且完全没有
+    # 日志。所以这里必须显式摘除。
+    for _if in /sys/class/net/*; do
+        [ -e "$_if" ] || continue
+        _n=${_if##*/}
+        # 只看 egress（我们的程序挂在 egress 上）
+        if tc filter show dev "$_n" egress 2>/dev/null | grep -q cns_tc_egress; then
+            # 按 handle/prio 逐个删，失败不阻断（接口可能已消失）
+            tc filter del dev "$_n" egress 2>/dev/null || true
+            echo "   ✓ 已清理 $_n 上的 TC egress 残留"
+        fi
+        # clsact qdisc 本身也摘掉：留着不影响功能，但会一直占着 qdisc 槽位
+        if tc qdisc show dev "$_n" 2>/dev/null | grep -q "clsact"; then
+            tc qdisc del dev "$_n" clsact 2>/dev/null || true
+        fi
+    done
+
+    # 状态文件随进程生命周期，清理后删掉避免脚本误判
+    rm -f /data/local/tmp/cns-ebpf.state
 }
 
 stop_rules() {
@@ -940,6 +968,20 @@ ebpf_residue() {
         fi
     done
 
+    # TC 过滤器不随进程退出自动解绑，是残留检查的重点。
+    # 判据：状态文件说挂过（tc_egress=attached），且网卡上还能找到同名 filter。
+    _tc=$(ebpf_state_get tc_egress)
+    if [ "$_tc" = "attached" ]; then
+        for _if in /sys/class/net/*; do
+            [ -e "$_if" ] || continue
+            _n=${_if##*/}
+            if tc filter show dev "$_n" egress 2>/dev/null | grep -q cns_tc_egress; then
+                _left=$((_left + 1))
+                break
+            fi
+        done
+    fi
+
     if [ "$_left" = "0" ]; then
         echo "clean"
     else
@@ -972,21 +1014,28 @@ ebpf_report() {
             # 不是程序名 —— 我们的程序名与本机 netd 完全同名，按名字永远分不清。
             case "$_ready" in
                 ready)
-                    echo "  判定: ✓ 本模块的钩子全部挂载（TCP 劫持；UDP 直连无钩子）"
+                    echo "  TCP 判定: ✓ 本模块的 TCP 钩子全部挂载"
                     echo "        connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
+                    _udp=$(ebpf_state_get udp_hijack)
+                    _tc=$(ebpf_state_get tc_egress)
+                    if [ "$_udp" = "1" ]; then
+                        echo "        UDP: ✓ TC egress 已接管（tc_egress=${_tc:-?}）"
+                    else
+                        echo "        UDP: ✗ 未接管（tc_egress=${_tc:-?}）—— UDP 直连"
+                    fi
                     ;;
                 partial)
-                    echo "  判定: ⚠️  本模块只有部分钩子挂上，部分流量不会被代理"
+                    echo "  TCP 判定: ⚠️  只有部分钩子挂上，部分流量不会被代理"
                     echo "        期望: connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
                     ;;
                 missing)
-                    echo "  判定: ✗ 内核里找不到本模块的钩子"
+                    echo "  TCP 判定: ✗ 内核里找不到本模块的钩子"
                     echo "        本模块用 flags=0 独占挂载（顶掉 netd 开机挂的同类程序），"
                     echo "        所以槽位上出现别的同类程序反而是异常：说明 attach 没成功。"
                     echo "        → 看 Core/client.log 有无 BPF_PROG_ATTACH 报错。"
                     ;;
                 *)
-                    echo "  判定: ? 无法核对（缺少状态文件或 prog id）"
+                    echo "  TCP 判定: ? 无法核对（缺少状态文件或 prog id）"
                     echo "        状态文件: /data/local/tmp/cns-ebpf.state"
                     echo "        → 需要 cns-client 以本次版本启动过才会生成"
                     ;;
