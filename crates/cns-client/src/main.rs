@@ -457,8 +457,10 @@ async fn main() -> anyhow::Result<()> {
                 // UDP 侧单独一行。这一行直接指向「卡在哪一段」：
                 //   to_tunnel=0                     → 钩子没改写任何包（或 relay 没收到）
                 //   unknown_token>0                 → 包到了但查不到 token（key 或端口对不上）
-                //   to_tunnel>0 且 to_app=0         → 上行通了，回包没回来（reply socket）
-                //   reply_sock_failed>0             → IP_TRANSPARENT 没生效
+                //   to_tunnel>0 且 to_app=0         → 上行通了但会话表没匹配上原始目标
+                //   send_failed>0                   → 回包 sendmsg 失败（v6 多半是没开 TRANSPARENT）
+                //   reply_sock_failed 恒为 0        → 回包已改为复用上行 socket，不再建 socket；
+                //                                     字段保留只为脚本解析兼容
                 if let Some(t) = &udp {
                     info!(
                         "stats udp_bridge to_tunnel={} to_app={} unknown_token={} no_pktinfo={} send_failed={} reply_sock_failed={}",

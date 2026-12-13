@@ -9,7 +9,7 @@
 //! | 触发方式 | App 主动做 UDP ASSOCIATE | 内核 cgroup 钩子改写目标 |
 //! | 包格式 | 带 SOCKS5 UDP 请求头 | **裸 UDP 载荷** |
 //! | 目标来源 | 包头的 ATYP 字段 | `IP_PKTINFO` 读出 token + 查表 |
-//! | 监听地址 | `socks5_udp_listen` | `0.0.0.0:bridge_port`（**v4-only**） |
+//! | 监听地址 | `socks5_udp_listen` | `0.0.0.0:bridge_port` + `[::]:bridge_port` |
 //!
 //! # 数据流（上行）
 //!
@@ -25,29 +25,47 @@
 //!
 //! ```text
 //! 隧道回包（peer = 原始目标）
-//!   → 本模块按 (原始目标) 找回 App 会话
-//!   → 用 IP_TRANSPARENT 建 socket，bind 到原始目标地址和端口
-//!   → sendto(App)，源地址天然就是原始目标 ✓
+//!   → 本模块按原始目标找回所有订阅它的 token 会话
+//!   → 用**上行那个 socket** sendmsg，IP_PKTINFO 把源地址指定成 token
+//!   → 源端口天然是 socket bind 的 bridge_port ✓
+//!   → App 的内核严格匹配 peer == token:bridge_port，收下
+//!   → recvmsg / getpeername 钩子把地址还原成原始目标，App 看到 8.8.8.8:53
 //! ```
 //!
-//! # 【为什么下行不用 eBPF 还原】
+//! # 【为什么回包源地址必须是 token，而不是原始目标】
 //!
-//! bpf2socks 的做法：`IP_TRANSPARENT` + `IP_FREEBIND` 让非本机地址也能
-//! `bind`，`sendto` 出去的包源地址就是那个地址。这比「伪造源地址再让内核
-//! 改回来」少一整套机制。
+//! App 在 `connect()` 时 `user_ip4` 已被钩子改成 `token:bridge_port`，
+//! socket 记录的 peer 就是 token。connected UDP socket 收包先做严格匹配
+//! （实测 IP 与端口都必须相等，差一项就丢）：
 //!
-//! 之前走过弯路：在**双栈** socket（`AF_INET6` + `V6ONLY=0`）上用
-//! `IP_PKTINFO` 伪造 v4 源地址，`sendmsg` 返回成功但内核**静默丢包**。
-//! 实测三组对照：
-//!
-//! | socket | 手段 | 结果 |
+//! | peer | 实际源 | 结果 |
 //! |---|---|---|
-//! | `AF_INET` | `IP_PKTINFO` + `IP_TRANSPARENT` | ✓ |
-//! | `AF_INET6` 双栈 | `IP_PKTINFO` | ✗ 静默丢 |
-//! | `AF_INET6` 双栈 | `IPV6_PKTINFO` + `::ffff:a.b.c.d` | ✓ |
+//! | `token:port` | `token:port` | ✓ |
+//! | `token:port` | `token:53` | ✗ 丢 |
+//! | `token:port` | `8.8.8.8:port` | ✗ 丢 |
 //!
-//! 本模块按族分开建 socket，v4 走 `AF_INET`，v6 走 `AF_INET6`，各自
-//! 用自己的 pktinfo —— 这是唯一稳的组合。
+//! 早期实现 `bind` 到原始目标（`8.8.8.8:53`）再 sendto，回包在到达
+//! `recvmsg` 钩子**之前**就被内核丢掉 —— `to_app` 照涨，App 一个包都收不到。
+//! 这就是「DNS 解析失败」的直接原因。
+//!
+//! bpf2socks 用 `IP_TRANSPARENT` bind 到原始目标，但它在 pktinfo 里同样把
+//! 源地址设成 `binding->token_addr` —— 结论一致，源地址只能是 token。
+//!
+//! # 【为什么复用上行 socket，而不是每目标建一个】
+//!
+//! 复用同一个 socket 的附带结果是**源端口自动等于 bridge_port**，
+//! 正好是 App 期待的 peer 端口。于是不需要 `IP_TRANSPARENT`（v4）、
+//! 不需要 bind 到 token、也不需要回包 socket 池。
+//!
+//! | 族 | TRANSPARENT | 结果 |
+//! |---|---|---|
+//! | v4 | 否 | ✓ 源 = token:bridge_port（`127/8` 有 loopback 特判）|
+//! | v6 | 否 | ✗ `sendmsg` EINVAL |
+//! | v6 | 是 | ✓ 源 = token:bridge_port |
+//!
+//! 一个坑：不能用一个**双栈** socket 兼顾两族。`AF_INET6` + `V6ONLY=0` 上
+//! 用 `IP_PKTINFO` 伪造 v4 源地址，`sendmsg` 返回成功但内核静默丢包。
+//! 本模块按族分开建 socket，各自用自己的 pktinfo —— 这是唯一稳的组合。
 
 use std::collections::HashMap;
 use std::io;
@@ -69,9 +87,6 @@ const SESSION_TTL: Duration = Duration::from_secs(180);
 /// 多久扫一次过期会话。
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-/// 回包 socket 的空闲回收时间。比会话 TTL 短一点，避免 fd 占满。
-const REPLY_SOCK_TTL: Duration = Duration::from_secs(90);
-
 /// 计数器。
 #[derive(Debug, Default)]
 pub struct UdpBridgeStats {
@@ -83,9 +98,12 @@ pub struct UdpBridgeStats {
     pub unknown_token: AtomicU64,
     /// `recvmsg` 没带 `IP_PKTINFO`
     pub no_pktinfo: AtomicU64,
-    /// 发送失败
+    /// 发送失败（回包 `sendmsg` 出错；v6 多半是没开 `IPV6_TRANSPARENT`）
     pub send_failed: AtomicU64,
-    /// 回包 socket 创建失败
+    /// 【已废弃，恒为 0】
+    ///
+    /// 回包已改为复用上行 socket，不再建 per-target socket。字段保留只为
+    /// `cns_rules.sh` / 统计行的解析兼容 —— 删掉会让脚本取值为空。
     pub reply_sock_failed: AtomicU64,
 }
 
@@ -160,132 +178,6 @@ impl SessionTable {
     }
 }
 
-/// 回包 socket 池：按「原始目标地址」复用。
-///
-/// 每个原始目标一个 socket，`bind` 到它的地址和端口。DNS 这类场景
-/// 只有几个目标，池子很小；但每个回包都能拿到正确源地址。
-struct ReplySockets {
-    inner: Mutex<HashMap<SocketAddr, (Arc<OwnedFd>, Instant)>>,
-}
-
-impl ReplySockets {
-    fn new() -> Self {
-        Self {
-            inner: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn get_or_create(&self, target: SocketAddr) -> io::Result<Arc<OwnedFd>> {
-        if let Ok(m) = self.inner.lock() {
-            if let Some((fd, _)) = m.get(&target) {
-                return Ok(Arc::clone(fd));
-            }
-        }
-        let fd = Arc::new(create_reply_socket(target)?);
-        if let Ok(mut m) = self.inner.lock() {
-            m.insert(target, (Arc::clone(&fd), Instant::now()));
-        }
-        Ok(fd)
-    }
-
-    fn evict_older_than(&self, age: Duration) {
-        let Ok(mut m) = self.inner.lock() else {
-            return;
-        };
-        let now = Instant::now();
-        m.retain(|_, (_, t)| now.duration_since(*t) < age);
-    }
-}
-
-/// 建一个能伪造源地址的 socket 并 `bind` 到 `target`。
-///
-/// # 关键选项
-///
-/// * `IP_TRANSPARENT` / `IPV6_TRANSPARENT` —— 允许 bind 非本机地址
-/// * `IP_FREEBIND` / `IPV6_FREEBIND` —— 地址尚未配置也允许 bind
-/// * `SO_REUSEADDR` —— 多个目标共用同一端口时不打架
-///
-/// 两个族分开建：v4 用 `AF_INET`，v6 用 `AF_INET6` + `V6ONLY=1`。
-/// **不能用一个双栈 socket 兼顾**，理由见模块文档的对照表。
-fn create_reply_socket(target: SocketAddr) -> io::Result<OwnedFd> {
-    match target.ip() {
-        IpAddr::V4(v4) => {
-            // SAFETY: 标准 socket 创建；所有 setsockopt 参数指向有效栈变量。
-            unsafe {
-                let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let owned = OwnedFd::from_raw_fd(fd);
-                let one: libc::c_int = 1;
-                set_opt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, one)?;
-                set_opt(fd, libc::IPPROTO_IP, libc::IP_TRANSPARENT, one)?;
-                // IP_FREEBIND 在部分内核上不存在，失败不致命。
-                let _ = set_opt_raw(fd, libc::IPPROTO_IP, libc::IP_FREEBIND, one);
-
-                let mut sa: libc::sockaddr_in = std::mem::zeroed();
-                sa.sin_family = libc::AF_INET as libc::sa_family_t;
-                sa.sin_port = target.port().to_be();
-                sa.sin_addr = libc::in_addr {
-                    s_addr: u32::from_ne_bytes(v4.octets()),
-                };
-                let rc = libc::bind(
-                    fd,
-                    &sa as *const libc::sockaddr_in as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                );
-                if rc != 0 {
-                    let e = io::Error::last_os_error();
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        format!("bind {target} 失败（IP_TRANSPARENT 是否生效？）：{e}"),
-                    ));
-                }
-                set_nonblocking(fd)?;
-                Ok(owned)
-            }
-        }
-        IpAddr::V6(v6) => {
-            // SAFETY: 同上。
-            unsafe {
-                let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let owned = OwnedFd::from_raw_fd(fd);
-                let one: libc::c_int = 1;
-                // 【v6 侧必须显式 V6ONLY=1】否则这个 socket 会收 v4 包，
-                // 而 v4 包在 v6 socket 上绑定了非本机地址时会 bind 失败。
-                set_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, one)?;
-                set_opt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, one)?;
-                set_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT, one)?;
-                let _ = set_opt_raw(fd, libc::IPPROTO_IPV6, libc::IPV6_FREEBIND, one);
-
-                let mut sa: libc::sockaddr_in6 = std::mem::zeroed();
-                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-                sa.sin6_port = target.port().to_be();
-                sa.sin6_addr = libc::in6_addr {
-                    s6_addr: v6.octets(),
-                };
-                let rc = libc::bind(
-                    fd,
-                    &sa as *const libc::sockaddr_in6 as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                );
-                if rc != 0 {
-                    let e = io::Error::last_os_error();
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        format!("bind [{target}] 失败（IPV6_TRANSPARENT 是否生效？）：{e}"),
-                    ));
-                }
-                set_nonblocking(fd)?;
-                Ok(owned)
-            }
-        }
-    }
-}
-
 /// `setsockopt`，失败转 `io::Error`。
 ///
 /// # SAFETY
@@ -304,17 +196,6 @@ unsafe fn set_opt(fd: RawFd, level: i32, name: i32, value: libc::c_int) -> io::R
     Ok(())
 }
 
-/// 同 [`set_opt`]，但返回裸 int（给「失败可接受」的选项用）。
-unsafe fn set_opt_raw(fd: RawFd, level: i32, name: i32, value: libc::c_int) -> i32 {
-    libc::setsockopt(
-        fd,
-        level,
-        name,
-        &value as *const libc::c_int as *const libc::c_void,
-        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-    )
-}
-
 unsafe fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = libc::fcntl(fd, libc::F_GETFL);
     if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
@@ -325,17 +206,17 @@ unsafe fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 
 /// 中继本体。
 pub struct UdpBridge {
-    /// 上行收包 socket：`0.0.0.0:bridge_port`，v4 only。
+    /// v4 收发共用 socket：`0.0.0.0:bridge_port`。
     ///
-    /// 【为什么 v4-only】token 有 v4 与 v6 两段，但 v6 token 会被内核当作
-    /// 「发往本机」直接投递到 v6 socket。这里用两个 socket 分别收，比一个
-    /// 双栈 socket 稳 —— 双栈 socket 上没有可靠的源地址伪造手段（见模块文档）。
+    /// 【为什么两族分开】token 有 v4 与 v6 两段。用一个双栈 socket 兼顾时，
+    /// 在它上面用 `IP_PKTINFO` 伪造 v4 源地址会被内核静默丢包（见模块文档）。
+    /// 分开建之后，回包也用各自的 socket 发，源端口天然是 `bridge_port`。
     up4: OwnedFd,
+    /// v6 收发共用 socket：`[::]:bridge_port`，`V6ONLY=1` + `IPV6_TRANSPARENT`。
     up6: OwnedFd,
     bridge_port: u16,
     ebpf: Arc<EbpfManager>,
     sessions: SessionTable,
-    replies: ReplySockets,
     tunnel_tx: mpsc::UnboundedSender<UdpPacket>,
     stats: Arc<UdpBridgeStats>,
 }
@@ -364,7 +245,6 @@ impl UdpBridge {
             bridge_port,
             ebpf,
             sessions: SessionTable::default(),
-            replies: ReplySockets::new(),
             tunnel_tx,
             stats: Arc::new(UdpBridgeStats::default()),
         })
@@ -394,7 +274,6 @@ impl UdpBridge {
                     if n > 0 {
                         debug!("udp_bridge 回收 {n} 个过期会话");
                     }
-                    self.replies.evict_older_than(REPLY_SOCK_TTL);
                 }
                 // 用 `poll_fn` 把两个 fd 一起等，避免开两个任务抢同一份状态。
                 got = recv_any(self.up4.as_raw_fd(), self.up6.as_raw_fd(), &mut buf, &mut cbuf) => {
@@ -483,14 +362,30 @@ impl UdpBridge {
     }
 
     /// 隧道回包 → 投给 App。
+    ///
+    /// # 源地址必须是 token，不是原始目标
+    ///
+    /// App 在 `connect()` 阶段的 `user_ip4` 已被内核钩子改成 `token:bridge_port`，
+    /// 所以这个 socket 记录的 peer 就是 token。connected UDP socket 收包时
+    /// 内核先做一次严格匹配（实测：IP 与端口**都必须**相等，差一项就丢）：
+    ///
+    /// | peer | 实际源 | 结果 |
+    /// |---|---|---|
+    /// | `token:port` | `token:port` | ✓ |
+    /// | `token:port` | `token:53` | ✗ 丢 |
+    /// | `token:port` | `8.8.8.8:port` | ✗ 丢 |
+    ///
+    /// 早期实现把源地址设成原始目标（`bind` 到 `8.8.8.8:53` 再 sendto），
+    /// 回包在到达 `recvmsg` 钩子之前就被内核丢掉 —— `to_app` 照涨，
+    /// App 却一个包都收不到。这正是「DNS 解析失败」的直接原因。
     pub fn deliver_from_tunnel(&self, pkt: &UdpPacket) -> io::Result<()> {
         let targets = self.sessions.sessions_for_target(pkt.peer);
         if targets.is_empty() {
             return Ok(());
         }
         let mut first_err = None;
-        for (_token, app) in targets {
-            match self.send_to_app(pkt.peer, app, &pkt.payload) {
+        for (token, app) in targets {
+            match self.send_to_app(&token, app, &pkt.payload) {
                 Ok(()) => {
                     self.stats.to_app.fetch_add(1, Ordering::Relaxed);
                 }
@@ -506,71 +401,162 @@ impl UdpBridge {
         }
     }
 
-    /// 用「绑到原始目标地址」的 socket 把回包发给 App。
+    /// 用上行收包 socket 直接把回包投给 App，源地址由 `pktinfo` 指定为 token。
     ///
-    /// 源地址天然就是 `pkt.peer`，不需要任何伪造技巧，也不需要内核帮忙还原。
-    fn send_to_app(&self, target: SocketAddr, app: SocketAddr, payload: &[u8]) -> io::Result<()> {
-        let fd = match self.replies.get_or_create(target) {
-            Ok(fd) => fd,
-            Err(e) => {
-                self.stats.reply_sock_failed.fetch_add(1, Ordering::Relaxed);
-                return Err(e);
-            }
-        };
-        send_udp(fd.as_raw_fd(), app, payload)
+    /// # 为什么复用 `up4` / `up6` 而不是新建 socket
+    ///
+    /// `IP_PKTINFO` 能指定源地址，`sendmsg` 走同一个 socket 时源**端口**就
+    /// 是它 bind 的 `bridge_port` —— 正好等于 App 记录的 peer 端口。
+    /// 于是不需要 `IP_TRANSPARENT`、不需要 bind 到 token、也不需要回包 socket 池。
+    ///
+    /// 实测对照（v4 无需 TRANSPARENT，落在 `127/8` 特判内；v6 必须显式打开）：
+    ///
+    /// | 族 | TRANSPARENT | 结果 |
+    /// |---|---|---|
+    /// | v4 | 否 | ✓ 源 = token:bridge_port |
+    /// | v6 | 否 | ✗ `sendmsg` EINVAL |
+    /// | v6 | 是 | ✓ 源 = token:bridge_port |
+    fn send_to_app(&self, token: &[u8; 16], app: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        match app {
+            SocketAddr::V4(_) => send_udp_pktinfo4(self.up4.as_raw_fd(), token, app, payload),
+            SocketAddr::V6(_) => send_udp_pktinfo6(self.up6.as_raw_fd(), token, app, payload),
+        }
     }
 }
 
-/// 用普通 `sendto` 发一个 UDP 包（源地址由 socket 的 bind 决定）。
-fn send_udp(fd: RawFd, dst: SocketAddr, payload: &[u8]) -> io::Result<()> {
-    match dst {
-        SocketAddr::V4(v4) => {
-            let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            sa.sin_family = libc::AF_INET as libc::sa_family_t;
-            sa.sin_port = v4.port().to_be();
-            sa.sin_addr = libc::in_addr {
-                s_addr: u32::from_ne_bytes(v4.ip().octets()),
-            };
-            // SAFETY: `fd` 有效；`sa` 与 `payload` 都是有效栈/堆内存。
-            let n = unsafe {
-                libc::sendto(
-                    fd,
-                    payload.as_ptr() as *const libc::c_void,
-                    payload.len(),
-                    0,
-                    &sa as *const libc::sockaddr_in as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                )
-            };
-            if n < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+/// 给 App 发回包，源地址由 `IP_PKTINFO` 指定为 token。
+///
+/// # `ipi_spec_dst` 而不是 `ipi_addr`
+///
+/// `struct in_pktinfo` 三个字段：`ipi_ifindex`、`ipi_spec_dst`（**源地址**）、
+/// `ipi_addr`（收包时的目的地址）。`sendmsg` 只认 `ipi_spec_dst`，
+/// 填 `ipi_addr` 会被忽略，源地址退回 socket 的 bind 地址 —— 那就不是 token
+/// 了，App 会当垃圾包丢掉。
+///
+/// v4 落在 `127/8` 内，内核对该段有 loopback 特判，**不需要** `IP_TRANSPARENT`。
+fn send_udp_pktinfo4(
+    fd: RawFd,
+    token: &[u8; 16],
+    dst: SocketAddr,
+    payload: &[u8],
+) -> io::Result<()> {
+    let SocketAddr::V4(v4) = dst else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "v6 包发给了 v4 socket"));
+    };
+
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    sa.sin_port = v4.port().to_be();
+    sa.sin_addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+    };
+
+    let mut pi: libc::in_pktinfo = unsafe { std::mem::zeroed() };
+    pi.ipi_spec_dst = libc::in_addr {
+        s_addr: u32::from_ne_bytes([token[0], token[1], token[2], token[3]]),
+    };
+
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    // `CMSG_SPACE` 是「含对齐填充」的总长，`CMSG_LEN` 是头 + 数据的实际长度。
+    // 缓冲区必须按 `CMSG_SPACE` 给，否则内核按 `cmsg_len` 校验会 EINVAL。
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = &sa as *const libc::sockaddr_in as *mut libc::c_void;
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+
+    // SAFETY: `msg` 的所有指针都指向本函数内的有效内存，`cbuf` 足够容纳一个 cmsg。
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cmsg 空间不足"));
         }
-        SocketAddr::V6(v6) => {
-            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sa.sin6_port = v6.port().to_be();
-            sa.sin6_addr = libc::in6_addr {
-                s6_addr: v6.ip().octets(),
-            };
-            // SAFETY: 同上。
-            let n = unsafe {
-                libc::sendto(
-                    fd,
-                    payload.as_ptr() as *const libc::c_void,
-                    payload.len(),
-                    0,
-                    &sa as *const libc::sockaddr_in6 as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                )
-            };
-            if n < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+        (*cmsg).cmsg_level = libc::IPPROTO_IP;
+        (*cmsg).cmsg_type = libc::IP_PKTINFO;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            &pi as *const libc::in_pktinfo as *const u8,
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<libc::in_pktinfo>(),
+        );
+
+        let n = libc::sendmsg(fd, &msg, 0);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+/// 给 App 发回包，源地址由 `IPV6_PKTINFO` 指定为 token。
+///
+/// # v6 必须开 `IPV6_TRANSPARENT`
+///
+/// 实测：不开时 `sendmsg` 直接返回 `EINVAL`（不是"悄悄退回 bind 地址"）。
+/// `fd7a:7374:6572:6973::/64` 需要一条 `local` 路由才被内核认作本机地址，
+/// 该路由由 [`ensure_token_v6_route`] 在启动时补齐。
+fn send_udp_pktinfo6(
+    fd: RawFd,
+    token: &[u8; 16],
+    dst: SocketAddr,
+    payload: &[u8],
+) -> io::Result<()> {
+    let SocketAddr::V6(v6) = dst else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "v4 包发给了 v6 socket"));
+    };
+
+    let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+    sa.sin6_port = v6.port().to_be();
+    sa.sin6_addr = libc::in6_addr {
+        s6_addr: v6.ip().octets(),
+    };
+
+    let mut pi: libc::in6_pktinfo = unsafe { std::mem::zeroed() };
+    pi.ipi6_addr = libc::in6_addr { s6_addr: *token };
+
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = &sa as *const libc::sockaddr_in6 as *mut libc::c_void;
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+
+    // SAFETY: 同上。
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cmsg 空间不足"));
+        }
+        (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
+        (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            &pi as *const libc::in6_pktinfo as *const u8,
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<libc::in6_pktinfo>(),
+        );
+
+        let n = libc::sendmsg(fd, &msg, 0);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// 建上行收包 socket。
@@ -592,6 +578,9 @@ fn bind_upstream(port: u16, v6: bool) -> io::Result<OwnedFd> {
         if v6 {
             set_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, one)?;
             set_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, one)?;
+            // 回包也走这个 socket，源地址由 `IPV6_PKTINFO` 指定成 token。
+            // 不开 TRANSPARENT 时 `sendmsg` 直接 EINVAL（实测），不是退回 bind 地址。
+            set_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_TRANSPARENT, one)?;
             let mut sa: libc::sockaddr_in6 = std::mem::zeroed();
             sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             sa.sin6_port = port.to_be();
@@ -922,6 +911,86 @@ mod tests {
         a[12..16].copy_from_slice(&[127, 128, 1, 2]);
         assert!(is_v4_mapped(&a));
         assert!(!is_v4_mapped(&[0xfd, 0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+    }
+
+    /// 回包源地址必须是 token，且源端口必须是 bridge_port —— 两者差一项
+    /// App 的 connected socket 就把包丢掉（这是 DNS 全挂的直接原因）。
+    ///
+    /// 闭环验证：建一个 connect 到 `token:port` 的 socket 冒充 App，
+    /// 用 `send_udp_pktinfo4` 回一个包，断言能收到且 source 完全匹配。
+    #[test]
+    fn reply_source_must_be_token_and_bridge_port() {
+        const BRIDGE: u16 = 27759;
+        let mut tok = [0u8; 16];
+        tok[..4].copy_from_slice(&[127, 128, 7, 9]);
+        let token_ip = Ipv4Addr::new(tok[0], tok[1], tok[2], tok[3]);
+
+        // 冒充 App：connect 到 token:bridge_port（钩子改写后的 peer）
+        let app_fd = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            assert!(fd >= 0, "app socket");
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_port = 0;
+            sa.sin_addr = libc::in_addr { s_addr: 0 };
+            assert_eq!(
+                libc::bind(fd, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t),
+                0
+            );
+            let mut me: libc::sockaddr_in = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(libc::getsockname(fd, &mut me as *mut _ as *mut libc::sockaddr, &mut len), 0);
+
+            let mut peer: libc::sockaddr_in = std::mem::zeroed();
+            peer.sin_family = libc::AF_INET as libc::sa_family_t;
+            peer.sin_port = BRIDGE.to_be();
+            peer.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes([tok[0], tok[1], tok[2], tok[3]]) };
+            assert_eq!(
+                libc::connect(fd, &peer as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t),
+                0
+            );
+            OwnedFd::from_raw_fd(fd)
+        };
+
+        // 回包：走 bridge socket，pktinfo 指定源 = token
+        let bridge = bind_upstream(BRIDGE, false).expect("bind_upstream");
+        let app: SocketAddr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            {
+                // App 的实际端口从 getsockname 拿；这里用 connect 后的本地端口
+                let mut me: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                unsafe {
+                    libc::getsockname(
+                        app_fd.as_raw_fd(),
+                        &mut me as *mut _ as *mut libc::sockaddr,
+                        &mut len,
+                    );
+                }
+                u16::from_be(me.sin_port)
+            },
+        );
+        send_udp_pktinfo4(bridge.as_raw_fd(), &tok, app, b"pong").expect("sendmsg");
+
+        // App 必须收到，且 source 就是 token:BRIDGE
+        let mut buf = [0u8; 16];
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let n = unsafe {
+            libc::recvfrom(
+                app_fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+                &mut ss as *mut _ as *mut libc::sockaddr,
+                &mut len,
+            )
+        };
+        assert!(n > 0, "App 没收到回包 —— 源地址没设成 token（这就是 DNS 挂的原因）");
+        let from = unsafe { &*(&ss as *const _ as *const libc::sockaddr_in) };
+        let src_ip = Ipv4Addr::from(u32::from_ne_bytes(from.sin_addr.s_addr.to_ne_bytes()));
+        assert_eq!(src_ip, token_ip, "回包源地址必须是 token，不能是原始目标");
+        assert_eq!(u16::from_be(from.sin_port), BRIDGE, "回包源端口必须是 bridge_port");
     }
 
     #[test]
