@@ -295,9 +295,9 @@ async fn main() -> anyhow::Result<()> {
             p,
             udp_relay_port,
             g,
+            my_pid,
             &srv_ips,
             srv_port,
-            my_pid,
             config.enable_udp_tunnel,
         ) {
             Ok(mgr) => {
