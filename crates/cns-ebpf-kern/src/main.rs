@@ -713,6 +713,30 @@ fn load_u16(ctx: &TcContext, off: usize) -> Option<u16> {
     Some(u16::from_ne_bytes(b))
 }
 
+/// 读 1 字节。
+#[inline(always)]
+fn load_u8(ctx: &TcContext, off: usize) -> Option<u8> {
+    let mut b = [0u8; 1];
+    ctx.load_bytes(off, &mut b).ok()?;
+    Some(b[0])
+}
+
+/// 读 4 字节（原样内存序）。
+#[inline(always)]
+fn load_u32(ctx: &TcContext, off: usize) -> Option<u32> {
+    let mut b = [0u8; 4];
+    ctx.load_bytes(off, &mut b).ok()?;
+    Some(u32::from_ne_bytes(b))
+}
+
+/// 读 16 字节。
+#[inline(always)]
+fn load_u128(ctx: &TcContext, off: usize) -> Option<[u8; 16]> {
+    let mut b = [0u8; 16];
+    ctx.load_bytes(off, &mut b).ok()?;
+    Some(b)
+}
+
 /// 解析这个包：返回 `(l3 起点, family, 协议号, L4 起点)`。
 ///
 /// # 为什么 L2 头长必须运行时判断
@@ -757,11 +781,11 @@ fn parse_packet(ctx: &TcContext) -> Option<(usize, u8, u8, usize)> {
 fn parse_l3(ctx: &TcContext, l3: usize, family: u8) -> Option<(usize, u8, u8, usize)> {
     match family {
         AF_INET => {
-            let vihl: u8 = ctx.load(l3).ok()?;
+            let vihl: u8 = load_u8(ctx, l3)?;
             if (vihl >> 4) != 4 || (vihl & 0x0f) != IPV4_IHL_STD {
                 return None;
             }
-            let proto: u8 = ctx.load(l3 + IPV4_PROTO_IN).ok()?;
+            let proto: u8 = load_u8(ctx, l3 + IPV4_PROTO_IN)?;
             if proto != IPPROTO_UDP {
                 return None;
             }
@@ -770,11 +794,11 @@ fn parse_l3(ctx: &TcContext, l3: usize, family: u8) -> Option<(usize, u8, u8, us
         }
         _ => {
             // IPv6：高 4 位是 version。
-            let vtf: u32 = ctx.load(l3).ok()?;
+            let vtf: u32 = load_u32(ctx, l3)?;
             if (u32::from_be(vtf) >> 28) != 6 {
                 return None;
             }
-            let proto: u8 = ctx.load(l3 + IPV6_NEXTHDR_IN).ok()?;
+            let proto: u8 = load_u8(ctx, l3 + IPV6_NEXTHDR_IN)?;
             if proto != IPPROTO_UDP {
                 return None;
             }
@@ -792,8 +816,8 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
     let mut dst = [0u8; 16];
     match family {
         AF_INET => {
-            let s: u32 = ctx.load(l3 + IPV4_SADDR_IN).ok()?;
-            let d: u32 = ctx.load(l3 + IPV4_DADDR_IN).ok()?;
+            let s: u32 = load_u32(ctx, l3 + IPV4_SADDR_IN)?;
+            let d: u32 = load_u32(ctx, l3 + IPV4_DADDR_IN)?;
             // 【不要用 `src[..4].copy_from_slice(...)`】那会被 LLVM 展开成
             // 逐字节写，而 verifier 无法证明栈数组下标有界，直接拒绝加载。
             // 用 `transmute` 让编译器生成单条 16 字节定长赋值。
@@ -803,8 +827,8 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
             dst = unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([d, 0, 0, 0]) };
         }
         _ => {
-            src = ctx.load(l3 + IPV6_SADDR_IN).ok()?;
-            dst = ctx.load(l3 + IPV6_DADDR_IN).ok()?;
+            src = load_u128(ctx, l3 + IPV6_SADDR_IN)?;
+            dst = load_u128(ctx, l3 + IPV6_DADDR_IN)?;
         }
     }
     Some((src, dst))
@@ -1031,11 +1055,11 @@ fn rewrite_dst(
     old_port: u16,
     new_port: u16,
 ) -> i32 {
-    let (addr_off, len) = match family {
-        AF_INET => (l3 + IPV4_DADDR_IN, 4usize),
-        _ => (l3 + IPV6_DADDR_IN, 16usize),
-    };
-    write_addr(ctx, addr_off, family, l3, l4, old_addr, new_addr, old_port, new_port, len, true)
+    if family == AF_INET {
+        write_addr_v4(ctx, l3 + IPV4_DADDR_IN, l3, l4, old_addr, new_addr, old_port, new_port, true)
+    } else {
+        write_addr_v6(ctx, l3 + IPV6_DADDR_IN, l4, old_addr, new_addr, old_port, new_port, true)
+    }
 }
 
 /// 改写源地址与端口。
@@ -1049,119 +1073,145 @@ fn rewrite_src(
     old_port: u16,
     new_port: u16,
 ) -> i32 {
-    let (addr_off, len) = match family {
-        AF_INET => (l3 + IPV4_SADDR_IN, 4usize),
-        _ => (l3 + IPV6_SADDR_IN, 16usize),
-    };
-    write_addr(ctx, addr_off, family, l3, l4, old_addr, new_addr, old_port, new_port, len, false)
+    if family == AF_INET {
+        write_addr_v4(ctx, l3 + IPV4_SADDR_IN, l3, l4, old_addr, new_addr, old_port, new_port, false)
+    } else {
+        write_addr_v6(ctx, l3 + IPV6_SADDR_IN, l4, old_addr, new_addr, old_port, new_port, false)
+    }
 }
 
-/// 统一的地址+端口改写实现。
-#[allow(clippy::too_many_arguments)]
-fn write_addr(
+/// v4 的地址+端口改写（4 字节地址）。
+///
+/// # 为什么 v4 / v6 拆成两个函数，而不是一个带 `addr_len` 参数的通用函数
+///
+/// verifier 要求所有栈访问的偏移可静态推导。`addr_len` 作为运行时参数传入
+/// 时，`while i < addr_len { old_addr[i] .. }` 在 verifier 眼里是**动态栈
+/// 索引**，直接拒绝加载（实测报 `Invalid argument (os error 22)`，反汇编
+/// 停在 `r4 -= r2` 那一步）。
+///
+/// 拆成两个函数后，循环边界全是编译期常量，每个 `old_addr[N]` 都是常量
+/// 偏移，verifier 一次通过。
+fn write_addr_v4(
     ctx: &TcContext,
     addr_off: usize,
-    family: u8,
     l3: usize,
     l4: usize,
     old_addr: &[u8; 16],
     new_addr: &[u8; 16],
     old_port: u16,
     new_port: u16,
-    addr_len: usize,
     is_dst: bool,
 ) -> i32 {
-    let is_v4 = family == AF_INET;
-    let l3_csum = l3 + IPV4_CHECK_IN;
-    let l4_csum = l4 + UDP_CHECK_IN;
+    let from = u32::from_ne_bytes([old_addr[0], old_addr[1], old_addr[2], old_addr[3]]);
+    let to = u32::from_ne_bytes([new_addr[0], new_addr[1], new_addr[2], new_addr[3]]);
 
-    // IPv4 才需要改 L3 头校验和（IPv6 头没有校验和）。
-    if is_v4 {
-        let from = u32::from_ne_bytes([old_addr[0], old_addr[1], old_addr[2], old_addr[3]]);
-        let to = u32::from_ne_bytes([new_addr[0], new_addr[1], new_addr[2], new_addr[3]]);
-        if ctx.l3_csum_replace(l3_csum, from as u64, to as u64, 4).is_err() {
-            return TC_ACT_OK;
-        }
+    // L3 头校验和（v4 才有）。
+    if ctx
+        .l3_csum_replace(l3 + IPV4_CHECK_IN, from as u64, to as u64, 4)
+        .is_err()
+    {
+        return TC_ACT_OK;
     }
 
-    // L4 校验和：地址部分按 4 字节一段逐步替换（v6 是 16 字节 = 4 段）。
-    //
-    // UDP 校验和为 0 表示「发送方没算」，此时不要动它 —— 动了反而会被
-    // 接收端判为校验失败。
-    let udp_csum = load_u16(ctx, l4_csum).unwrap_or(0);
+    // L4 校验和：UDP 校验和为 0 = 发送方没算，不要动。
+    let udp_csum = load_u16(ctx, l4 + UDP_CHECK_IN).unwrap_or(0);
     if udp_csum != 0 {
-        let mut i = 0;
-        while i < addr_len {
-            let from = u32::from_ne_bytes([
-                old_addr[i],
-                old_addr[i + 1],
-                old_addr[i + 2],
-                old_addr[i + 3],
-            ]);
-            let to = u32::from_ne_bytes([
-                new_addr[i],
-                new_addr[i + 1],
-                new_addr[i + 2],
-                new_addr[i + 3],
-            ]);
-            if ctx
-                .l4_csum_replace(l4_csum, from as u64, to as u64, 4 | BPF_F_PSEUDO_HDR)
-                .is_err()
-            {
-                return TC_ACT_OK;
-            }
-            i += 4;
+        if ctx
+            .l4_csum_replace(
+                l4 + UDP_CHECK_IN,
+                from as u64,
+                to as u64,
+                4 | BPF_F_PSEUDO_HDR,
+            )
+            .is_err()
+        {
+            return TC_ACT_OK;
         }
         if ctx
-            .l4_csum_replace(l4_csum, old_port as u64, new_port as u64, 2)
+            .l4_csum_replace(l4 + UDP_CHECK_IN, old_port as u64, new_port as u64, 2)
             .is_err()
         {
             return TC_ACT_OK;
         }
     }
 
-    // 写入新地址与新端口。
-    //
-    // `store` 每次只写定长——v4 用 u32、v6 按 4 字节一段写。分段落写是
-    // 必须的：aya 的 `store::<T>` 需要编译期定长类型，而 v6 是 16 字节。
-    if is_v4 {
-        let a = u32::from_ne_bytes([new_addr[0], new_addr[1], new_addr[2], new_addr[3]]);
-        if ctx.store(addr_off, &a, STORE_F).is_err() {
-            return TC_ACT_OK;
-        }
-    } else {
-        let mut i = 0;
-        while i < 16 {
-            let w = u32::from_ne_bytes([
-                new_addr[i],
-                new_addr[i + 1],
-                new_addr[i + 2],
-                new_addr[i + 3],
-            ]);
-            if ctx.store(addr_off + i, &w, STORE_F).is_err() {
-                return TC_ACT_OK;
-            }
-            i += 4;
-        }
+    if ctx.store(addr_off, &to, STORE_F).is_err() {
+        return TC_ACT_OK;
     }
     let port_off = if is_dst { l4 + UDP_DPORT_IN } else { l4 + UDP_SPORT_IN };
     if ctx.store(port_off, &new_port, STORE_F).is_err() {
         return TC_ACT_OK;
     }
-
     TC_ACT_OK
 }
 
-// 【为什么不用 `#[classifier]`】
-//
-// aya 的 `#[classifier]` 把 section 名**写死**成 `"classifier"`（见
-// aya-ebpf-macros 的 tc.rs），两个 TC 程序会同名。aya-obj 解析时会把它们
-// 当成同一个程序的两段代码，`program_mut("cns_tc_ingress")` 与
-// `program_mut("cns_tc_egress")` 只能取到一个 —— 另一个永远挂不上。
-//
-// 所以这里手写 `link_section`，各用独立的 section 名。副作用是 aya 侧
-// `program_mut(name)` 的 name 变成 section 名而不是函数名，所以
-// `PROG_TC_INGRESS` / `PROG_TC_EGRESS` 必须与 section 名一字不差。
+/// v6 的地址+端口改写（16 字节地址，4 段全部手写展开）。
+///
+/// 【必须完全展开，不能写 `while k < 4`】即使 `k` 的边界是常量，`k * 4`
+/// 作为栈数组下标仍是 verifier 眼里的动态索引，会被拒绝。四个分段的
+/// 偏移必须逐个写成字面量。
+fn write_addr_v6(
+    ctx: &TcContext,
+    addr_off: usize,
+    l4: usize,
+    old_addr: &[u8; 16],
+    new_addr: &[u8; 16],
+    old_port: u16,
+    new_port: u16,
+    is_dst: bool,
+) -> i32 {
+    let a0 = u32::from_ne_bytes([old_addr[0], old_addr[1], old_addr[2], old_addr[3]]);
+    let a1 = u32::from_ne_bytes([old_addr[4], old_addr[5], old_addr[6], old_addr[7]]);
+    let a2 = u32::from_ne_bytes([old_addr[8], old_addr[9], old_addr[10], old_addr[11]]);
+    let a3 = u32::from_ne_bytes([old_addr[12], old_addr[13], old_addr[14], old_addr[15]]);
+    let b0 = u32::from_ne_bytes([new_addr[0], new_addr[1], new_addr[2], new_addr[3]]);
+    let b1 = u32::from_ne_bytes([new_addr[4], new_addr[5], new_addr[6], new_addr[7]]);
+    let b2 = u32::from_ne_bytes([new_addr[8], new_addr[9], new_addr[10], new_addr[11]]);
+    let b3 = u32::from_ne_bytes([new_addr[12], new_addr[13], new_addr[14], new_addr[15]]);
+
+    // IPv6 头没有校验和，只改 L4。
+    let udp_csum = load_u16(ctx, l4 + UDP_CHECK_IN).unwrap_or(0);
+    if udp_csum != 0 {
+        let c = l4 + UDP_CHECK_IN;
+        let f = 4 | BPF_F_PSEUDO_HDR;
+        if ctx.l4_csum_replace(c, a0 as u64, b0 as u64, f).is_err() {
+            return TC_ACT_OK;
+        }
+        if ctx.l4_csum_replace(c, a1 as u64, b1 as u64, f).is_err() {
+            return TC_ACT_OK;
+        }
+        if ctx.l4_csum_replace(c, a2 as u64, b2 as u64, f).is_err() {
+            return TC_ACT_OK;
+        }
+        if ctx.l4_csum_replace(c, a3 as u64, b3 as u64, f).is_err() {
+            return TC_ACT_OK;
+        }
+        if ctx
+            .l4_csum_replace(c, old_port as u64, new_port as u64, 2)
+            .is_err()
+        {
+            return TC_ACT_OK;
+        }
+    }
+
+    if ctx.store(addr_off, &b0, STORE_F).is_err() {
+        return TC_ACT_OK;
+    }
+    if ctx.store(addr_off + 4, &b1, STORE_F).is_err() {
+        return TC_ACT_OK;
+    }
+    if ctx.store(addr_off + 8, &b2, STORE_F).is_err() {
+        return TC_ACT_OK;
+    }
+    if ctx.store(addr_off + 12, &b3, STORE_F).is_err() {
+        return TC_ACT_OK;
+    }
+    let port_off = if is_dst { l4 + UDP_DPORT_IN } else { l4 + UDP_SPORT_IN };
+    if ctx.store(port_off, &new_port, STORE_F).is_err() {
+        return TC_ACT_OK;
+    }
+    TC_ACT_OK
+}
 
 /// ingress 钩子：App 出站 UDP → 改写成 token。
 ///
