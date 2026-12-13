@@ -358,6 +358,39 @@ pub const fn udp_addr_slot(addr_net: u32) -> Option<u32> {
 pub const HEARTBEAT_DEAD_NS: u64 = 10_000_000_000;
 
 // ============================================================================
+//  用户态 `Pod` 实现（feature = "host"）
+// ============================================================================
+//
+// # 为什么放在本 crate
+//
+// 用户态 `aya::maps::HashMap<K, V>` 要求 `K: Pod` / `V: Pod`。`Pod` 是 aya
+// 定义的 `unsafe trait`，不在 std 里。按孤儿规则，`unsafe impl` 必须写在
+// **类型所在的 crate**（本 crate），所以只能放这里。
+//
+// # 为什么藏在 feature 后面
+//
+// `aya` 依赖 std，而内核侧 crate 编到 `bpfel-unknown-none`（无 std）。
+// 内核侧不启用 `host` feature，本 crate 对它就是纯 no_std。
+//
+// # SAFETY 论证（三条都成立才能 impl）
+//
+// 1. **无 padding 且可任意位模式**：三个结构体都是 `u16` + `u16` + `[u8; 16]`，
+//    每个字段都是整数或整数数组，任意字节序列都是合法值，没有 niche、没有
+//    引用、没有 bool/enum。`repr(C)` 下 2 字节对齐、20 字节无内部空洞
+//    （2+2+16=20，偏移 0/2/4 由下方编译期断言钉住）。
+// 2. **Copy**：三个都已 derive `Copy`。
+// 3. **'static**：无泛型参数、无生命周期。
+//
+// 注意：内核侧写这些结构体时同样依赖「任意位模式合法」这一条 —— 它从
+// `bpf_sock_addr` 直接拷网络序字节进来，不做任何转换。两边是同一个前提。
+#[cfg(feature = "host")]
+unsafe impl aya::Pod for OrigDst {}
+#[cfg(feature = "host")]
+unsafe impl aya::Pod for ClientTuple {}
+#[cfg(feature = "host")]
+unsafe impl aya::Pod for AllowIpKey {}
+
+// ============================================================================
 //  编译期断言
 // ============================================================================
 //

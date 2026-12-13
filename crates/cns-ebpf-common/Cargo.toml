@@ -7,3 +7,19 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "cns-rs · eBPF 内核侧与用户态共享的内存布局"
+
+[features]
+# 【默认关闭，只有用户态加载器开】
+#
+# 共享结构体要当 eBPF map 的 key/value，而用户态 `aya::maps::HashMap` 要求
+# `K: Pod` / `V: Pod`。`Pod` 是 aya 定义的 `unsafe trait`，不在 std 里 ——
+# 只能在本 crate 里为本地类型实现。
+#
+# 但 `aya` 依赖 std，而内核侧 crate 编到 `bpfel-unknown-none`（无 std）。
+# 所以做成可选 feature：
+#   · 内核侧（cns-ebpf-kern）：不启用，本 crate 保持纯 no_std
+#   · 加载器（cns-ebpf）：启用，拿到 `unsafe impl Pod`
+host = ["dep:aya"]
+
+[dependencies]
+aya = { workspace = true, optional = true }

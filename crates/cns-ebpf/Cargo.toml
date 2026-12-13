@@ -9,7 +9,9 @@ repository.workspace = true
 description = "cns-rs · eBPF 加载器（aya）：cgroup TCP 钩子 + TC UDP 钩子"
 
 [dependencies]
-cns-ebpf-common = { workspace = true }
+# 启用 host feature：拿到 `unsafe impl aya::Pod`，否则 aya 的 HashMap
+# 无法用这些结构体当 key/value。
+cns-ebpf-common = { workspace = true, features = ["host"] }
 aya = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
