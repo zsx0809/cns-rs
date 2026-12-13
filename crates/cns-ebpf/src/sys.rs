@@ -54,6 +54,30 @@ pub const BPF_PROG_QUERY: libc::c_int = 16;
 //
 // 索引自 **BPF_CGROUP_INET_INGRESS = 0** 起算。踩过的坑：曾按「从 1 起数」
 // 写成 13/14，结果实际指到别的类型，报 EINVAL 且没有 verifier 日志。
+//
+// 【UDP 的六个值必须照 `include/uapi/linux/bpf.h` 逐个核对，不能推算】
+// 这个枚举中间夹着一堆无关类型（`BPF_LIRC_MODE2`、`BPF_FLOW_DISSECTOR`、
+// `BPF_CGROUP_SYSCTL`、`BPF_TRACE_*` 等），序号完全不连续：
+//
+// ```text
+//  3  BPF_CGROUP_SOCK_OPS
+// 10  BPF_CGROUP_INET4_CONNECT
+// 11  BPF_CGROUP_INET6_CONNECT
+// 12  BPF_CGROUP_INET4_POST_BIND      ← 不是 UDP！
+// 13  BPF_CGROUP_INET6_POST_BIND      ← 不是 UDP！
+// 14  BPF_CGROUP_UDP4_SENDMSG
+// 15  BPF_CGROUP_UDP6_SENDMSG
+// 16  BPF_LIRC_MODE2
+// 17  BPF_FLOW_DISSECTOR
+// 18  BPF_CGROUP_SYSCTL
+// 19  BPF_CGROUP_UDP4_RECVMSG
+// 20  BPF_CGROUP_UDP6_RECVMSG
+// 29  BPF_CGROUP_INET4_GETPEERNAME
+// 30  BPF_CGROUP_INET6_GETPEERNAME
+// ```
+//
+// 写错的表现是 attach 直接 `EINVAL (os error 22)`，且**没有 verifier 日志** ——
+// 因为程序根本没被送到验证器，是 attach type 被内核拒了。
 pub const BPF_CGROUP_SOCK_OPS: u32 = 3;
 pub const BPF_CGROUP_INET4_CONNECT: u32 = 10;
 pub const BPF_CGROUP_INET6_CONNECT: u32 = 11;
@@ -63,15 +87,15 @@ pub const BPF_CGROUP_INET6_CONNECT: u32 = 11;
 /// `&& !connected`。Android 的 DNS resolver 与 QUIC 全是先 `connect()`
 /// 再 `send()`，所以这个钩子经常一次都不响 —— 真正的改写点必须放在
 /// `connect4` 里，这个钩子只负责复用 token。
-pub const BPF_CGROUP_UDP4_SENDMSG: u32 = 12;
-pub const BPF_CGROUP_UDP6_SENDMSG: u32 = 13;
+pub const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
+pub const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
 /// `BPF_CGROUP_UDP4_RECVMSG` —— 收 UDP 时触发，回包还原的兜底。
-pub const BPF_CGROUP_UDP4_RECVMSG: u32 = 14;
-pub const BPF_CGROUP_UDP6_RECVMSG: u32 = 15;
+pub const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
+pub const BPF_CGROUP_UDP6_RECVMSG: u32 = 20;
 /// `BPF_CGROUP_INET4_GETPEERNAME` / `INET6_GETPEERNAME` —— connected
 /// UDP socket 的 `getpeername()`，要把 token 还原成原始目标。
-pub const BPF_CGROUP_INET4_GETPEERNAME: u32 = 17;
-pub const BPF_CGROUP_INET6_GETPEERNAME: u32 = 18;
+pub const BPF_CGROUP_INET4_GETPEERNAME: u32 = 29;
+pub const BPF_CGROUP_INET6_GETPEERNAME: u32 = 30;
 
 /// `bpf_attr` 里 `{target_fd, attach_bpf_fd, attach_type, attach_flags}`
 /// 这一段。四个字段都是 u32，共 16 字节。
@@ -317,9 +341,16 @@ mod tests {
     #[test]
     fn attach_type_constants() {
         // 钉住取值：写错就是 EINVAL 且没有 verifier 日志
+        assert_eq!(BPF_CGROUP_SOCK_OPS, 3);
         assert_eq!(BPF_CGROUP_INET4_CONNECT, 10);
         assert_eq!(BPF_CGROUP_INET6_CONNECT, 11);
-        assert_eq!(BPF_CGROUP_SOCK_OPS, 3);
+        // UDP 六个值照 linux/bpf.h 逐个核对，序号完全不连续
+        assert_eq!(BPF_CGROUP_UDP4_SENDMSG, 14);
+        assert_eq!(BPF_CGROUP_UDP6_SENDMSG, 15);
+        assert_eq!(BPF_CGROUP_UDP4_RECVMSG, 19);
+        assert_eq!(BPF_CGROUP_UDP6_RECVMSG, 20);
+        assert_eq!(BPF_CGROUP_INET4_GETPEERNAME, 29);
+        assert_eq!(BPF_CGROUP_INET6_GETPEERNAME, 30);
     }
 
     /// 回归：syscall 号必须按架构分开。写错就是 ENOSYS，而错误信息
