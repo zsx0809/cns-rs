@@ -785,8 +785,13 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
         AF_INET => {
             let s: u32 = ctx.load(l3 + IPV4_SADDR_IN).ok()?;
             let d: u32 = ctx.load(l3 + IPV4_DADDR_IN).ok()?;
-            src[..4].copy_from_slice(&s.to_be_bytes());
-            dst[..4].copy_from_slice(&d.to_be_bytes());
+            // 【不要用 `src[..4].copy_from_slice(...)`】那会被 LLVM 展开成
+            // 逐字节写，而 verifier 无法证明栈数组下标有界，直接拒绝加载。
+            // 用 `transmute` 让编译器生成单条 16 字节定长赋值。
+            //
+            // SAFETY: `[u32; 4]` 与 `[u8; 16]` 同大小、同对齐。
+            src = unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([s, 0, 0, 0]) };
+            dst = unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([d, 0, 0, 0]) };
         }
         _ => {
             src = ctx.load(l3 + IPV6_SADDR_IN).ok()?;
@@ -901,10 +906,11 @@ fn handle_ingress(ctx: &TcContext) -> i32 {
     let h1 = hash_token_key(&key, 0);
     let token16 = if family == AF_INET {
         let a = token_addr_v4(h1);
-        let b = a.to_ne_bytes();
-        let mut t = [0u8; 16];
-        t[..4].copy_from_slice(&b);
-        t
+        // 同 `read_addrs`：定长 transmute，不用切片拷贝（verifier 不接受
+        // 展开后的逐字节写）。
+        //
+        // SAFETY: `[u32; 4]` 与 `[u8; 16]` 同大小、同对齐。
+        unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([a, 0, 0, 0]) }
     } else {
         token_addr_v6(h1, hash_token_key(&key, 0x85eb_ca6b))
     };
