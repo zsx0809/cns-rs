@@ -988,7 +988,9 @@ mod tests {
         };
         assert!(n > 0, "App 没收到回包 —— 源地址没设成 token（这就是 DNS 挂的原因）");
         let from = unsafe { &*(&ss as *const _ as *const libc::sockaddr_in) };
-        let src_ip = Ipv4Addr::from(u32::from_ne_bytes(from.sin_addr.s_addr.to_ne_bytes()));
+        // `s_addr` 的内存字节就是网络序地址。`Ipv4Addr::from([u8;4])` 直接把它
+        // 当八位组 —— 不能再经 `u32::from_ne_bytes` 绕一圈，那会反转两次。
+        let src_ip = Ipv4Addr::from(from.sin_addr.s_addr.to_ne_bytes());
         assert_eq!(src_ip, token_ip, "回包源地址必须是 token，不能是原始目标");
         assert_eq!(u16::from_be(from.sin_port), BRIDGE, "回包源端口必须是 bridge_port");
     }
