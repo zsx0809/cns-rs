@@ -1080,12 +1080,19 @@ fn handle_ingress(ctx: &TcContext) -> i32 {
     //
     // 正向表记「这个身份已经分配过」，反向表记「这个 token 对应哪个目标」。
     // 用 BPF_ANY 覆盖：同一身份重复写等价值，无副作用。
-    let mut val = TokenValue::default();
-    val.family = family;
-    val.protocol = IPPROTO_UDP;
-    val.original_port = original_port;
-    val.original_addr = original_addr;
-    val.generation = 1;
+    // 【一次成型，不逐字段赋值】逐字段赋值会让 LLVM 生成多次栈写，
+    // 叠加上 key / rev_key / token16 几个大结构体，栈深度直接冲到 368 字节，
+    // 之后 LLVM 在传参时错误地用了 r11（eBPF 的只读帧指针）压栈，
+    // verifier 报 `R11 is invalid`。用结构体字面量一次构造。
+    let val = TokenValue {
+        family,
+        protocol: IPPROTO_UDP,
+        _pad: [0; 2],
+        original_port,
+        _pad2: [0; 2],
+        original_addr,
+        generation: 1,
+    };
     if TOKEN_FWD.insert(&key, &val, 0).is_err() {
         // 写不进表就不要改写包 —— 否则包会被送到中继但查不到目标，等于静默丢包。
         return TC_ACT_OK;

@@ -472,22 +472,86 @@ pub struct TokenValue {
 /// 的常量参数折叠能省一次完整计算。
 #[inline]
 pub const fn hash_token_key(key: &TokenKey, salt: u32) -> u32 {
-    let bytes = unsafe {
-        core::slice::from_raw_parts(key as *const TokenKey as *const u8, core::mem::size_of::<TokenKey>())
-    };
+    // 【按字段喂入，不对整个结构体做字节循环】
+    //
+    // `slice::from_raw_parts(key, size_of::<TokenKey>())` + `while i < len`
+    // 在 BPF 后端是「运行时长度循环」，verifier 要证明每次下标都在界内，
+    // 展开后还可能与其它路径叠加导致状态爆炸；实测栈深度会冲到 368 字节，
+    // 之后 LLVM 在压栈时用错寄存器（r11 是只读帧指针）→ `R11 is invalid`。
+    //
+    // 这里把 key 拆成 u32 / u16 / u8 逐字段喂入，循环边界全是编译期常量。
     let mut hash = 2_166_136_261u32 ^ salt;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u32;
-        hash = hash.wrapping_mul(16_777_619);
-        i += 1;
-    }
+
+    // 标量字段
+    hash = mix_u32(hash, key.ifindex);
+    hash = mix_u32(hash, ((key.family as u32) << 8) | key.protocol as u32);
+    hash = mix_u32(hash, 0); // _pad
+
+    // client_addr（16 字节）
+    hash = mix_addr16(hash, &key.client_addr);
+    hash = mix_u32(hash, ((key.client_port as u32) << 16) | key.original_port as u32);
+    // original_addr（16 字节）
+    hash = mix_addr16(hash, &key.original_addr);
+
+    // 收尾 avalanche
     hash ^= hash >> 16;
     hash = hash.wrapping_mul(0x7feb_352d);
     hash ^= hash >> 15;
     hash = hash.wrapping_mul(0x846c_a68b);
     hash ^= hash >> 16;
     hash
+}
+
+/// FNV 步进一个 u32（4 字节，字面量展开）。
+#[inline]
+const fn mix_u32(mut h: u32, v: u32) -> u32 {
+    let b = v.to_ne_bytes();
+    h ^= b[0] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= b[1] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= b[2] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= b[3] as u32;
+    h.wrapping_mul(16_777_619)
+}
+
+/// FNV 步进 16 字节地址。16 步全部手写，绝不出现运行时循环。
+#[inline]
+const fn mix_addr16(mut h: u32, a: &[u8; 16]) -> u32 {
+    h ^= a[0] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[1] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[2] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[3] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[4] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[5] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[6] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[7] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[8] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[9] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[10] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[11] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[12] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[13] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[14] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h ^= a[15] as u32;
+    h = h.wrapping_mul(16_777_619);
+    h
 }
 
 /// token hash → IPv4 标记地址（网络字节序 u32）。
