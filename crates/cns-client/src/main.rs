@@ -2,7 +2,7 @@ use clap::Parser;
 use cns_client::config::ClientConfig;
 use cns_client::ebpf::EbpfManager;
 use cns_client::inbound::{
-    apply_process_gid, get_original_dst_with_ebpf, register_associate, Socks5Command,
+    apply_process_gid, get_original_dst_with_ebpf, register_associate, DnsCfg, Socks5Command,
     Socks5Handshake, UdpAssociates, UdpBridge, UdpRelay,
 };
 use cns_client::logutil::info_throttled;
@@ -333,8 +333,19 @@ async fn main() -> anyhow::Result<()> {
         let bridge_port = udp_relay_port;
         // 走 httpUDP 隧道：开一条 mux，回包从 channel 出来
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // DNS 走独立 TCP 会话：:53 交给服务端的 DnsTcpOverUdp，
+        // 用公网 DNS 查询（DNS 报文不含服务器身份，换掉语义不变）。
+        let dns_cfg = if config.dns_upstream.trim().is_empty() {
+            None
+        } else {
+            Some(DnsCfg {
+                upstream: config.dns_upstream.trim().to_string(),
+                config: (**config).clone(),
+                cipher: Arc::clone(&cipher),
+            })
+        };
         match MuxTunnel::open(&config, &cipher, Some(tx.clone())).await {
-            Ok(tunnel) => match UdpBridge::bind(bridge_port, Arc::clone(&ebpf_mgr), tx).await {
+            Ok(tunnel) => match UdpBridge::bind(bridge_port, Arc::clone(&ebpf_mgr), tx, dns_cfg).await {
                 Ok(bridge) => {
                     info!("UDP bridge listening on 0.0.0.0:{bridge_port} + [::]:{bridge_port}");
                     let bridge = Arc::new(bridge);

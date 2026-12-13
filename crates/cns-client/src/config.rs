@@ -78,6 +78,20 @@ pub struct ClientConfig {
     /// 取值建议：1350（对应 MSS 1310，覆盖 4G/5G 常见的 1400~1460 链路 MTU）。
     #[serde(default)]
     pub tun_mtu: u16,
+
+    /// DNS 查询用的公网上游（`host:port`）。空串 = 用默认公网 DNS。
+    ///
+    /// # 为什么是公网地址而不是设备的运营商 DNS
+    ///
+    /// DNS 报文只含「查什么域名」，**不含「问哪台服务器」**，回包同样只是应答。
+    /// 所以把上游换成公网 DNS，语义完全不变 —— 但能用了：设备的运营商 DNS
+    /// （如中国移动 `120.80.80.80`）只在运营商网内可达，隧道对端在境外够不着，
+    /// 原样转发必然有去无回（现象就是「TCP 正常、DNS 全挂」）。
+    ///
+    /// 这条查询走服务端的 `DnsTcpOverUdp`：TCP 流上 `[2字节长度][DNS报文]`，
+    /// 由服务端转成 UDP 打给它自己配置的 `dns_upstream` 再回写。
+    #[serde(default = "default_dns_upstream")]
+    pub dns_upstream: String,
 }
 
 fn default_socks5_listen() -> String {
@@ -106,6 +120,9 @@ fn default_timeout() -> u64 {
 }
 fn default_pool_cap() -> usize {
     64
+}
+fn default_dns_upstream() -> String {
+    "8.8.8.8:53".to_string()
 }
 
 impl Default for ClientConfig {

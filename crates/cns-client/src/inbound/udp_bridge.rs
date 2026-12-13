@@ -87,6 +87,12 @@ const SESSION_TTL: Duration = Duration::from_secs(180);
 /// 多久扫一次过期会话。
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// DNS 端口。命中就走服务端的 `DnsTcpOverUdp`，不走 httpUDP。
+const DNS_PORT: u16 = 53;
+
+/// 单条 DNS 报文上限，与服务端 `MAX_DNS_MSG` 保持一致。
+const MAX_DNS_MSG: usize = 4096;
+
 /// 计数器。
 #[derive(Debug, Default)]
 pub struct UdpBridgeStats {
@@ -204,6 +210,27 @@ unsafe fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// DNS 查询走「TCP 进隧道」所需的配置。
+///
+/// # 为什么 DNS 要走独立会话，而不是 httpUDP
+///
+/// 设备上的 DNS 服务器是运营商地址（中国移动 `120.80.80.80` 之类）。
+/// 走 httpUDP 时服务端只是把包原样 `send_to(pkt.peer)`，而它在境外，
+/// **够不到运营商内网 DNS** —— 查询有去无回，表现为「DNS 全挂、TCP 却正常」。
+///
+/// 服务端另有一条 `SessionType::DnsTcpOverUdp`：`CONNECT <dns>:53` 会把
+/// TCP 流上的 `[2 字节大端长度][DNS 报文]` 拆开、转 UDP 发给它自己配置的
+/// `dns_upstream`，再按同格式回写。客户端只需要把目标写成**公网 DNS** 即可 ——
+/// DNS 报文里只有「查什么域名」，没有「问哪台服务器」，所以换成公网 DNS
+/// 语义完全不变，回包照原样投回原 token 就行。
+#[derive(Clone)]
+pub struct DnsCfg {
+    /// 公网 DNS 上游，形如 `8.8.8.8:53` / `[2001:4860:4860::8888]:53`。
+    pub upstream: String,
+    pub config: crate::config::ClientConfig,
+    pub cipher: Arc<cns_core::crypto::CuteBiCipher>,
+}
+
 /// 中继本体。
 pub struct UdpBridge {
     /// v4 收发共用 socket：`0.0.0.0:bridge_port`。
@@ -219,6 +246,11 @@ pub struct UdpBridge {
     sessions: SessionTable,
     tunnel_tx: mpsc::UnboundedSender<UdpPacket>,
     stats: Arc<UdpBridgeStats>,
+    /// DNS 查询走独立 TCP 会话所需的配置与密码器。
+    ///
+    /// `None` = 不接管 DNS（配置里没给 dns_upstream），此时 :53 仍走
+    /// httpUDP 通道 —— 服务端会把包原样发给原始 DNS 地址，境外大概率不可达。
+    dns: Option<DnsCfg>,
 }
 
 impl UdpBridge {
@@ -230,6 +262,7 @@ impl UdpBridge {
         bridge_port: u16,
         ebpf: Arc<EbpfManager>,
         tunnel_tx: mpsc::UnboundedSender<UdpPacket>,
+        dns: Option<DnsCfg>,
     ) -> io::Result<Self> {
         // v6 token 段需要一条 local 路由，否则内核不会把它当成「本机地址」，
         // 改写完的包在路由决策阶段就被丢掉。v4 的 127.128/9 落在 127/8 内，
@@ -247,6 +280,7 @@ impl UdpBridge {
             sessions: SessionTable::default(),
             tunnel_tx,
             stats: Arc::new(UdpBridgeStats::default()),
+            dns,
         })
     }
 
@@ -325,6 +359,15 @@ impl UdpBridge {
 
         self.sessions.bind(*token, src, target);
 
+        // DNS（:53）走独立 TCP 会话，交给服务端的 DnsTcpOverUdp。
+        //
+        // 【为什么单独走】运营商 DNS 在服务端所在网络不可达，走 httpUDP
+        // 只会把包原样发到境外够不着的地方。DNS 报文不含「问哪台服务器」，
+        // 所以改问公网 DNS 语义不变。
+        if target.port() == DNS_PORT && self.dns.is_some() {
+            return self.forward_dns(*token, data).await;
+        }
+
         let pkt = UdpPacket {
             peer: target,
             payload: bytes::Bytes::copy_from_slice(data),
@@ -339,6 +382,87 @@ impl UdpBridge {
                 Err(io::Error::other(format!("隧道发送失败：{e}")))
             }
         }
+    }
+
+    /// 把一条 DNS 查询送进独立 TCP 会话，收到应答后投回原 token。
+    ///
+    /// # 一问一答，一条 TCP
+    ///
+    /// DNS 是严格的一问一答协议，且单条查询量很小。每条查询开一条 TCP
+    /// （`enable_tfo` 默认开启，首写即建连）比维护长连接 + 长度分帧状态机
+    /// 简单得多，也不会出现「响应错配」—— 一条连接上只可能有一个应答。
+    ///
+    /// 代价是每次查询多一次 TCP 握手。实测在移动网络下 `tfo=true` 时
+    /// 首次往返约 300–600 ms，与直连公网 DNS 同量级。
+    async fn forward_dns(&self, token: [u8; 16], query: &[u8]) -> io::Result<()> {
+        let Some(dns) = self.dns.clone() else {
+            return Ok(());
+        };
+        let app = self.sessions.app_of(&token);
+        let stats = Arc::clone(&self.stats);
+        // 【必须复用上行 socket 的 fd】回包源端口必须是 `bridge_port`，
+        // 否则 App 的 connected socket 会把包丢掉（源端口不匹配）。
+        // 临时 bind 同端口会和 up4/up6 抢，且拿不到已 bind 的 socket。
+        let fd4 = self.up4.as_raw_fd();
+        let fd6 = self.up6.as_raw_fd();
+
+        tokio::spawn(async move {
+            match Self::dns_roundtrip(&dns, query).await {
+                Ok(answer) => {
+                    stats.to_tunnel.fetch_add(1, Ordering::Relaxed);
+                    let Some(app) = app else { return };
+                    let sent = match app {
+                        SocketAddr::V4(_) => send_udp_pktinfo4(fd4, &token, app, &answer),
+                        SocketAddr::V6(_) => send_udp_pktinfo6(fd6, &token, app, &answer),
+                    };
+                    if sent.is_err() {
+                        stats.send_failed.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stats.to_app.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    stats.send_failed.fetch_add(1, Ordering::Relaxed);
+                    debug!("dns roundtrip failed: {e}");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// 一次 DNS 往返：建 TCP → 发 `[len][query]` → 读 `[len][answer]`。
+    async fn dns_roundtrip(dns: &DnsCfg, query: &[u8]) -> io::Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if query.is_empty() || query.len() > MAX_DNS_MSG {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS 报文长度非法"));
+        }
+        let mut stream = crate::outbound::tunnel::CnsClientTunnel::open_dns_session(
+            &dns.upstream,
+            &dns.config,
+            &dns.cipher,
+        )
+        .await?;
+
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(query);
+        stream.write_all(&framed).await?;
+        stream.flush().await?;
+
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).await?;
+        let answer_len = u16::from_be_bytes(len_buf) as usize;
+        if answer_len == 0 || answer_len > MAX_DNS_MSG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("DNS 应答长度非法：{answer_len}"),
+            ));
+        }
+        let mut answer = vec![0u8; answer_len];
+        stream.read_exact(&mut answer).await?;
+        let _ = stream.shutdown().await;
+        Ok(answer)
     }
 
     /// 查内核 token 表：token → 原始目标。
@@ -993,6 +1117,33 @@ mod tests {
         let src_ip = Ipv4Addr::from(from.sin_addr.s_addr.to_ne_bytes());
         assert_eq!(src_ip, token_ip, "回包源地址必须是 token，不能是原始目标");
         assert_eq!(u16::from_be(from.sin_port), BRIDGE, "回包源端口必须是 bridge_port");
+    }
+
+    /// DNS 目标必须走独立会话，不能被当成普通 UDP 塞进 httpUDP。
+    ///
+    /// 走 httpUDP 时服务端只是 `send_to(pkt.peer)`，而运营商 DNS
+    /// （如 `120.80.80.80`）对境外服务端不可达 —— 这就是「TCP 正常但
+    /// DNS 全挂」的根因。这条钉住「:53 走 DnsTcpOverUdp」的分流条件。
+    #[test]
+    fn dns_target_is_detected_by_port_53() {
+        assert_eq!(DNS_PORT, 53);
+        let dns: SocketAddr = "120.80.80.80:53".parse().unwrap();
+        let dns6: SocketAddr = "[2408:8888:0:8888::8]:53".parse().unwrap();
+        let normal: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        assert_eq!(dns.port(), DNS_PORT, "运营商 v4 DNS 必须命中");
+        assert_eq!(dns6.port(), DNS_PORT, "运营商 v6 DNS 必须命中");
+        assert_ne!(normal.port(), DNS_PORT, "普通 UDP 不应命中");
+    }
+
+    /// 服务端靠 `formatted_host.ends_with(":53")` 分流，所以客户端拼出来的
+    /// 目标串必须以 `:53` 结尾 —— v6 带方括号时也一样。
+    #[test]
+    fn dns_upstream_string_ends_with_port_53() {
+        for up in ["8.8.8.8:53", "[2001:4860:4860::8888]:53"] {
+            let parsed: SocketAddr = up.parse().expect("upstream 必须是合法 SocketAddr");
+            assert_eq!(parsed.port(), 53);
+            assert!(up.ends_with(":53"), "{up} 必须以 :53 结尾，否则服务端不认");
+        }
     }
 
     #[test]

@@ -205,6 +205,87 @@ impl CnsClientTunnel {
         }
         result
     }
+
+    /// 为 DNS 查询开一条到服务端的裸 TCP 会话，交给调用方做长度分帧。
+    ///
+    /// # 为什么需要独立入口
+    ///
+    /// 服务端按**目标端口**分流：`CONNECT <dns>:53` 会被识别成
+    /// `SessionType::DnsTcpOverUdp`，随后把 TCP 流上的
+    /// `[2 字节大端长度][DNS 报文]` 逐个拆开、转成 UDP 打给它的
+    /// `dns_upstream`，再按同格式回写。这条路径已经在服务端完整实现
+    /// （含粘包多查询、双向密码流游标、上游竞速、SSRF 守卫）。
+    ///
+    /// 所以客户端**不需要**任何 DNS 策略：只要把目标写成公网 DNS 并
+    /// 复用同一个伪装握手头，服务端就会接管。握手头与普通 TCP 会话
+    /// 完全一致 —— 区别只在 `target_host` 的端口是 53。
+    ///
+    /// 返回的流是**已握手**的 TCP，调用方负责分帧与生命周期。
+    pub async fn open_dns_session(
+        dns_upstream: &str,
+        config: &ClientConfig,
+        cipher: &CuteBiCipher,
+    ) -> io::Result<tokio::net::TcpStream> {
+        let mut server_stream =
+            connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu).await?;
+
+        let handshake_bytes = match config.outbound_mode.to_ascii_lowercase().as_str() {
+            "cx" => format!(
+                "CONNECT {dns_upstream} HTTP/1.1\r\n\
+                 Host: {dns_upstream}\r\n\
+                 Proxy-Connection: Keep-Alive\r\n\r\n"
+            )
+            .into_bytes(),
+            "bd" => {
+                let whitelist = config.get_bd_whitelist();
+                format!(
+                    "CONNECT {dns_upstream}@{whitelist}:443 HTTP/1.1\r\n\
+                     Host: 153.3.236.22:443\r\n\
+                     User-Agent: baiduboxapp\r\n\
+                     With-At: {whitelist}\r\n\
+                     X-T5-Auth: 683556433\r\n\
+                     Proxy-Connection: Keep-Alive\r\n\r\n"
+                )
+                .into_bytes()
+            }
+            _ => {
+                let encrypted = if cipher.is_empty() {
+                    dns_upstream.to_string()
+                } else {
+                    cipher.encrypt_host(dns_upstream)
+                };
+                config.render_fake_header(&encrypted)
+            }
+        };
+
+        timeout(config.timeout(), server_stream.write_all(&handshake_bytes))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS handshake write timed out"))??;
+
+        let (head, sticky) = read_response_head(
+            &mut server_stream,
+            config.timeout(),
+            config.max_handshake_response(),
+        )
+        .await?;
+        if !response_is_ok(&head) {
+            let text = String::from_utf8_lossy(&head).to_string();
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("DNS handshake rejected: {}", text.trim()),
+            ));
+        }
+        if !sticky.is_empty() {
+            // DNS 会话的服务端是 query→answer 严格一问一答，握手响应后
+            // 不可能已经带着应答。真有数据说明协议错位，直接丢弃并报错，
+            // 免得后续分帧永久错位。
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("DNS handshake returned {} unexpected bytes", sticky.len()),
+            ));
+        }
+        Ok(server_stream)
+    }
 }
 
 #[cfg(test)]
