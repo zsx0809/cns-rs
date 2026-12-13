@@ -31,11 +31,68 @@ do_start() {
     echo "  TCP 判定: ${_tcp:-? 无法查询}"
     [ -n "$_udp_line" ] && echo "$_udp_line"
 
+    # UDP 中继的实际流量自检。
+    #
+    # 【为什么要等一会儿】stats 每 30 秒打一行，刚启动时是空表。等一轮
+    # 周期才能看出「有没有包真的进来了」。这比读钩子状态更有价值 ——
+    # 钩子挂上但 key/端口对不上时，to_tunnel 会一直是 0。
+    _wait_udp_stats
+
     case "$_tcp" in
         *"✓"*) return 0 ;;
         *)
             echo "  ⚠️  TCP 劫持未生效，请执行「检测」查看详情，或看 Core/client.log"
             return 1
+            ;;
+    esac
+}
+
+# 等一轮 stats 周期，把 UDP 中继的收件数打出来。
+#
+# 判读方法（直接指向卡在哪一段）：
+#   to_tunnel>0                    → cgroup 钩子在改写，relay 收到了
+#   to_tunnel=0 且 unknown_token=0 → 钩子没改写任何包（或 relay 没起）
+#   unknown_token>0                → 包到了但查不到 token（key/端口对不上）
+#   reply_sock_failed>0            → IP_TRANSPARENT 没生效，回包发不出去
+_wait_udp_stats() {
+    _log="$DIR/Core/client.log"
+    [ -f "$_log" ] || return 0
+
+    echo ""
+    echo "  UDP 中继自检（最多等 35 秒收一轮统计…）"
+    _i=0
+    while [ "$_i" -lt 35 ]; do
+        grep -q "stats udp_bridge" "$_log" 2>/dev/null && break
+        sleep 5
+        _i=$((_i + 5))
+        printf "."
+    done
+    echo ""
+
+    _line=$(grep "stats udp_bridge" "$_log" 2>/dev/null | tail -1)
+    if [ -z "$_line" ]; then
+        echo "    ? 还没有统计行（刚启动不到一个周期，稍后看 Core/client.log）"
+        return 0
+    fi
+    # 日志行带 ANSI 转义与时间戳，用 sed 剥掉前缀，只留可读正文。
+    echo "    $(echo "$_line" | sed -e 's/\x1b\[[0-9;]*m//g' -e 's/^.*stats udp_bridge/stats udp_bridge/')"
+
+    case "$_line" in
+        *"to_tunnel=0 to_app=0"*)
+            echo "    ⚠️  一个 UDP 包都没进来 —— 确认有 app 在发 UDP（DNS/QUIC）"
+            ;;
+        *reply_sock_failed=0*)
+            case "$_line" in
+                *"to_app=0"*)
+                    echo "    ⚠️  上行通了但回包全无 —— 查隧道侧或 reply socket"
+                    ;;
+                *)
+                    echo "    ✓ 上行下行都有流量"
+                    ;;
+            esac
+            ;;
+        *)
+            echo "    ⚠️  有回包 socket 创建失败 —— IP_TRANSPARENT 可能没生效"
             ;;
     esac
 }

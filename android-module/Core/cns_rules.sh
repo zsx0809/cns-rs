@@ -589,18 +589,29 @@ class BpfInfoAttr(ctypes.Structure):
         ("info", ctypes.c_uint64),
     ]
 
-# attach_type 取值见内核 enum bpf_attach_type：
-#   3  = cgroup/sock_ops
-#   10 = cgroup/inet4_connect      11 = cgroup/inet6_connect
+# attach_type 取值见内核 enum bpf_attach_type。
 #
-# 本模块只挂这 3 个 TCP 钩子。UDP 侧没有任何钩子：
-#   * sendmsg(14/15) 实测 calls=0 —— netd 与 App 的 DNS 库一律先 connect()
-#     再 send()，走 connect4/connect6，sendmsg 永远等不到调用；
-#   * recvmsg(19/20) 这台内核不允许读 ctx->msg_src_ip4（只读即 EACCES）。
-# UDP/53 与 UDP/443 全部直连。
+# ⚠️ 这个枚举**不连续**，绝不能按「第几个」推算 —— 中间夹着 LIRC_MODE2、
+#    FLOW_DISSECTOR、CGROUP_SYSCTL、TRACE_* 等无关类型。逐个核对 uapi/linux/bpf.h：
+#
+#    3 = cgroup/sock_ops        10 = cgroup/inet4_connect   11 = cgroup/inet6_connect
+#   14 = cgroup/udp4_sendmsg    15 = cgroup/udp6_sendmsg
+#   19 = cgroup/udp4_recvmsg    20 = cgroup/udp6_recvmsg
+#   29 = cgroup/inet4_getpeername  30 = cgroup/inet6_getpeername
+#
+# ⚠️ 12/13 不是 sendmsg，是 INET4/INET6_POST_BIND；17/18 不是 getpeername，
+#    是 FLOW_DISSECTOR / CGROUP_SYSCTL。按 12/13/17/18 挂的结果是
+#    EINVAL「挂载 xxx 失败」，而本表若跟着写错，就会把「其实挂上了」读成「没挂」。
+#
+# UDP 走 cgroup 六个钩子（connect/sendmsg/recvmsg/getpeername），v4+v6 对称。
+# 六个必须全部在表里，否则 ebpf_hijack_ready 永远查不到它们的 prog id，
+# 判成 partial —— 即使 UDP 数据其实跑得好好的。
 TYPES = [
     (3, "sock_ops"),
     (10, "connect4"), (11, "connect6"),
+    (14, "udp4_sendmsg"), (15, "udp6_sendmsg"),
+    (19, "udp4_recvmsg"), (20, "udp6_recvmsg"),
+    (29, "getpeername4"), (30, "getpeername6"),
 ]
 
 cgroups = []
@@ -705,7 +716,8 @@ ebpf_hijack_ready() {
 
     _hits=0
     _want=0
-    for _k in connect4 connect6 sock_ops; do
+    # TCP 三个是硬要求；UDP 六个只在 enable_udp 时挂，状态文件里没出现就跳过。
+    for _k in connect4 connect6 sock_ops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
         _id=$(ebpf_state_get "$_k")
         [ -z "$_id" ] && continue
         [ "$_id" = "?" ] && continue
@@ -742,6 +754,33 @@ ebpf_hijack_ready() {
     [ -n "$_state_cg" ] && echo "cgroup=$_state_cg" >/dev/null
 }
 
+# 列出「状态文件说该挂、但内核里查不到」的钩子名，空格分隔。
+#
+# partial 时只说「部分没挂」没法修 —— 必须点名。缺失分两种，输出里都标出来：
+#   名字无后缀  = attach 系统调用返回 0，但回查内核查不到（被 netd 冲掉）
+#   名字!(空)   = 状态文件里这个键是空或 `?`，说明根本没尝试挂
+ebpf_missing_hooks() {
+    _raw=$(ebpf_mount_status)
+    [ "$_raw" = "unknown" ] && { echo "（缺少 python3，无法核对）"; return 0; }
+
+    _miss=""
+    for _k in connect4 connect6 sock_ops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
+        _id=$(ebpf_state_get "$_k")
+        # 状态文件里没有这个键 = 本次没挂它（UDP 未启用时正常），不算缺失
+        [ -z "$_id" ] && continue
+        if [ "$_id" = "?" ]; then
+            _miss="$_miss $_k!(查不到)"
+            continue
+        fi
+        if [ "$_id" = "missing" ]; then
+            _miss="$_miss $_k"
+            continue
+        fi
+        echo "$_raw" | grep -qE "id=$_id([[:space:]]|$)" || _miss="$_miss $_k"
+    done
+    [ -z "$_miss" ] && echo "（无，但总数对不上 —— 状态文件可能不完整）" || echo "${_miss# }"
+}
+
 status_check() {
     echo "═════════════════════════════════════"
     PID=$(cat client.pid 2>/dev/null)
@@ -764,14 +803,23 @@ status_check() {
 
         case "$_hijack" in
             ready)
-                echo "● 劫持  : ✓ TCP 3 个钩子均已挂载（UDP 直连，无钩子）"
+                _udpon=$(ebpf_state_get udp_hijack)
+                if [ "$_udpon" = "1" ]; then
+                    echo "● 劫持  : ✓ TCP 3 钩子 + UDP 6 钩子均已挂载（cgroup，v4+v6 对称）"
+                else
+                    echo "● 劫持  : ✓ TCP 3 钩子已挂载（UDP 未接管，直连）"
+                fi
                 echo "            prog id: ${_c4id:-?} / ${_c6id:-?} / ${_soid:-?}"
+                _u4s=$(ebpf_state_get udp4_sendmsg)
+                [ -n "$_u4s" ] && [ "$_u4s" != "?" ] && \
+                    echo "            udp    : ${_u4s} / $(ebpf_state_get udp6_sendmsg) / $(ebpf_state_get udp4_recvmsg) / $(ebpf_state_get udp6_recvmsg) / $(ebpf_state_get getpeername4) / $(ebpf_state_get getpeername6)"
                 _cg=$(ebpf_state_get cgroup)
                 [ -n "$_cg" ] && echo "            cgroup : $_cg"
                 ;;
             partial)
-                echo "● 劫持  : ⚠️  仅有部分钩子挂上（应为 3 个），流量会漏："
+                echo "● 劫持  : ⚠️  仅有部分钩子挂上，流量会漏："
                 ebpf_mount_status | sed 's/^/           /'
+                echo "           缺失: $(ebpf_missing_hooks)"
                 echo "           → 执行「关闭」再「开启」重建；若反复出现请查 client.log"
                 ;;
             missing)
@@ -791,7 +839,7 @@ status_check() {
         # 我们自己的程序名本来就是 cgroup_connect4 这类，不含 cns。
         if [ "$_hijack" != "unknown" ]; then
             _mine=""
-            for _k in connect4 connect6 sock_ops; do
+            for _k in connect4 connect6 sock_ops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
                 _id=$(ebpf_state_get "$_k")
                 [ -n "$_id" ] && [ "$_id" != "?" ] && _mine="$_mine $_id"
             done
@@ -957,7 +1005,7 @@ ebpf_residue() {
     esac
 
     _left=0
-    for _k in connect4 connect6 sock_ops; do
+    for _k in connect4 connect6 sock_ops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
         _id=$(ebpf_state_get "$_k")
         [ -z "$_id" ] && continue
         [ "$_id" = "?" ] && continue
@@ -1017,11 +1065,31 @@ ebpf_report() {
                     echo "  TCP 判定: ✓ 本模块的 TCP 钩子全部挂载"
                     echo "        connect4=${_c4id:-?} connect6=${_c6id:-?} sock_ops=${_soid:-?}"
                     _udp=$(ebpf_state_get udp_hijack)
-                    _tc=$(ebpf_state_get tc_egress)
                     if [ "$_udp" = "1" ]; then
-                        echo "        UDP: ✓ TC egress 已接管（tc_egress=${_tc:-?}）"
+                        # UDP 走 cgroup 六个钩子（connect/sendmsg/recvmsg/getpeername），
+                        # 不再是 TC。全部挂上才算接管成功。
+                        _u4s=$(ebpf_state_get udp4_sendmsg)
+                        _u6s=$(ebpf_state_get udp6_sendmsg)
+                        _u4r=$(ebpf_state_get udp4_recvmsg)
+                        _u6r=$(ebpf_state_get udp6_recvmsg)
+                        _gp4=$(ebpf_state_get getpeername4)
+                        _gp6=$(ebpf_state_get getpeername6)
+                        _ubad=""
+                        for _p in "$_u4s" "$_u6s" "$_u4r" "$_u6r" "$_gp4" "$_gp6"; do
+                            case "$_p" in
+                                ""|"?"|"missing") _ubad="$_ubad ${_p:-空}" ;;
+                            esac
+                        done
+                        if [ -z "$_ubad" ]; then
+                            echo "        UDP: ✓ cgroup 六钩子均已挂载（v4+v6 对称）"
+                        else
+                            echo "        UDP: ⚠️  有钩子未挂上：$_ubad"
+                        fi
+                        echo "        udp4_sendmsg=${_u4s:-?} udp6_sendmsg=${_u6s:-?}"
+                        echo "        udp4_recvmsg=${_u4r:-?} udp6_recvmsg=${_u6r:-?}"
+                        echo "        getpeername4=${_gp4:-?} getpeername6=${_gp6:-?}"
                     else
-                        echo "        UDP: ✗ 未接管（tc_egress=${_tc:-?}）—— UDP 直连"
+                        echo "        UDP: ✗ 未接管（enable_udp_tunnel=false）—— UDP 直连"
                     fi
                     ;;
                 partial)
