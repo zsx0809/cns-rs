@@ -283,26 +283,48 @@ fn allow_ip6_hit(w: [u32; 4], port_net: u16) -> bool {
     unsafe { ALLOW_IP.get(&k) }.is_some()
 }
 
-/// 公共放行判定。`true` = 放行（不改写）。
+/// 公共放行判定的「与上下文无关」部分：总开关 + 本地监听端口。
 ///
-/// # 三条放行条件
-///
-/// 1. 目标端口是本地监听端口 —— 防二次拦截
-/// 2. 当前进程是 cns-client 自己（TGID）—— 防自回环
-/// 3. 当前 GID 是运行 GID（3004）—— 双保险
+/// 拆成独立函数的原因见 [`should_pass_sock_addr`] 的注释 —— TC 上下文
+/// 拿不到当前进程的 TGID/GID，只能用另一套判据。
 #[inline(always)]
-fn should_pass(dst_port_net: u16) -> bool {
+fn should_pass_port(dst_port_net: u16) -> bool {
     if !cfg_bool(CFG_ENABLED) {
         return true;
     }
-
-    // 1) 防二次拦截：本地监听端口自身
+    // 防二次拦截：目标是本地监听端口自身
     for key in [CFG_TCP_PORT, CFG_UDP_PORT] {
         if let Some(p) = cfg_u16(key) {
             if dst_port_net == to_net16(p) {
                 return true;
             }
         }
+    }
+    false
+}
+
+/// `cgroup_sock_addr` 上下文的放行判定。`true` = 放行（不改写）。
+///
+/// # 三条放行条件
+///
+/// 1. 目标端口是本地监听端口 —— 防二次拦截
+/// 2. 当前进程是 cns-client 自己（TGID）—— 防自回环
+/// 3. 当前 GID 是运行 GID（3004）—— 双保险
+///
+/// # 为什么 TC 那边不能用这套
+///
+/// `bpf_get_current_pid_tgid` / `bpf_get_current_uid_gid` 是 **tracing 类**
+/// helper，`sched_cls` 程序类型不允许调用。实机踩到：
+///
+/// ```text
+/// unknown func bpf_get_current_pid_tgid#14
+/// ```
+///
+/// TC 侧改用 `skb->sk` 上的 socket uid（见 [`should_pass_skb_uid`]）。
+#[inline(always)]
+fn should_pass_sock_addr(dst_port_net: u16) -> bool {
+    if should_pass_port(dst_port_net) {
+        return true;
     }
 
     // 2) 自身进程 TGID
@@ -324,6 +346,39 @@ fn should_pass(dst_port_net: u16) -> bool {
             if cur == g {
                 return true;
             }
+        }
+    }
+
+    false
+}
+
+/// TC（`sched_cls`）上下文的放行判定。
+///
+/// # 与 cgroup 版的差异
+///
+/// - **不能**调 `bpf_get_current_pid_tgid`（tracing helper，sched_cls 禁用）
+/// - **能**读 `skb->sk->uid`（socket 属主 uid），这正是我们需要的
+///
+/// 注意 `uid` 是 **uid 不是 gid**：cns-client 用 `-g 3004` 切换的是 GID，
+/// 它的 uid 仍是 root（0）。所以这里只能靠 `CFG_PROXY_GID` 那条兜底 ——
+/// 但 socket uid 拿的是 uid，与 GID 判据对不上。
+///
+/// 因此 TC 侧的防回环**只依赖端口判据 + 服务端白名单**：
+/// 隧道自身的 UDP 发往「服务端 IP:端口」，被 `allow_ip4_hit` 放行，
+/// 不需要进程身份判据。这条已足够 —— 环路的充要条件是「隧道连接被自己的
+/// 钩子抓回本地端口」，而白名单正是为此存在。
+#[inline(always)]
+fn should_pass_skb_uid(dst_port_net: u16, skb_uid: u32) -> bool {
+    if should_pass_port(dst_port_net) {
+        return true;
+    }
+
+    // 只按 GID 配置无法判（socket uid 是 uid），但仍保留这条：
+    // 若用户把 gid 配成了与 uid 相同的值（例如 root 跑且 gid=0），
+    // 这一条能正确命中。不配或配错时退回端口 + 白名单判据。
+    if let Some(g) = cfg(CFG_PROXY_GID) {
+        if g != 0 && skb_uid == g {
+            return true;
         }
     }
 
@@ -355,7 +410,7 @@ pub fn cns_connect4(ctx: SockAddrContext) -> i32 {
     }
 
     // 1. 进程身份与本地端口
-    if should_pass(dst_port) {
+    if should_pass_sock_addr(dst_port) {
         return 1;
     }
 
@@ -417,7 +472,7 @@ pub fn cns_connect6(ctx: SockAddrContext) -> i32 {
     }
 
     // 2. 进程身份与本地端口
-    if should_pass(dst_port) {
+    if should_pass_sock_addr(dst_port) {
         return 1;
     }
 
@@ -665,7 +720,10 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
     if is_v4_loopback(old_daddr) || is_v4_linklocal(old_daddr) {
         return TC_ACT_OK;
     }
-    if should_pass(old_dport) {
+    // 用 socket uid 判据 —— TC 上下文不能用 bpf_get_current_pid_tgid
+    // （tracing helper，sched_cls 禁用，实机报 `unknown func`）。
+    let skb_uid = ctx.get_socket_uid();
+    if should_pass_skb_uid(old_dport, skb_uid) {
         return TC_ACT_OK;
     }
     // 服务端出口：隧道自身的 UDP 必须直连，否则被抓回隧道形成死循环。
