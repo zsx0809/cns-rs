@@ -73,20 +73,38 @@ pub const MAP_CONFIG: &str = "cns_config_map";
 pub const MAP_ALLOW_IP: &str = "cns_allow_ip_map";
 pub const MAP_COOKIE_DST: &str = "cns_cookie_dst_map";
 pub const MAP_TUPLE_DST: &str = "cns_tuple_dst_map";
-/// token 表：token 地址 → 原始目标。出站写、回程与用户态读，双向唯一一张表。
-pub const MAP_TOKEN_REV: &str = "cns_token_rev_map";
-pub const MAP_HEARTBEAT: &str = "cns_heartbeat_map";
+/// token 表：token → 原始目标。connect/sendmsg 写，recvmsg 与用户态读。
+pub const MAP_TOKEN: &str = "cns_token_map";
+/// connected UDP 的 peer 缓存：socket cookie → 原始目标 + 已分配 token。
+///
+/// Android 内核上 connected UDP 的 `send()` 可能不触发 `udp*_sendmsg`，
+/// 所以 `connect` 时必须把目标存下来，`sendmsg` 时复用。
+pub const MAP_UDP_PEER: &str = "cns_udp_peer_map";
 
 pub const PROG_CONNECT4: &str = "cns_connect4";
 pub const PROG_CONNECT6: &str = "cns_connect6";
 pub const PROG_SOCKOPS: &str = "cns_sockops";
-/// TC ingress：**仅用于摘除旧版本残留**，当前不再挂载/加载。
+/// UDP 的 cgroup 钩子程序名。四个方向各一个：
 ///
-/// 早期版本把「App 出站」的正向改写挂在这里，但本机进程发出的包只走
-/// qdisc egress，永远不经过 ingress —— relay 一个包都收不到。正向已合并
-/// 进 [`PROG_TC_EGRESS`]，这个常量只为 detach 旧残留而保留。
+/// * `udp4_sendmsg` / `udp6_sendmsg` —— App 发 UDP，改写目标为 token
+/// * `udp4_recvmsg` / `udp6_recvmsg` —— 回包兜底，把 token 还原成原始目标
+pub const PROG_UDP4_SENDMSG: &str = "cns_udp4_sendmsg";
+pub const PROG_UDP6_SENDMSG: &str = "cns_udp6_sendmsg";
+pub const PROG_UDP4_RECVMSG: &str = "cns_udp4_recvmsg";
+pub const PROG_UDP6_RECVMSG: &str = "cns_udp6_recvmsg";
+/// `getpeername` 钩子：把 peer 从 token 还原成原始目标。
+///
+/// TCP 与 UDP 共用：TCP 侧 `accept` 之后用户态要靠它拿原始目标，
+/// UDP 侧 connected socket 的 `getpeername()` 也要看到原始目标。
+pub const PROG_GETPEERNAME4: &str = "cns_getpeername4";
+pub const PROG_GETPEERNAME6: &str = "cns_getpeername6";
+
+/// 旧版 TC 程序名 —— **仅为摘除历史残留而保留**。
+///
+/// TC 过滤器挂在 qdisc 上不随进程退出解绑，升级上来的机器上可能还留着一份
+/// （指向已释放的 map，会把 UDP 改写到没人监听的端口）。启动/退出时按这两个
+/// 名字各摘一遍。新版本内核对象里已经没有这两个程序了。
 pub const PROG_TC_INGRESS: &str = "cns_tc_ingress";
-/// TC egress：**两个方向都在这里** —— 回程还原 src，正向改写 dst。
 pub const PROG_TC_EGRESS: &str = "cns_tc_egress";
 
 // ============================================================================
@@ -103,6 +121,8 @@ pub const ENTRIES_TUPLE_DST: u32 = 65536;
 
 /// token 双向表的容量。两张表一一对应，容量必须一致。
 pub const ENTRIES_TOKEN: u32 = 65536;
+/// peer 缓存条目数。
+pub const ENTRIES_UDP_PEER: u32 = 16384;
 
 /// 服务端地址白名单。一个域名可能解析出十几个 A/AAAA 记录，逐个登记。
 pub const ENTRIES_ALLOW_IP: u32 = 256;
@@ -278,7 +298,7 @@ impl AllowIpKey {
 }
 
 // ============================================================================
-//  UDP token —— 把「原始目标」从 TC 程序带出去的载体
+//  UDP token —— cgroup 层的「原始目标」载体
 // ============================================================================
 //
 // # 为什么 UDP 需要 token，而 TCP 不需要
@@ -287,45 +307,76 @@ impl AllowIpKey {
 // `sockops` 在握手完成时把 cookie 转成 `(回环, 本地端口)`，用户态 `accept()`
 // 后按 peer 反查。
 //
-// UDP 没有握手。而且 **TC 在 IP 层看不到 socket cookie** —— skb 里只有
-// 五元组。所以 UDP 必须换一条把原始目标带出去的路径。
+// UDP 没有握手，`recvmsg` 里也拿不到 cookie。所以 UDP 必须换一条把
+// 「原始目标」带出去的路。
 //
-// # 方案：把「原始目标的 hash」编进一个专用前缀地址
+// # 方案照抄 bpf2socks 的 cgroup 版（而不是它的 TC 版）
 //
-// 借鉴 bpf2socks 的做法（它跑通了 v4 + v6 双栈 UDP）：
+// 这是本项目最关键的一次方向纠正，前后在 TC 上耗了三轮：
 //
-// * **v4**：`127.128.0.0/9` + 23 位 hash。用 /9 而不是 /8 是刻意的 ——
-//   避开了 `127.0.0.0/16`（`127.0.0.1` 这类常用回环）与 `127.255.255.255`
-//   广播，留出一整段没人会用的地址做标记。
-// * **v6**：`fd7a:7374:6572:6973::/64` + 后 64 位双 hash。ULA 段（`fd00::/8`）
-//   按 RFC 4193 就是给私有用途的，公网不会路由，本机路由表天然可达。
+// bpf2socks 的 UDP 有**两套**实现，用途完全不同：
 //
-// hash 输入的 `TokenKey` 含 `(ifindex, family, protocol, client, original)`，
-// 所以**同一个 App 到同一个目标永远拿到同一个 token**，回包能稳定反查；
-// 而不同 App / 不同目标几乎不可能撞。
+// * **cgroup 版**（`connect*` / `*_sendmsg` / `*_recvmsg` / `getpeername`）
+//   —— 服务**本机 App**。这是主力路径。
+// * **TC 版**（`classifier/ingress` + `classifier/egress`）—— 只服务
+//   **热点**（`hotspotInterfaces`）。它的开关是
+//   `"tcRedirect": hotspot_policy && ...`，没有热点就是 false。
 //
-// # 为什么不用自增 slot
+// 之前照着它的 TC 版实现，又去 `steer-android` 找补丁 —— 但那个项目
+// README 明写 `IPv6 ❌ 未做`，等于朝一个已知的死胡同走。事实也是：
+// TC 版在本机跑通了改写（打点显示 `written` 一直在涨），可包永远到不了
+// relay；因为 **TC egress 之后不再有路由决策**，改完的 dst 直接随原
+// 出接口发出去就丢了，而 `bpf_redirect` 到 lo 又要跨 L2/RAW-IP 边界。
 //
-// 自增会让每个包换一个地址：同一目标的连续数据报被拆成多份 token，
-// 回包时得维护多份会话，且 TCP 重传 / QUIC 多帧会互相覆盖。
-// hash 是纯函数，天然幂等，出站只需写一张 token 表。
+// # 数据流（本机 App，v4 / v6 完全对称）
+//
+// ```text
+// App connect()/sendto()
+//   → cgroup connect4/6：UDP 走这里，分配 token、写表、把目标改成 token:port
+//   → cgroup udp4/6_sendmsg：复用 connect 阶段算好的 token（connected 复用）
+//   → 包发往 token 地址（127.128/9 或 fd7a::/64），内核按本机地址投递
+//   → relay socket（bind 0.0.0.0:BRIDGE_PORT）收到，IP_PKTINFO 读出 token
+//   → 查表得原始目标 → 走隧道
+//
+// 隧道回包
+//   → relay 用 IP_TRANSPARENT + IP_FREEBIND 建 socket，bind 到原始目标地址
+//   → 源地址天然就是原始目标，直接发给 App，**不经任何 eBPF**
+//   → cgroup udp4/6_recvmsg：兜底，若 user_ip 落在 token 前缀内就还原
+// ```
+//
+// # 为什么回包不用 eBPF 还原
+//
+// `IP_TRANSPARENT` 让非本机地址也能 `bind`，`sendto` 出去的包源地址就是
+// 那个地址。这比「伪造源地址再让 TC 改回来」少一整套机制，也不会遇到
+// 「TC egress 之后没有路由决策」的问题。
+//
+// `recvmsg` 钩子保留作兜底：某些 App 用 `recvfrom` 时内核会把 peer 填成
+// token 地址，那个钩子能把它改回去。
 
-/// IPv4 token 前缀：`127.128.0.0/9`。前 9 位固定，后 23 位放 hash。
+/// IPv4 token 前缀：`127.128.0.0/9`（bpf2socks 的默认值，一字不差）。
+///
+/// 用 /9 而不是 /8 是刻意的：避开 `127.0.0.0/16`（`127.0.0.1` 这类常用回环）
+/// 与 `127.255.255.255` 广播，留出一整段没人会用的地址做标记。
 pub const TOKEN_IPV4_PREFIX: [u8; 4] = [127, 128, 0, 0];
+
+/// IPv4 token 前缀位数。
+pub const TOKEN_IPV4_PREFIX_BITS: u32 = 9;
 
 /// IPv4 token 前缀掩码（主机序）。
 pub const TOKEN_IPV4_MASK: u32 = 0xFF80_0000;
 
-/// IPv4 token 的 hash 位数。
-pub const TOKEN_IPV4_HOST_BITS: u32 = 23;
+/// IPv4 token 的随机主机位掩码（主机序）。
+pub const TOKEN_IPV4_HOST_MASK: u32 = 0x007F_FFFF;
 
-/// IPv6 token 前缀：`fd7a:7374:6572:6973::/64`。
+/// IPv6 token 前缀：`fd7a:7374:6572:6973::/64`（与 bpf2socks 一致）。
 ///
-/// 这串不是随手编的 —— `fd` 是 ULA + 本地标志，后面 15 字节按 RFC 4193
-/// 该是随机生成的 global ID。选一组固定值只是为了让日志好认。
+/// `fd` 是 ULA + 本地标志，`fd00::/8` 公网不会路由，本机路由表天然可达。
 pub const TOKEN_IPV6_PREFIX: [u8; 16] = [
     0xfd, 0x7a, 0x73, 0x74, 0x65, 0x72, 0x69, 0x73, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
+
+/// IPv6 token 前缀位数。后 64 位放随机 token。
+pub const TOKEN_IPV6_PREFIX_BITS: u32 = 64;
 
 /// 地址族常量。
 pub const AF_INET: u8 = 2;
@@ -334,235 +385,190 @@ pub const AF_INET6: u8 = 10;
 /// 协议号。
 pub const IPPROTO_UDP: u8 = 17;
 
-/// 原始目标的身份：够唯一即可，不要求可逆。
+/// `sockaddr` 的 socket 类型（cgroup 钩子里用它区分 TCP / UDP）。
+pub const SOCK_STREAM: u32 = 1;
+pub const SOCK_DGRAM: u32 = 2;
+
+// ============================================================================
+//  表结构（全部对齐 bpf2socks 的 cgroup 版）
+// ============================================================================
+
+/// token 表的 key。
 ///
-/// 布局按「先放变化大的、后放变化小的」排，让 hash 输入的前缀尽量分散。
+/// # 与 TC 版的根本区别：**以 token 为主体**
+///
+/// TC 版的 key 是「身份」（client + original），token 由 hash 算出；
+/// cgroup 版的 key 是 **token 地址本身**，client 只是附加信息。
+///
+/// 原因是 `recvmsg` 钩子只拿得到 `user_ip` / `user_port`（即 token），
+/// 拿不到「这个包原本发给谁」。所以 key 必须能被 token 反查。
+///
+/// 布局与 `bpf2socks_token_key` 逐字节对齐（40 字节）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TokenKey {
-    /// 出接口 ifindex（换网卡后同一目标要算不同 token，避免旧条目串用）
-    pub ifindex: u32,
     /// AF_INET = 2, AF_INET6 = 10
     pub family: u8,
     /// IPPROTO_UDP = 17
     pub protocol: u8,
-    pub _pad: [u8; 2],
-    /// 客户端（App）地址：v4 用前 4 字节
-    pub client_addr: [u8; 16],
-    /// 客户端端口（网络序）
+    /// token 的端口（网络序）
+    pub token_port: u16,
+    /// token 地址（v4 用前 4 字节，内存字节序与包里一致）
+    pub token_addr: [u8; 16],
+    /// 客户端端口（网络序）。cgroup 本地流量填 0 —— 见 `new_local`
     pub client_port: u16,
-    /// 原始目标端口（网络序）
-    pub original_port: u16,
-    /// 原始目标地址：v4 用前 4 字节
-    pub original_addr: [u8; 16],
+    pub reserved: u16,
+    /// 客户端地址。cgroup 本地流量填全 0 —— 见 `new_local`
+    pub client_addr: [u8; 16],
 }
 
 impl TokenKey {
-    /// 构造一个 IPv4 的 key。
-    pub const fn new_v4(
-        ifindex: u32,
-        client_addr: u32,
-        client_port: u16,
-        original_addr: u32,
-        original_port: u16,
-    ) -> Self {
-        // SAFETY: `[u32; 4]` 与 `[u8; 16]` 同大小同对齐，transmute 恒安全。
+    /// 本机 App 的 key：client 段全 0。
+    ///
+    /// # 为什么 client 填 0，不填 App 的真实地址
+    ///
+    /// `recvmsg` 钩子还原回包时，手上只有 token，**没有 client**。若 key 里
+    /// 含真实 client 地址，回包那次查询必然 miss。
+    ///
+    /// 代价：同一 token 不能同时属于两个 client —— 但 token 是随机分配的，
+    /// 且分配时先查表（`BPF_NOEXIST`），所以天然不会撞。
+    pub const fn new_local(family: u8, token_port: u16, token_addr: [u8; 16]) -> Self {
         Self {
-            ifindex,
-            family: 2,
-            protocol: 17,
-            _pad: [0; 2],
-            client_addr: unsafe {
-                core::mem::transmute::<[u32; 4], [u8; 16]>([client_addr, 0, 0, 0])
-            },
-            client_port,
-            original_port,
-            original_addr: unsafe {
-                core::mem::transmute::<[u32; 4], [u8; 16]>([original_addr, 0, 0, 0])
-            },
+            family,
+            protocol: IPPROTO_UDP,
+            token_port,
+            token_addr,
+            client_port: 0,
+            reserved: 0,
+            client_addr: [0u8; 16],
         }
     }
 
-    /// 构造一个 IPv6 的 key。地址按**内存字节**传入（与包里的字节序一致）。
-    pub const fn new_v6(
-        ifindex: u32,
-        client_addr: [u8; 16],
-        client_port: u16,
-        original_addr: [u8; 16],
-        original_port: u16,
-    ) -> Self {
-        Self {
-            ifindex,
-            family: 10,
-            protocol: 17,
-            _pad: [0; 2],
-            client_addr,
-            client_port,
-            original_port,
-            original_addr,
-        }
+    /// v4 便捷构造：`token_addr` 只取前 4 字节，其余补 0。
+    pub const fn new_local_v4(token_port: u16, token_addr: u32) -> Self {
+        // SAFETY: `[u32; 4]` 与 `[u8; 16]` 同大小同对齐。
+        Self::new_local(
+            AF_INET,
+            token_port,
+            unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([token_addr, 0, 0, 0]) },
+        )
     }
 }
 
-/// 反向表的 key：只有 token 地址有意义。
+/// token 表的 value：原始目标。
 ///
-/// # 为什么单独一个结构体，不复用 [`TokenKey`]
-///
-/// [`TokenKey`] 是**正向**的「身份」，含 `ifindex` / `client` / `original`，
-/// 用来算 hash。反向表要回答的是「这个 token 是谁的」，而查询方
-/// （用户态 relay、内核 egress 钩子）手上**只有 token 地址**，拿不到
-/// 原始身份。所以反向 key 必须只由 token 地址构成，否则查不到。
-///
-/// egress 钩子还能多给一个 `client_addr`（回包的 dst），但用户态 relay
-/// 给不出 —— 两边必须用同一个 key，所以 client 也不参与。
+/// 布局与 `bpf2socks_original_dst` 对齐（24 字节）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TokenRevKey {
+pub struct OrigDstUdp {
+    /// AF_INET = 2, AF_INET6 = 10
+    pub family: u8,
+    /// IPPROTO_UDP = 17
+    pub protocol: u8,
+    /// 原始目标端口（网络序）
+    pub port: u16,
+    /// 原始目标地址（v4 用前 4 字节）
+    pub addr: [u8; 16],
+    /// `ORIGINAL_DST_FLAG_CONNECTED_UDP` 等标志
+    pub flags: u8,
+    pub reserved: [u8; 3],
+    /// 分配该 token 的进程 uid（策略用，0 = 未知）
+    pub uid: u32,
+}
+
+/// `OrigDstUdp::flags`：该 token 属于一个 connected UDP socket。
+///
+/// `sendmsg` 看到这个标志时复用 `connect` 阶段算好的 token，而不是重新
+/// 分配 —— 否则同一 socket 的每个 send 都会换一个 token。
+pub const ORIGINAL_DST_FLAG_CONNECTED_UDP: u8 = 1;
+
+impl OrigDstUdp {
+    pub const fn new(family: u8, port: u16, addr: [u8; 16], flags: u8, uid: u32) -> Self {
+        Self {
+            family,
+            protocol: IPPROTO_UDP,
+            port,
+            addr,
+            flags,
+            reserved: [0; 3],
+            uid,
+        }
+    }
+
+    pub const fn new_v4(port: u16, addr: u32, flags: u8, uid: u32) -> Self {
+        // SAFETY: 同 `TokenKey::new_local_v4`。
+        Self::new(
+            AF_INET,
+            port,
+            unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([addr, 0, 0, 0]) },
+            flags,
+            uid,
+        )
+    }
+
+    /// v4 地址（网络序 u32）。
+    pub const fn addr_v4(&self) -> u32 {
+        u32::from_ne_bytes([self.addr[0], self.addr[1], self.addr[2], self.addr[3]])
+    }
+}
+
+/// connected UDP 的 peer 缓存 key。
+///
+/// `connect()` 时把原始目标存进这张表（按 socket cookie），`sendmsg` 时
+/// 取出复用 —— 因为 Android 内核上 **connected UDP 的 `send()` 可能根本
+/// 不触发 `udp*_sendmsg`**（bpf2socks 的注释原话：
+/// `Connected UDP send() may not hit UDP_SENDMSG on Android kernels`）。
+///
+/// 布局与 `bpf2socks_udp_peer_key` 对齐（16 字节）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UdpPeerKey {
+    pub cookie: u64,
+    pub family: u8,
+    pub reserved: [u8; 7],
+}
+
+/// peer 缓存的值：原始目标 + 已分配的 token。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UdpPeerValue {
     /// AF_INET = 2, AF_INET6 = 10
     pub family: u8,
     pub protocol: u8,
-    pub _pad: [u8; 2],
-    /// token 地址（v4 用前 4 字节，内存字节序与包里一致）
+    /// 原始目标端口（网络序）
+    pub port: u16,
+    /// 原始目标地址
+    pub addr: [u8; 16],
+    /// 已分配的 token 端口（网络序）
+    pub token_port: u16,
+    pub reserved: [u8; 2],
+    /// 已分配的 token 地址
     pub token_addr: [u8; 16],
 }
 
-impl TokenRevKey {
-    pub const fn new(family: u8, token_addr: [u8; 16]) -> Self {
-        Self { family, protocol: 17, _pad: [0; 2], token_addr }
-    }
-
-    pub const fn new_v4(token_addr: u32) -> Self {
-        // SAFETY: 同 `TokenKey::new_v4`。
+impl UdpPeerKey {
+    pub const fn new(cookie: u64, family: u8) -> Self {
         Self {
-            family: 2,
-            protocol: 17,
-            _pad: [0; 2],
-            token_addr: unsafe {
-                core::mem::transmute::<[u32; 4], [u8; 16]>([token_addr, 0, 0, 0])
-            },
+            cookie,
+            family,
+            reserved: [0; 7],
         }
     }
-
-    pub const fn new_v6(token_addr: [u8; 16]) -> Self {
-        Self { family: 10, protocol: 17, _pad: [0; 2], token_addr }
-    }
 }
 
-/// 双向表的值：token 反查回来的原始目标。
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TokenValue {
-    /// AF_INET = 2, AF_INET6 = 10
-    pub family: u8,
-    pub protocol: u8,
-    pub _pad: [u8; 2],
-    /// 原始目标端口（网络序）
-    pub original_port: u16,
-    pub _pad2: [u8; 2],
-    /// 原始目标地址：v4 用前 4 字节
-    pub original_addr: [u8; 16],
-    /// 会话代数：守护重启后旧条目自动失效，避免读到上一个进程的残留
-    pub generation: u32,
-}
+// ============================================================================
+//  token 地址工具
+// ============================================================================
 
-/// FNV-1a + 两轮 mix 的 32 位 hash。
+/// 把 token（网络序 u32）转成「落在前缀内的地址」。
 ///
-/// `const fn` 是必须的：内核程序在 verifier 侧要求全静态，运行时用不可变
-/// 的常量参数折叠能省一次完整计算。
-#[inline(always)]
-pub const fn hash_token_key(key: &TokenKey, salt: u32) -> u32 {
-    // 【按字段喂入，不对整个结构体做字节循环】
-    //
-    // `slice::from_raw_parts(key, size_of::<TokenKey>())` + `while i < len`
-    // 在 BPF 后端是「运行时长度循环」，verifier 要证明每次下标都在界内，
-    // 展开后还可能与其它路径叠加导致状态爆炸；实测栈深度会冲到 368 字节，
-    // 之后 LLVM 在压栈时用错寄存器（r11 是只读帧指针）→ `R11 is invalid`。
-    //
-    // 这里把 key 拆成 u32 / u16 / u8 逐字段喂入，循环边界全是编译期常量。
-    let mut hash = 2_166_136_261u32 ^ salt;
-
-    // 标量字段
-    hash = mix_u32(hash, key.ifindex);
-    hash = mix_u32(hash, ((key.family as u32) << 8) | key.protocol as u32);
-    hash = mix_u32(hash, 0); // _pad
-
-    // client_addr（16 字节）
-    hash = mix_addr16(hash, &key.client_addr);
-    hash = mix_u32(hash, ((key.client_port as u32) << 16) | key.original_port as u32);
-    // original_addr（16 字节）
-    hash = mix_addr16(hash, &key.original_addr);
-
-    // 收尾 avalanche
-    hash ^= hash >> 16;
-    hash = hash.wrapping_mul(0x7feb_352d);
-    hash ^= hash >> 15;
-    hash = hash.wrapping_mul(0x846c_a68b);
-    hash ^= hash >> 16;
-    hash
-}
-
-/// FNV 步进一个 u32（4 字节，字面量展开）。
-#[inline(always)]
-const fn mix_u32(mut h: u32, v: u32) -> u32 {
-    let b = v.to_ne_bytes();
-    h ^= b[0] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= b[1] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= b[2] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= b[3] as u32;
-    h.wrapping_mul(16_777_619)
-}
-
-/// FNV 步进 16 字节地址。16 步全部手写，绝不出现运行时循环。
-#[inline(always)]
-const fn mix_addr16(mut h: u32, a: &[u8; 16]) -> u32 {
-    h ^= a[0] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[1] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[2] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[3] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[4] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[5] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[6] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[7] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[8] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[9] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[10] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[11] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[12] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[13] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[14] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h ^= a[15] as u32;
-    h = h.wrapping_mul(16_777_619);
-    h
-}
-
-/// token hash → IPv4 标记地址（网络字节序 u32）。
-///
-/// hash 只取低 23 位塞进前缀主机位。**避开两个边界**：全 0（会撞 `x.x.x.0`
-/// 网段地址）与全 1（会撞广播），退回 hash 置换后的另一段。
-#[inline(always)]
-pub const fn token_addr_v4(hash: u32) -> u32 {
-    let host = hash & 0x007F_FFFF;
-    let host = if host == 0 || host == 0x007F_FFFF {
-        // 两个边界都不可用：xor 一个常量换一个位置，仍在 23 位内。
-        (host ^ 0x0055_5555) & 0x007F_FFFF
+/// 只保留低 23 位主机位，再或上前缀。随机 token 由内核用
+/// `bpf_get_prandom_u32` 生成后过这个函数，保证一定落在 `127.128/9` 内。
+pub const fn token_addr_v4(token_host: u32) -> u32 {
+    let host = token_host & TOKEN_IPV4_HOST_MASK;
+    // 避开两个不可投递的边界：全 0（网段地址）与全 1（广播）。
+    let host = if host == 0 || host == TOKEN_IPV4_HOST_MASK {
+        (host ^ 0x0055_5555) & TOKEN_IPV4_HOST_MASK
     } else {
         host
     };
@@ -571,14 +577,11 @@ pub const fn token_addr_v4(hash: u32) -> u32 {
 }
 
 /// 地址（网络序 u32）是否落在 IPv4 token 前缀内。
-#[inline(always)]
 pub const fn is_token_addr_v4(addr_net: u32) -> bool {
-    let host = u32::from_be(addr_net);
-    (host & TOKEN_IPV4_MASK) == (0x7F80_0000 & TOKEN_IPV4_MASK)
+    (u32::from_be(addr_net) & TOKEN_IPV4_MASK) == (0x7F80_0000 & TOKEN_IPV4_MASK)
 }
 
-/// 两个 hash → IPv6 标记地址。
-#[inline(always)]
+/// 两个 u32 → v6 token 地址（前 8 字节固定为前缀）。
 pub const fn token_addr_v6(h1: u32, h2: u32) -> [u8; 16] {
     let mut out = TOKEN_IPV6_PREFIX;
     let a = h1.to_be_bytes();
@@ -595,10 +598,7 @@ pub const fn token_addr_v6(h1: u32, h2: u32) -> [u8; 16] {
 }
 
 /// 地址是否落在 IPv6 token 前缀内（只比前 8 字节）。
-#[inline(always)]
 pub const fn is_token_addr_v6(addr: &[u8; 16]) -> bool {
-    // 【不写 `while i < 16`】verifier 对动态下标的栈访问要求可证明，
-    // 循环虽然边界恒定，但展开后每条 `addr[i]` 都是常量偏移才最稳。
     addr[0] == TOKEN_IPV6_PREFIX[0]
         && addr[1] == TOKEN_IPV6_PREFIX[1]
         && addr[2] == TOKEN_IPV6_PREFIX[2]
@@ -610,46 +610,18 @@ pub const fn is_token_addr_v6(addr: &[u8; 16]) -> bool {
 }
 
 // ============================================================================
-//  心跳 —— TC 的死手开关
-// ============================================================================
-//
-// # 为什么 TC 必须有心跳，而 cgroup 程序不需要
-//
-// cgroup 程序用 `bpf_link` 挂载，进程退出时内核自动解绑。**TC 过滤器不会** ——
-// 它挂在 qdisc 上，进程被强杀后依然生效。此时如果 TC 继续把系统 UDP 改写到
-// 一个已经死掉的 relay 端口，全机 UDP（含 DNS）直接瘫痪。
-//
-// 所以 TC 程序每次执行都检查心跳时间戳，超过阈值就一律放行（fail-open）。
-
-/// 心跳超时（纳秒）。10 秒没有心跳 = 守护已死，TC 一律放行。
-pub const HEARTBEAT_DEAD_NS: u64 = 10_000_000_000;
-
-// ============================================================================
 //  用户态 `Pod` 实现（feature = "host"）
 // ============================================================================
 //
-// # 为什么放在本 crate
-//
 // 用户态 `aya::maps::HashMap<K, V>` 要求 `K: Pod` / `V: Pod`。`Pod` 是 aya
-// 定义的 `unsafe trait`，不在 std 里。按孤儿规则，`unsafe impl` 必须写在
-// **类型所在的 crate**（本 crate），所以只能放这里。
-//
-// # 为什么藏在 feature 后面
-//
-// `aya` 依赖 std，而内核侧 crate 编到 `bpfel-unknown-none`（无 std）。
-// 内核侧不启用 `host` feature，本 crate 对它就是纯 no_std。
+// 定义的 `unsafe trait`，按孤儿规则必须写在类型所在的 crate。
 //
 // # SAFETY 论证（三条都成立才能 impl）
 //
-// 1. **无 padding 且可任意位模式**：三个结构体都是 `u16` + `u16` + `[u8; 16]`，
-//    每个字段都是整数或整数数组，任意字节序列都是合法值，没有 niche、没有
-//    引用、没有 bool/enum。`repr(C)` 下 2 字节对齐、20 字节无内部空洞
-//    （2+2+16=20，偏移 0/2/4 由下方编译期断言钉住）。
-// 2. **Copy**：三个都已 derive `Copy`。
+// 1. **无 padding 且可任意位模式**：字段全是整数或整数数组，任意字节序列
+//    都是合法值，没有 niche、没有引用、没有 bool/enum。
+// 2. **Copy**：都已 derive `Copy`。
 // 3. **'static**：无泛型参数、无生命周期。
-//
-// 注意：内核侧写这些结构体时同样依赖「任意位模式合法」这一条 —— 它从
-// `bpf_sock_addr` 直接拷网络序字节进来，不做任何转换。两边是同一个前提。
 #[cfg(feature = "host")]
 unsafe impl aya::Pod for OrigDst {}
 #[cfg(feature = "host")]
@@ -659,9 +631,11 @@ unsafe impl aya::Pod for AllowIpKey {}
 #[cfg(feature = "host")]
 unsafe impl aya::Pod for TokenKey {}
 #[cfg(feature = "host")]
-unsafe impl aya::Pod for TokenRevKey {}
+unsafe impl aya::Pod for OrigDstUdp {}
 #[cfg(feature = "host")]
-unsafe impl aya::Pod for TokenValue {}
+unsafe impl aya::Pod for UdpPeerKey {}
+#[cfg(feature = "host")]
+unsafe impl aya::Pod for UdpPeerValue {}
 
 // ============================================================================
 //  编译期断言
@@ -764,22 +738,44 @@ mod tests {
     }
 
     #[test]
-    fn token_is_stable_for_same_key() {
-        // 同一 App 到同一目标必须永远算出同一个 token，否则回包查不到。
-        let k = TokenKey::new_v4(5, u32::from_ne_bytes([10, 0, 0, 1]), 0x1000, u32::from_ne_bytes([8, 8, 8, 8]), 0x3500);
-        assert_eq!(hash_token_key(&k, 0), hash_token_key(&k, 0));
-        assert_eq!(token_addr_v4(hash_token_key(&k, 0)), token_addr_v4(hash_token_key(&k, 0)));
+    fn token_key_layout_matches_bpf2socks() {
+        // 与 `bpf2socks_token_key` 逐字节对齐 —— 布局错了内核和用户态
+        // 就在同一张表里读写不同的字节，症状是「查表恒 miss」。
+        assert_eq!(core::mem::size_of::<TokenKey>(), 40);
+        assert_eq!(core::mem::offset_of!(TokenKey, family), 0);
+        assert_eq!(core::mem::offset_of!(TokenKey, token_port), 2);
+        assert_eq!(core::mem::offset_of!(TokenKey, token_addr), 4);
+        assert_eq!(core::mem::offset_of!(TokenKey, client_port), 20);
+        assert_eq!(core::mem::offset_of!(TokenKey, client_addr), 24);
     }
 
     #[test]
-    fn different_keys_get_different_tokens() {
-        // 不同目标 / 不同客户端不能撞同一个 token，否则回包会串。
-        let a = TokenKey::new_v4(5, u32::from_ne_bytes([10, 0, 0, 1]), 0x1000, u32::from_ne_bytes([8, 8, 8, 8]), 0x3500);
-        let b = TokenKey::new_v4(5, u32::from_ne_bytes([10, 0, 0, 1]), 0x1000, u32::from_ne_bytes([1, 1, 1, 1]), 0x3500);
-        let c = TokenKey::new_v4(5, u32::from_ne_bytes([10, 0, 0, 2]), 0x1000, u32::from_ne_bytes([8, 8, 8, 8]), 0x3500);
-        let ha = hash_token_key(&a, 0);
-        assert_ne!(ha, hash_token_key(&b, 0), "不同目标撞 hash");
-        assert_ne!(ha, hash_token_key(&c, 0), "不同客户端撞 hash");
+    fn orig_dst_udp_layout_matches_bpf2socks() {
+        assert_eq!(core::mem::size_of::<OrigDstUdp>(), 24);
+        assert_eq!(core::mem::offset_of!(OrigDstUdp, family), 0);
+        assert_eq!(core::mem::offset_of!(OrigDstUdp, port), 2);
+        assert_eq!(core::mem::offset_of!(OrigDstUdp, addr), 4);
+        assert_eq!(core::mem::offset_of!(OrigDstUdp, flags), 20);
+        assert_eq!(core::mem::offset_of!(OrigDstUdp, uid), 24 - 4);
+    }
+
+    #[test]
+    fn udp_peer_layout() {
+        assert_eq!(core::mem::size_of::<UdpPeerKey>(), 16);
+        assert_eq!(core::mem::size_of::<UdpPeerValue>(), 40);
+        assert_eq!(core::mem::offset_of!(UdpPeerValue, token_port), 20);
+        assert_eq!(core::mem::offset_of!(UdpPeerValue, token_addr), 24);
+    }
+
+    #[test]
+    fn local_token_key_has_zero_client() {
+        // 回包还原时手上只有 token，client 段必须是 0，否则查表必 miss。
+        let k = TokenKey::new_local_v4(0x1e61, u32::from_ne_bytes([127, 128, 1, 2]));
+        assert_eq!(k.client_port, 0);
+        assert_eq!(k.client_addr, [0u8; 16]);
+        assert_eq!(k.family, AF_INET);
+        assert_eq!(k.protocol, IPPROTO_UDP);
+        assert_eq!(&k.token_addr[..4], &[127, 128, 1, 2]);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use cns_client::config::ClientConfig;
 use cns_client::ebpf::EbpfManager;
 use cns_client::inbound::{
     apply_process_gid, get_original_dst_with_ebpf, register_associate, Socks5Command,
-    Socks5Handshake, TcUdpRelay, UdpAssociates, UdpRelay,
+    Socks5Handshake, UdpAssociates, UdpBridge, UdpRelay,
 };
 use cns_client::logutil::info_throttled;
 use cns_client::outbound::{CnsClientTunnel, MuxTunnel};
@@ -130,7 +130,7 @@ async fn main() -> anyhow::Result<()> {
     let pool = BufferPool::with_cap(config.buffer_pool_cap);
     let stats = Arc::new(Stats::default());
     // TC 侧计数器：在 3c 段被填入。`None` = UDP 未接管（配置关闭或 TC 挂载失败）。
-    let mut tc_stats: Option<Arc<cns_client::inbound::TcUdpStats>> = None;
+    let mut udp_stats: Option<Arc<cns_client::inbound::UdpBridgeStats>> = None;
     let semaphore = Arc::new(Semaphore::new(CLIENT_MAX_CONCURRENCY));
     let shutdown = Arc::new(Notify::new());
 
@@ -269,6 +269,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ---- 3. 初始化 eBPF（唯一劫持路径，失败即终止）----
+    //
+    // UDP 中继端口 = TCP 端口 + 1。两者是不同 5 元组空间，分开只为日志好查。
+    // 定义在块外是因为启动 UDP 中继时（3c 段）还要用。
+    let udp_relay_port = tproxy_port.unwrap_or(7750).wrapping_add(1);
     let ebpf_mgr: Arc<EbpfManager> = {
         let user_override = args
             .cgroup_path
@@ -289,9 +293,6 @@ async fn main() -> anyhow::Result<()> {
         let (srv_ips, srv_port) =
             resolve_server_endpoint(&config.cns_server).map_err(|e| anyhow::anyhow!(e))?;
         let my_pid = std::process::id();
-        // UDP 接管：TC 把出站 UDP 改写到本地中继。中继端口与 TCP 分开
-        // （UDP/TCP 是不同 5 元组空间，分开只为日志更好排查）。
-        let udp_relay_port = p.wrapping_add(1);
         match EbpfManager::load_and_attach(
             &cgroup_dir,
             p,
@@ -314,77 +315,59 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
+    // ---- 3b. （心跳已移除）----
+    //
+    // UDP 改走 cgroup 钩子，它们用 `bpf_link` 挂载，进程退出时内核自动
+    // 解绑 —— 不需要 TC 那套「心跳 + fail-open」的死手开关。
+    //
 
-    // ---- 3b. TC 心跳 ----
+    // ---- 3c. cgroup 无感 UDP 中继 ----
     //
-    // TC 过滤器不随进程退出自动解绑，所以必须周期写心跳；超过 10 秒没心跳
-    // TC 程序就 fail-open（UDP 退回直连）。
+    // 【这一块不能省】cgroup 的 connect/sendmsg 钩子把 App 的 UDP 目标改写
+    // 成 `<token>:bridge_port`。若用户态没有监听那个端口，内核会回 ICMP
+    // port unreachable —— 全机 UDP（含 DNS）直接失效。
     //
-    // 【心跳任务失败不致命】写心跳失败只意味着 UDP 会退回直连，TCP 不受影响。
-    if ebpf_mgr.udp_hijack_active() {
-        let hb_mgr = Arc::clone(&ebpf_mgr);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                if let Err(e) = hb_mgr.heartbeat() {
-                    warn!("eBPF 心跳写入失败：{e}（UDP 将在 10 秒后退回直连）");
-                    break;
-                }
-            }
-        });
-    }
-
-    // ---- 3c. TC 劫持的 UDP 中继 ----
-    //
-    // 【这一块不能省】TC 程序把出站 UDP 改写成 <token>:udp_relay_port，
-    // 若用户态没有监听那个端口，内核会回 ICMP port unreachable —— 全机 UDP
-    // （含 DNS）直接失效。实测踩到过：TC 挂上但 relay 没起，
-    // `/proc/net/snmp` 的 `Udp NoPorts` 一路涨。
-    //
-    // 所以「挂 TC」与「起 relay」必须原子：只要 udp_hijack_active 为真，
+    // 所以「挂钩子」与「起 relay」必须原子：只要 udp_hijack_active 为真，
     // 就必须把 relay 拉起来；relay 起不来就立刻关掉 UDP 接管。
     if ebpf_mgr.udp_hijack_active() {
-        let relay_port = tproxy_port.unwrap_or(7750).wrapping_add(1);
+        let bridge_port = udp_relay_port;
         // 走 httpUDP 隧道：开一条 mux，回包从 channel 出来
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         match MuxTunnel::open(&config, &cipher, Some(tx.clone())).await {
-            Ok(tunnel) => match TcUdpRelay::bind(relay_port, Arc::clone(&ebpf_mgr), tx).await {
-                Ok(relay) => {
-                    info!("TC UDP relay listening on [::]:{relay_port} (v4+v6 双栈)");
-                    let relay = Arc::new(relay);
-                    tc_stats = Some(relay.stats());
+            Ok(tunnel) => match UdpBridge::bind(bridge_port, Arc::clone(&ebpf_mgr), tx).await {
+                Ok(bridge) => {
+                    info!("UDP bridge listening on 0.0.0.0:{bridge_port} + [::]:{bridge_port}");
+                    let bridge = Arc::new(bridge);
+                    udp_stats = Some(bridge.stats());
 
                     // 隧道回包 → 发给 App
-                    let r2 = Arc::clone(&relay);
+                    let b2 = Arc::clone(&bridge);
                     let mut rx = rx;
                     handles.push(tokio::spawn(async move {
                         while let Some(pkt) = rx.recv().await {
-                            let _ = r2.deliver_from_tunnel(&pkt);
+                            let _ = b2.deliver_from_tunnel(&pkt);
                         }
                     }));
 
                     // 收包主循环
-                    let r3 = Arc::clone(&relay);
+                    let b3 = Arc::clone(&bridge);
                     handles.push(tokio::spawn(async move {
-                        if let Err(e) = r3.run().await {
-                            warn!("TC UDP relay exited: {e}");
+                        if let Err(e) = b3.run().await {
+                            warn!("UDP bridge exited: {e}");
                         }
                     }));
 
-                    // tunnel 由回包通道持有，这里不需要额外保活
                     let _ = tunnel;
                 }
                 Err(e) => {
-                    // 【关键】relay 起不来必须立刻关掉 UDP 接管，
+                    // 【关键】bridge 起不来必须立刻关掉 UDP 接管，
                     // 否则 UDP 会被改写到没人听的端口 —— 比不挂更糟。
-                    warn!("TC UDP relay 绑定失败：{e}；立即关闭 UDP 接管");
+                    warn!("UDP bridge 绑定失败：{e}；立即关闭 UDP 接管");
                     ebpf_mgr.disable_udp_hijack();
                 }
             },
             Err(e) => {
-                warn!("TC UDP relay 隧道建立失败：{e}；关闭 UDP 接管");
+                warn!("UDP bridge 隧道建立失败：{e}；关闭 UDP 接管");
                 ebpf_mgr.disable_udp_hijack();
             }
         }
@@ -452,8 +435,7 @@ async fn main() -> anyhow::Result<()> {
         let st = Arc::clone(&stats);
         let cfg = Arc::clone(&config);
         let shutdown = Arc::clone(&shutdown);
-        let tc = tc_stats.clone();
-        let dbg_mgr = Arc::clone(&ebpf_mgr);
+        let udp = udp_stats.clone();
         // 先把值取出来：`async move` 里再读 `args.xxx` 会把 `args` 整体捕获，
         // 后面 `args.pid_file` 就用不了了。
         let stats_interval = args.stats_interval;
@@ -472,27 +454,20 @@ async fn main() -> anyhow::Result<()> {
                     st.active.load(Ordering::Relaxed),
                     cfg.cns_server
                 );
-                // TC 侧单独一行：UDP 是否真的在被改写，只有这三个数能证明。
-                //   to_tunnel=0            → TC 一个包都没送到 relay（钩子/偏移问题）
-                //   unknown_slot>0         → 包到了但解不出 slot（地址编码对不上）
-                //   to_tunnel>0, to_app=0  → 上行通了，回包没回来（隧道或源地址）
-                if let Some(t) = &tc {
+                // UDP 侧单独一行。这一行直接指向「卡在哪一段」：
+                //   to_tunnel=0                     → 钩子没改写任何包（或 relay 没收到）
+                //   unknown_token>0                 → 包到了但查不到 token（key 或端口对不上）
+                //   to_tunnel>0 且 to_app=0         → 上行通了，回包没回来（reply socket）
+                //   reply_sock_failed>0             → IP_TRANSPARENT 没生效
+                if let Some(t) = &udp {
                     info!(
-                        "stats tc_udp to_tunnel={} to_app={} unknown_slot={} no_pktinfo={} send_failed={}",
+                        "stats udp_bridge to_tunnel={} to_app={} unknown_token={} no_pktinfo={} send_failed={} reply_sock_failed={}",
                         t.to_tunnel.load(Ordering::Relaxed),
                         t.to_app.load(Ordering::Relaxed),
-                        t.unknown_slot.load(Ordering::Relaxed),
+                        t.unknown_token.load(Ordering::Relaxed),
                         t.no_pktinfo.load(Ordering::Relaxed),
                         t.send_failed.load(Ordering::Relaxed),
-                    );
-                }
-                // 【临时调试】TC 程序逐级打点：
-                //   enter / pass_gate / udp_parsed / rev_hit / fwd_hit / rev_written
-                // 全 0 = 程序根本没被执行；enter>0 而 pass_gate=0 = 心跳或开关没就绪。
-                if let Some(d) = dbg_mgr.debug_counters() {
-                    info!(
-                        "dbg tc enter={} gate={} udp={} rev={} fwd={} written={} redir={} no_lo={} tok_dst={} lo_dst={}",
-                        d[0], d[1], d[2], d[3], d[4], d[5], d[8], d[9], d[10], d[11]
+                        t.reply_sock_failed.load(Ordering::Relaxed),
                     );
                 }
             }

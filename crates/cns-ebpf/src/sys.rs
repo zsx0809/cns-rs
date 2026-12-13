@@ -54,9 +54,24 @@ pub const BPF_PROG_QUERY: libc::c_int = 16;
 //
 // 索引自 **BPF_CGROUP_INET_INGRESS = 0** 起算。踩过的坑：曾按「从 1 起数」
 // 写成 13/14，结果实际指到别的类型，报 EINVAL 且没有 verifier 日志。
+pub const BPF_CGROUP_SOCK_OPS: u32 = 3;
 pub const BPF_CGROUP_INET4_CONNECT: u32 = 10;
 pub const BPF_CGROUP_INET6_CONNECT: u32 = 11;
-pub const BPF_CGROUP_SOCK_OPS: u32 = 3;
+/// `BPF_CGROUP_UDP4_SENDMSG` —— App 发 UDP 时触发。
+///
+/// 【对 connected UDP 可能不触发】内核 `net/ipv4/udp.c` 里那条路径带
+/// `&& !connected`。Android 的 DNS resolver 与 QUIC 全是先 `connect()`
+/// 再 `send()`，所以这个钩子经常一次都不响 —— 真正的改写点必须放在
+/// `connect4` 里，这个钩子只负责复用 token。
+pub const BPF_CGROUP_UDP4_SENDMSG: u32 = 12;
+pub const BPF_CGROUP_UDP6_SENDMSG: u32 = 13;
+/// `BPF_CGROUP_UDP4_RECVMSG` —— 收 UDP 时触发，回包还原的兜底。
+pub const BPF_CGROUP_UDP4_RECVMSG: u32 = 14;
+pub const BPF_CGROUP_UDP6_RECVMSG: u32 = 15;
+/// `BPF_CGROUP_INET4_GETPEERNAME` / `INET6_GETPEERNAME` —— connected
+/// UDP socket 的 `getpeername()`，要把 token 还原成原始目标。
+pub const BPF_CGROUP_INET4_GETPEERNAME: u32 = 17;
+pub const BPF_CGROUP_INET6_GETPEERNAME: u32 = 18;
 
 /// `bpf_attr` 里 `{target_fd, attach_bpf_fd, attach_type, attach_flags}`
 /// 这一段。四个字段都是 u32，共 16 字节。
@@ -210,6 +225,12 @@ pub fn attach_label(attach_type: u32) -> &'static str {
         BPF_CGROUP_INET4_CONNECT => "connect4",
         BPF_CGROUP_INET6_CONNECT => "connect6",
         BPF_CGROUP_SOCK_OPS => "sockops",
+        BPF_CGROUP_UDP4_SENDMSG => "udp4_sendmsg",
+        BPF_CGROUP_UDP6_SENDMSG => "udp6_sendmsg",
+        BPF_CGROUP_UDP4_RECVMSG => "udp4_recvmsg",
+        BPF_CGROUP_UDP6_RECVMSG => "udp6_recvmsg",
+        BPF_CGROUP_INET4_GETPEERNAME => "getpeername4",
+        BPF_CGROUP_INET6_GETPEERNAME => "getpeername6",
         _ => "unknown",
     }
 }

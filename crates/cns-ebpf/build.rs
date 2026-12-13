@@ -35,12 +35,19 @@ const OUT_NAME: &str = "cns_ebpf_kern.o";
 /// - map 段是 `maps`（**没有点**）。C 版本用 BTF 风格 `.maps`，而 aya-obj
 ///   解析 `.maps` 时会要求对象带 BTF，clang 产出的 BTF 它又读不懂。
 /// - `sockops` 段名就是 `sockops`，不是 `cgroup/sockops`。
-/// - TC 程序的段名由 aya 的 `#[classifier]` 宏生成，是 `classifier`。
-const REQUIRED_SECTIONS: [&str; 6] = [
+///
+/// 【TC 段已移除】UDP 改走 cgroup，不再有 `classifier` 段 —— 见内核程序
+/// `UDP —— cgroup 双向` 那一节。
+const REQUIRED_SECTIONS: [&str; 11] = [
     "cgroup/connect4",
     "cgroup/connect6",
     "sockops",
-    "classifier",
+    "cgroup/udp4_sendmsg",
+    "cgroup/udp6_sendmsg",
+    "cgroup/udp4_recvmsg",
+    "cgroup/udp6_recvmsg",
+    "cgroup/getpeername4",
+    "cgroup/getpeername6",
     "maps",
     "license",
 ];
