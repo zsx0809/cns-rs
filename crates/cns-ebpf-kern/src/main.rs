@@ -74,9 +74,9 @@ use aya_ebpf::{
 
 use cns_ebpf_common::{
     hash_token_key, is_token_addr_v4, is_token_addr_v6, token_addr_v4, token_addr_v6, AllowIpKey,
-    ClientTuple, OrigDst, TokenKey, TokenRevKey, TokenValue, CFG_ENABLED, CFG_IPV6, CFG_MAX,
-    CFG_PROXY_GID, CFG_PROXY_TGID, CFG_TCP_PORT, CFG_UDP_ON, CFG_UDP_PORT, ENTRIES_ALLOW_IP,
-    ENTRIES_COOKIE_DST, ENTRIES_TOKEN, ENTRIES_TUPLE_DST, HEARTBEAT_DEAD_NS,
+    ClientTuple, OrigDst, TokenKey, TokenRevKey, TokenValue, CFG_ENABLED, CFG_IPV6, CFG_LO_IFINDEX,
+    CFG_MAX, CFG_PROXY_GID, CFG_PROXY_TGID, CFG_TCP_PORT, CFG_UDP_ON, CFG_UDP_PORT,
+    ENTRIES_ALLOW_IP, ENTRIES_COOKIE_DST, ENTRIES_TOKEN, ENTRIES_TUPLE_DST, HEARTBEAT_DEAD_NS,
 };
 
 // ============================================================================
