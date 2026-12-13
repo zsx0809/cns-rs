@@ -464,23 +464,13 @@ impl UdpBridge {
         //
         // 所以客户端也必须把 `[长度][报文]` 当成**一整段连续数据**混淆，
         // 不能只混淆报文。只混淆报文会让服务端把明文的前两字节当成长度，
-        // 读出 `invalid DNS message length 12319`（= 0x3017，正是 DNS 事务 ID）。
+        // 读出 `invalid DNS message length 12319`（= 0x301F：高字节 0x30 正是
+        // 密文首字节，证明服务端读的是未解密的线上字节）。
         let mut framed = Vec::with_capacity(2 + query.len());
         framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
         framed.extend_from_slice(query);
         // 单向流游标从 0 起：这条 TCP 只承载一次往返。
-        let plain_prefix = [framed[0], framed[1]];
         let _ = dns.cipher.crypt_in_place(&mut framed, 0);
-        // 诊断：明文长度前缀 vs 实际发上线的密文前缀。
-        // 服务端 `invalid DNS message length` 若等于这里 plain_prefix 解出的值，
-        // 就说明它没解密；若等于 wire_prefix 解出的值，说明客户端没加密。
-        warn!(
-            "dns tx len={} cipher_empty={} plain={:02x?} wire={:02x?}",
-            query.len(),
-            dns.cipher.is_empty(),
-            plain_prefix,
-            [framed[0], framed[1]],
-        );
         stream.write_all(&framed).await?;
         stream.flush().await?;
 
