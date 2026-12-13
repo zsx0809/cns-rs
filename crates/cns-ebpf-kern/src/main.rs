@@ -46,9 +46,10 @@
 use aya_ebpf::{
     bindings::bpf_sock_addr,
     helpers::{
-        bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
+        bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_get_socket_cookie,
+        bpf_ktime_get_ns,
     },
-    macros::{cgroup_sock_addr, classifier, map, sock_ops},
+    macros::{cgroup_sock_addr, map, sock_ops},
     maps::{Array, LruHashMap},
     programs::{SockAddrContext, SockOpsContext, TcContext},
     EbpfContext,
@@ -865,7 +866,16 @@ fn handle_ingress(ctx: &TcContext) -> i32 {
     }
 
     // ---- 算出 token ----
-    let ifindex = ctx.ifindex();
+    // 【ifindex 恒填 0】aya 0.3 的 `TcContext` 不暴露 `skb->ifindex`，也不
+    // 提供访问器。反表 key 本来就不含 ifindex（查询方拿不到），正向表把它
+    // 参与 hash 只是为了让「同一目标换网卡后重新分配 token」—— 这个收益
+    // 抵不上「拿不到值」的代价。
+    //
+    // 填 0 的后果：同一 App 到同一目标在不同网卡上共用同一个 token。这是
+    // 安全的 —— token 只用于标记「这个包属于哪个 (client, target) 对」，
+    // 与出口网卡无关。
+    const IFINDEX_NONE: u32 = 0;
+    let ifindex = IFINDEX_NONE;
     let key = if family == AF_INET {
         TokenKey::new_v4(
             ifindex,
@@ -958,7 +968,6 @@ fn handle_egress(ctx: &TcContext) -> i32 {
     }
 
     // 源地址必须在 token 前缀内。
-    let ifindex = ctx.ifindex();
     let key = if family == AF_INET {
         let t = u32::from_ne_bytes([token_addr[0], token_addr[1], token_addr[2], token_addr[3]]);
         if !is_token_addr_v4(t) {
