@@ -225,7 +225,7 @@ impl CnsClientTunnel {
         dns_upstream: &str,
         config: &ClientConfig,
         cipher: &CuteBiCipher,
-    ) -> io::Result<tokio::net::TcpStream> {
+    ) -> io::Result<(tokio::net::TcpStream, Vec<u8>)> {
         let mut server_stream =
             connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu).await?;
 
@@ -275,16 +275,16 @@ impl CnsClientTunnel {
                 format!("DNS handshake rejected: {}", text.trim()),
             ));
         }
+        // 服务端在 `build_response` 里对非 CONNECT 请求会回
+        // `Transfer-Encoding: chunked`，但那只是握手响应的装饰 ——
+        // `handle_dns_tcp_over_udp` 之后直接按 `[2字节长度][DNS报文]` 读写裸流，
+        // 不会真的做 chunked 编码。所以响应头之后若粘了字节，那**就是**
+        // 第一个应答的开头，不能丢，交给调用方按帧解析。
         if !sticky.is_empty() {
-            // DNS 会话的服务端是 query→answer 严格一问一答，握手响应后
-            // 不可能已经带着应答。真有数据说明协议错位，直接丢弃并报错，
-            // 免得后续分帧永久错位。
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("DNS handshake returned {} unexpected bytes", sticky.len()),
-            ));
+            // 暂存到返回值里：`open_dns_session` 的调用方需要它才能正确分帧。
+            return Ok((server_stream, sticky.to_vec()));
         }
-        Ok(server_stream)
+        Ok((server_stream, Vec::new()))
     }
 }
 

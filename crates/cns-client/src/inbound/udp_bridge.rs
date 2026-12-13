@@ -425,7 +425,13 @@ impl UdpBridge {
                 }
                 Err(e) => {
                     stats.send_failed.fetch_add(1, Ordering::Relaxed);
-                    debug!("dns roundtrip failed: {e}");
+                    // `debug!` 在默认日志级别下看不见 —— 这条失败以前完全静默，
+                    // 表现成「send_failed 一直涨但没有任何解释」。DNS 是整条链路
+                    // 的关键路径，失败必须能在默认级别下看到。
+                    warn!(
+                        "dns roundtrip FAILED (upstream={}): {e}",
+                        dns.upstream
+                    );
                 }
             }
         });
@@ -439,7 +445,7 @@ impl UdpBridge {
         if query.is_empty() || query.len() > MAX_DNS_MSG {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS 报文长度非法"));
         }
-        let mut stream = crate::outbound::tunnel::CnsClientTunnel::open_dns_session(
+        let (mut stream, sticky) = crate::outbound::tunnel::CnsClientTunnel::open_dns_session(
             &dns.upstream,
             &dns.config,
             &dns.cipher,
@@ -452,8 +458,23 @@ impl UdpBridge {
         stream.write_all(&framed).await?;
         stream.flush().await?;
 
+        // 响应头之后的粘包字节要先消费掉，否则长度前缀会从错误位置开始。
+        //
+        // 顺序是「先吃 pending，不够再从流里补」—— 写反了会永久错位两字节，
+        // 表现为每次查询都拿到一个天文数字的 answer_len。
+        let mut pending = std::collections::VecDeque::from(sticky);
         let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
+        for slot in len_buf.iter_mut() {
+            *slot = match pending.pop_front() {
+                Some(b) => b,
+                None => {
+                    let mut one = [0u8; 1];
+                    stream.read_exact(&mut one).await?;
+                    one[0]
+                }
+            };
+        }
+
         let answer_len = u16::from_be_bytes(len_buf) as usize;
         if answer_len == 0 || answer_len > MAX_DNS_MSG {
             return Err(io::Error::new(
@@ -462,7 +483,16 @@ impl UdpBridge {
             ));
         }
         let mut answer = vec![0u8; answer_len];
-        stream.read_exact(&mut answer).await?;
+        let mut filled = 0usize;
+        while filled < answer_len {
+            if let Some(b) = pending.pop_front() {
+                answer[filled] = b;
+                filled += 1;
+            } else {
+                stream.read_exact(&mut answer[filled..]).await?;
+                break;
+            }
+        }
         let _ = stream.shutdown().await;
         Ok(answer)
     }
