@@ -67,7 +67,7 @@ use aya_ebpf::{
         bpf_ktime_get_ns,
     },
     macros::{cgroup_sock_addr, map, sock_ops},
-    maps::{Array, LruHashMap},
+    maps::{Array, LruHashMap, PerCpuArray},
     programs::{SockAddrContext, SockOpsContext, TcContext},
     EbpfContext,
 };
@@ -131,6 +131,29 @@ static TUPLE_DST: LruHashMap<ClientTuple, OrigDst> =
 #[map(name = "cns_token_rev_map")]
 static TOKEN_REV: LruHashMap<TokenRevKey, TokenValue> =
     LruHashMap::with_max_entries(ENTRIES_TOKEN, 0);
+
+/// 【临时调试】逐级打点计数器。定位「TC 到底执行到哪一步」。
+///
+/// 索引：
+/// 0 = 进入 egress
+/// 1 = 心跳+开关全过
+/// 2 = parse_packet 认出 UDP
+/// 3 = handle_egress 命中（回程）
+/// 4 = handle_forward 命中（正向）
+/// 5 = token 表写入成功
+/// 6 = rewrite 完成
+/// 7 = 因 dst 是 token / 中继端口 / loopback 而放行
+#[map(name = "cns_dbg_cnt")]
+static DBG: PerCpuArray<u64> = PerCpuArray::with_max_entries(8, 0);
+
+/// 给调试计数器 +1。
+#[inline(always)]
+fn dbg_bump(i: u32) {
+    if let Some(v) = DBG.get_ptr_mut(i) {
+        // SAFETY: `get_ptr_mut` 返回本 CPU 的独占槽位。
+        unsafe { *v += 1 };
+    }
+}
 
 /// 心跳时间戳（CLOCK_MONOTONIC 纳秒），守护进程定期写入。
 ///
@@ -984,6 +1007,7 @@ fn handle_forward(ctx: &TcContext) -> i32 {
     let Some((l3, family, _proto, l4)) = parse_packet(ctx) else {
         return TC_ACT_OK;
     };
+    dbg_bump(2);
     let Some((client_addr, original_addr)) = read_addrs(ctx, l3, family) else {
         return TC_ACT_OK;
     };
@@ -1050,6 +1074,7 @@ fn handle_forward(ctx: &TcContext) -> i32 {
     //
     // 拆成独立函数只为可读性；整条路径现在全是 `#[inline(always)]`，
     // LLVM 会把它折叠回本函数，不产生任何 `BPF-to-BPF` 调用。
+    dbg_bump(4);
     ingress_rewrite(ctx, l3, l4, family, &client_addr, &original_addr, client_port, original_port)
 }
 
@@ -1103,6 +1128,7 @@ fn ingress_rewrite(
     if TOKEN_REV.insert(&rev_key, &val, 0).is_err() {
         return TC_ACT_OK;
     }
+    dbg_bump(5);
 
     rewrite_dst(ctx, l3, l4, family, original_addr, &token16, original_port, to_net16(relay_port))
 }
@@ -1217,6 +1243,7 @@ fn handle_egress(ctx: &TcContext) -> Option<i32> {
 
     // 走到这里说明确实是「中继 → App」的回程包，无论改写成功与否都算
     // 已处理，不再降级去走正向判据。
+    dbg_bump(3);
     Some(rewrite_src(
         ctx,
         l3,
@@ -1449,9 +1476,11 @@ pub fn cns_tc_egress(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
     // SAFETY: 内核保证 `ctx` 有效。
     let ctx = unsafe { core::ptr::NonNull::new_unchecked(ctx) };
     let ctx = TcContext::new(ctx);
+    dbg_bump(0);
     if !heartbeat_alive() || !cfg_bool(CFG_ENABLED) || !cfg_bool(CFG_UDP_ON) {
         return TC_ACT_OK;
     }
+    dbg_bump(1);
     // 回程优先。`None` 表示「这不是中继回程包」，才继续往下试正向。
     if let Some(ret) = handle_egress(&ctx) {
         return ret;

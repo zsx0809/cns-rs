@@ -454,6 +454,7 @@ async fn main() -> anyhow::Result<()> {
         let shutdown = Arc::clone(&shutdown);
         let tc = tc_stats.clone();
         handles.push(tokio::spawn(async move {
+            let dbg_mgr = Arc::clone(&ebpf_mgr);
             let every = Duration::from_secs(args.stats_interval.max(5));
             loop {
                 if tokio::time::timeout(every, shutdown.notified()).await.is_ok() {
@@ -480,6 +481,15 @@ async fn main() -> anyhow::Result<()> {
                         t.unknown_slot.load(Ordering::Relaxed),
                         t.no_pktinfo.load(Ordering::Relaxed),
                         t.send_failed.load(Ordering::Relaxed),
+                    );
+                }
+                // 【临时调试】TC 程序逐级打点：
+                //   enter / pass_gate / udp_parsed / rev_hit / fwd_hit / rev_written
+                // 全 0 = 程序根本没被执行；enter>0 而 pass_gate=0 = 心跳或开关没就绪。
+                if let Some(d) = dbg_mgr.debug_counters() {
+                    info!(
+                        "dbg tc enter={} gate={} udp={} rev={} fwd={} written={}",
+                        d[0], d[1], d[2], d[3], d[4], d[5]
                     );
                 }
             }

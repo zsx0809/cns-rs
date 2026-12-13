@@ -775,6 +775,23 @@ impl EbpfManager {
     }
 
     /// TC 是否已成功挂载。
+    /// 【临时调试】读回内核里逐级打点的计数器。
+    ///
+    /// 返回 8 个值，语义见内核程序的 `DBG` map 注释。
+    /// 排查完就删掉 —— 这不是长期接口。
+    pub fn debug_counters(&self) -> Option<[u64; 8]> {
+        let mut guard = self.bpf.lock().ok()?;
+        let map = guard.map_mut("cns_dbg_cnt")?;
+        let arr: aya::maps::PerCpuArray<_, u64> = aya::maps::PerCpuArray::try_from(map).ok()?;
+        let mut out = [0u64; 8];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let v = arr.get(&(i as u32), 0).ok()?;
+            // 多核要累加（PerCpuValues 可 Deref 到 &[u64]）。
+            *slot = v.iter().copied().sum();
+        }
+        Some(out)
+    }
+
     pub fn udp_hijack_active(&self) -> bool {
         self.tc_attached
     }
