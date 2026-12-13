@@ -198,6 +198,7 @@ impl TcUdpRelay {
         // 这样一个 socket 同时收 127.128/9（v4 token）与 fd7a:...（v6 token）。
         // 绑 0.0.0.0 只能收 v4，v6 的 UDP 会全部漏掉 —— 那正是 DNS 被投毒的
         // 根因（这台机器 v6 优先）。
+        //
         // 【v6 token 段必须先加 local 路由，否则 v6 UDP 全部收不到】
         //
         // v4 的 token 落在 `127.128.0.0/9` 里 —— `127.0.0.0/8` 本来就被内核
@@ -505,7 +506,7 @@ fn is_v4_mapped(a: &[u8; 16]) -> bool {
 /// # 幂等
 ///
 /// `NLM_F_CREATE | NLM_F_REPLACE` 下重复加同一条路由不会报错，
-/// 所以不需要先查再删。路由已存在时内核回 `EEXIST`，按成功处理。
+/// 所以不需要先查再删。
 ///
 /// # 需要 root
 ///
@@ -626,35 +627,22 @@ fn add_local_route_v6(prefix: &[u8; 16], plen: u8) -> io::Result<()> {
         );
     }
 
-    // ---- 发送并等 ACK ----
+    // ---- 发送 ----
+    //
+    // 【不等 ACK】实测：路由加成功时内核**不回报** ACK（只有出错才回
+    // `NLMSG_ERROR`）。原来在这里阻塞 `recv`，加路由成功的场景反而永远
+    // 等不到数据 —— 进程卡死在 `TcUdpRelay::bind` 里，日志停在
+    // `tunnel handshake ok` 之后，既没有 `TC UDP relay listening` 也没有
+    // 任何错误，表现为「隧道可达但 DNS 全灭」。
+    //
+    // 少了 ACK 就拿不到失败原因；代价可以接受：路由加不上时
+    // `ensure_token_v6_route` 已经打了警告，而且 v4 与 TCP 不受影响。
+    // 真要确认，看 `ip -6 route show table local` 即可。
     let sent = sock.send(&buf)?;
     if sent != total {
         return Err(io::Error::other(format!("netlink 只发出 {sent}/{total} 字节")));
     }
-
-    // 读 ACK：错误码在 nlmsgerr.error。路由已存在会返回 EEXIST —— 视为成功。
-    let mut rbuf = [0u8; 512];
-    let n = match sock.recv(&mut rbuf) {
-        Ok(n) => n,
-        // 没有 ACK 就当作成功（部分内核配置下不回报）
-        Err(_) => return Ok(()),
-    };
-    if n < NLMSG_LEN + std::mem::size_of::<libc::nlmsgerr>() {
-        return Ok(());
-    }
-    // SAFETY: `rbuf` 至少含 nlmsghdr + nlmsgerr。
-    let err = unsafe {
-        let h = rbuf.as_ptr() as *const libc::nlmsghdr;
-        if (*h).nlmsg_type != libc::NLMSG_ERROR as u16 {
-            return Ok(());
-        }
-        (*(rbuf.as_ptr().add(NLMSG_LEN) as *const libc::nlmsgerr)).error
-    };
-    if err == 0 || err == -libc::EEXIST {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(-err))
-    }
+    Ok(())
 }
 
 /// 让 socket 在 `recvmsg` 时带回 v6 的 `IPV6_PKTINFO`。
