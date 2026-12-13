@@ -674,7 +674,7 @@ impl EbpfManager {
         // UDP 改写到一个没人监听的端口。这里按程序名摘干净。
         //
         // 新装的机器上这两句是空操作（找不到同名 filter 就 ENOENT，忽略）。
-        for iface in Self::list_ifaces() {
+        for iface in list_ifaces_impl() {
             let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
                 continue;
             };
@@ -710,7 +710,7 @@ impl Drop for EbpfManager {
         // 【每次退出都摘，不看 udp_active】老版本的 TC 过滤器不随进程退出
         // 自动解绑，留在内核里会指向已释放的 map。新版本根本不用 TC，所以
         // 这里只是打扫历史残留；摘不到就忽略（ENOENT）。
-        for iface in Self::list_ifaces() {
+        for iface in list_ifaces_impl() {
             let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
                 continue;
             };
@@ -727,6 +727,27 @@ impl Drop for EbpfManager {
 
         info!("eBPF 已全部解挂");
     }
+}
+
+/// 列出所有网卡名（`/sys/class/net`，不依赖 netlink）。
+///
+/// 【现在只用于摘除旧版 TC 残留】新版本 UDP 走 cgroup，不需要按网卡挂载。
+/// 但升级上来的机器上可能还留着旧版的 `cns_tc_*` filter —— 它们挂在 qdisc
+/// 上不随进程退出解绑，必须逐个网卡摘干净。
+fn list_ifaces_impl() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/sys/class/net") else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        out.push(name);
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]
@@ -753,7 +774,7 @@ mod tests {
 
     #[test]
     fn list_ifaces_has_lo() {
-        let ifaces = EbpfManager::list_ifaces();
+        let ifaces = list_ifaces_impl();
         assert!(ifaces.iter().any(|n| n == "lo"), "必须有 lo：{ifaces:?}");
     }
 
