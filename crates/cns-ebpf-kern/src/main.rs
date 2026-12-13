@@ -1031,20 +1031,93 @@ fn handle_ingress(ctx: &TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    // ---- 算出 token ----
-    // 【ifindex 恒填 0】aya 0.3 的 `TcContext` 不暴露 `skb->ifindex`，也不
-    // 提供访问器。反表 key 本来就不含 ifindex（查询方拿不到），正向表把它
-    // 参与 hash 只是为了让「同一目标换网卡后重新分配 token」—— 这个收益
-    // 抵不上「拿不到值」的代价。
+    // ---- 算 token、写表、改写 ----
     //
-    // 填 0 的后果：同一 App 到同一目标在不同网卡上共用同一个 token。这是
-    // 安全的 —— token 只用于标记「这个包属于哪个 (client, target) 对」，
-    // 与出口网卡无关。
-    const IFINDEX_NONE: u32 = 0;
-    let ifindex = IFINDEX_NONE;
-    let key = if family == AF_INET {
+    // 【整块拆成独立函数】不拆的话 key(44) + val(28) + rev_key(20) +
+    // client_addr/original_addr/token16(各16) 会同时占栈，实测栈深冲到
+    // 368 字节；再往上 LLVM 会用 r11（eBPF 只读帧指针）压栈，
+    // verifier 报 `R11 is invalid`。拆出去后大对象的作用域互不重叠。
+    ingress_rewrite(ctx, l3, l4, family, &client_addr, &original_addr, client_port, original_port)
+}
+
+/// ingress 的后半段：算 token、写两张表、改写包。单独成函数压栈。
+fn ingress_rewrite(
+    ctx: &TcContext,
+    l3: usize,
+    l4: usize,
+    family: u8,
+    client_addr: &[u8; 16],
+    original_addr: &[u8; 16],
+    client_port: u16,
+    original_port: u16,
+) -> i32 {
+    let relay_port = match cfg_u16(CFG_UDP_PORT) {
+        Some(p) => p,
+        None => return TC_ACT_OK,
+    };
+
+    // 【ifindex 恒填 0】aya 0.3 的 `TcContext` 不暴露 `skb->ifindex`，也
+    // 没有访问器。反表 key 本来就不含 ifindex（查询方拿不到），正向表让它
+    // 参与 hash 只为「换网卡后重新分配 token」——收益抵不上拿不到值。
+    // 填 0 的安全后果：同一 App 到同一目标在不同网卡共用同一 token，
+    // 而 token 只标记 (client, target) 对，与出口网卡无关。
+    let key = build_key(family, client_addr, client_port, original_addr, original_port);
+
+    let token16 = build_token(&key, family);
+
+    // 正向表：身份 → token 值
+    let val = TokenValue {
+        family,
+        protocol: IPPROTO_UDP,
+        _pad: [0; 2],
+        original_port,
+        _pad2: [0; 2],
+        original_addr: *original_addr,
+        generation: 1,
+    };
+    if TOKEN_FWD.insert(&key, &val, 0).is_err() {
+        // 写不进表就不要改写包 —— 否则包会被送到中继但查不到目标，等于静默丢包。
+        return TC_ACT_OK;
+    }
+
+    // 反向表：token 地址 → 原始目标。key 只由 token 构成（查询方拿不到身份）。
+    let rev_key = if family == AF_INET {
+        TokenRevKey::new_v4(u32::from_ne_bytes([
+            token16[0],
+            token16[1],
+            token16[2],
+            token16[3],
+        ]))
+    } else {
+        TokenRevKey::new_v6(token16)
+    };
+    if TOKEN_REV.insert(&rev_key, &val, 0).is_err() {
+        return TC_ACT_OK;
+    }
+
+    rewrite_dst(
+        ctx,
+        l3,
+        l4,
+        family,
+        original_addr,
+        &token16,
+        original_port,
+        to_net16(relay_port),
+    )
+}
+
+/// 构造正向表 key。
+fn build_key(
+    family: u8,
+    client_addr: &[u8; 16],
+    client_port: u16,
+    original_addr: &[u8; 16],
+    original_port: u16,
+) -> TokenKey {
+    if family == AF_INET {
         TokenKey::new_v4(
-            ifindex,
+            0,
             u32::from_ne_bytes([
                 client_addr[0],
                 client_addr[1],
@@ -1061,62 +1134,20 @@ fn handle_ingress(ctx: &TcContext) -> i32 {
             original_port,
         )
     } else {
-        TokenKey::new_v6(ifindex, client_addr, client_port, original_addr, original_port)
-    };
+        TokenKey::new_v6(0, *client_addr, client_port, *original_addr, original_port)
+    }
+}
 
-    let h1 = hash_token_key(&key, 0);
-    let token16 = if family == AF_INET {
+/// 由 key 算出 token 的 16 字节表示。
+fn build_token(key: &TokenKey, family: u8) -> [u8; 16] {
+    let h1 = hash_token_key(key, 0);
+    if family == AF_INET {
         let a = token_addr_v4(h1);
-        // 同 `read_addrs`：定长 transmute，不用切片拷贝（verifier 不接受
-        // 展开后的逐字节写）。
-        //
         // SAFETY: `[u32; 4]` 与 `[u8; 16]` 同大小、同对齐。
         unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([a, 0, 0, 0]) }
     } else {
-        token_addr_v6(h1, hash_token_key(&key, 0x85eb_ca6b))
-    };
-
-    // ---- 写两张表 ----
-    //
-    // 正向表记「这个身份已经分配过」，反向表记「这个 token 对应哪个目标」。
-    // 用 BPF_ANY 覆盖：同一身份重复写等价值，无副作用。
-    // 【一次成型，不逐字段赋值】逐字段赋值会让 LLVM 生成多次栈写，
-    // 叠加上 key / rev_key / token16 几个大结构体，栈深度直接冲到 368 字节，
-    // 之后 LLVM 在传参时错误地用了 r11（eBPF 的只读帧指针）压栈，
-    // verifier 报 `R11 is invalid`。用结构体字面量一次构造。
-    let val = TokenValue {
-        family,
-        protocol: IPPROTO_UDP,
-        _pad: [0; 2],
-        original_port,
-        _pad2: [0; 2],
-        original_addr,
-        generation: 1,
-    };
-    if TOKEN_FWD.insert(&key, &val, 0).is_err() {
-        // 写不进表就不要改写包 —— 否则包会被送到中继但查不到目标，等于静默丢包。
-        return TC_ACT_OK;
+        token_addr_v6(h1, hash_token_key(key, 0x85eb_ca6b))
     }
-    // 反表的 key 只由 token 地址构成 —— 查询方（用户态 relay、egress 钩子）
-    // 手上只有 token，拿不到原始身份。见 `TokenRevKey` 的文档。
-    let rev_key = if family == AF_INET {
-        TokenRevKey::new_v4(u32::from_ne_bytes([
-            token16[0],
-            token16[1],
-            token16[2],
-            token16[3],
-        ]))
-    } else {
-        TokenRevKey::new_v6(token16)
-    };
-    if TOKEN_REV.insert(&rev_key, &val, 0).is_err() {
-        return TC_ACT_OK;
-    }
-
-    // ---- 改写 dst 地址 + 端口 ----
-    let mut rev = val;
-    rev.original_addr = token16;
-    rewrite_dst(ctx, l3, l4, family, &original_addr, &token16, original_port, to_net16(relay_port))
 }
 
 /// **egress**：中继回程 → 把 token 源地址还原成原始目标。
