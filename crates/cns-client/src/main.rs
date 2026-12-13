@@ -129,6 +129,8 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(config);
     let pool = BufferPool::with_cap(config.buffer_pool_cap);
     let stats = Arc::new(Stats::default());
+    // TC 侧计数器：在 3c 段被填入。`None` = UDP 未接管（配置关闭或 TC 挂载失败）。
+    let mut tc_stats: Option<Arc<cns_client::inbound::TcUdpStats>> = None;
     let semaphore = Arc::new(Semaphore::new(CLIENT_MAX_CONCURRENCY));
     let shutdown = Arc::new(Notify::new());
 
@@ -352,6 +354,7 @@ async fn main() -> anyhow::Result<()> {
                 Ok(relay) => {
                     info!("TC UDP relay listening on 0.0.0.0:{relay_port}");
                     let relay = Arc::new(relay);
+                    tc_stats = Some(relay.stats());
 
                     // 隧道回包 → 发给 App
                     let r2 = Arc::clone(&relay);
@@ -449,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
         let st = Arc::clone(&stats);
         let cfg = Arc::clone(&config);
         let shutdown = Arc::clone(&shutdown);
+        let tc = tc_stats.clone();
         handles.push(tokio::spawn(async move {
             let every = Duration::from_secs(args.stats_interval.max(5));
             loop {
@@ -464,6 +468,20 @@ async fn main() -> anyhow::Result<()> {
                     st.active.load(Ordering::Relaxed),
                     cfg.cns_server
                 );
+                // TC 侧单独一行：UDP 是否真的在被改写，只有这三个数能证明。
+                //   to_tunnel=0            → TC 一个包都没送到 relay（钩子/偏移问题）
+                //   unknown_slot>0         → 包到了但解不出 slot（地址编码对不上）
+                //   to_tunnel>0, to_app=0  → 上行通了，回包没回来（隧道或源地址）
+                if let Some(t) = &tc {
+                    info!(
+                        "stats tc_udp to_tunnel={} to_app={} unknown_slot={} no_pktinfo={} send_failed={}",
+                        t.to_tunnel.load(Ordering::Relaxed),
+                        t.to_app.load(Ordering::Relaxed),
+                        t.unknown_slot.load(Ordering::Relaxed),
+                        t.no_pktinfo.load(Ordering::Relaxed),
+                        t.send_failed.load(Ordering::Relaxed),
+                    );
+                }
             }
         }));
     }

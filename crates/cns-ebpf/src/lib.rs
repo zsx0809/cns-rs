@@ -727,7 +727,15 @@ impl EbpfManager {
     /// 用户态 relay 收到发往 `127.a.b.c:UDP_PORT` 的包后，从 `IP_PKTINFO`
     /// 取出真实目的地址，解出 slot，调这里查原始目标。
     ///
-    /// 查到即删（同 `lookup_orig_dst`）。
+    /// # 为什么不删条目
+    ///
+    /// 【这张表现在被内核回包路径共用】relay 发出的回包源地址是
+    /// `127.a.b.c`，由 TC 的 egress 钩子按同一个 slot 查这张表还原成
+    /// 原始目标。查到即删会让内核查不到 —— App 收到的回包源地址就成了
+    /// `127.a.b.c`，被 `connect()` 过的 UDP socket 静默丢弃（DNS 全灭）。
+    ///
+    /// 回收交给 LRU 容量上限（`ENTRIES_UDP_TARGET`），以及 relay 侧会话表
+    /// 的 TTL 清扫：会话过期后该 slot 不再产生回包，被 LRU 淘汰也无影响。
     pub fn lookup_udp_target(&self, slot: u32) -> io::Result<OrigDst> {
         let mut guard = self
             .bpf
@@ -739,14 +747,12 @@ impl EbpfManager {
         let mut map: aya::maps::HashMap<_, u32, OrigDst> = aya::maps::HashMap::try_from(map)
             .map_err(|e| io::Error::other(format!("{MAP_UDP_TARGET} 类型不符：{e}")))?;
 
-        let val = map.get(&slot, 0).map_err(|e| {
+        map.get(&slot, 0).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("udp_target 查不到 slot {slot:#x}: {e}"),
             )
-        })?;
-        let _ = map.remove(&slot);
-        Ok(val)
+        })
     }
 
     /// TC 是否已成功挂载。

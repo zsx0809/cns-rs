@@ -46,10 +46,10 @@ use std::time::{Duration, Instant};
 
 use cns_core::protocol::UdpPacket;
 use cns_ebpf::EbpfManager;
-use cns_ebpf_common::{udp_addr_slot, OrigDst, UDP_SLOT_MIN};
+use cns_ebpf_common::{udp_addr_slot, udp_slot_addr, OrigDst, UDP_SLOT_MIN};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// 会话空闲多久后回收。
 ///
@@ -108,21 +108,44 @@ impl SlotTable {
 
     /// 按原始目标找会话（隧道回包用）。
     ///
-    /// 同一个 target 可能对应多个 slot（多个 App 查同一个 DNS），
-    /// 返回第一个匹配即可 —— 回包内容对它们是一样的。
-    fn by_target(&self, target: SocketAddr) -> Option<SocketAddr> {
+    /// 按原始目标找**每个 App 各一条**会话（隧道回包用）。
+    ///
+    /// # 为什么返回 Vec 而不是第一个
+    ///
+    /// 同一个 target 可能对应多个 App：多个进程同时查同一个 DNS。只投
+    /// 第一个的话，其余会话永远收不到回包，表现为「只有最先发包的那个
+    /// App 能解析域名」，而且完全没有报错。
+    ///
+    /// # 为什么还要按 App 去重
+    ///
+    /// 内核给**每一个**出站包分配新 slot，所以同一 App 连发 3 个查询会有
+    /// 3 条记录指向同一个 target。不去重就会把同一条回包给这个 App 发 3
+    /// 遍。按 App 归并、取最近活跃的那条 slot，每个 App 恰好收一份。
+    ///
+    /// 返回的 slot 用于回包源地址还原（见 [`Self::deliver_from_tunnel`]）。
+    fn apps_for_target(&self, target: SocketAddr) -> Vec<(u32, SocketAddr)> {
         let Ok(mut m) = self.inner.lock() else {
-            return None;
+            return Vec::new();
         };
-        let mut hit = None;
-        for s in m.values_mut() {
-            if s.target == target {
-                s.last = Instant::now();
-                hit = Some(s.app);
-                break;
+        let now = Instant::now();
+        // app → (最近活跃时刻, slot)
+        let mut best: HashMap<SocketAddr, (Instant, u32)> = HashMap::new();
+        for (slot, s) in m.iter_mut() {
+            if s.target != target {
+                continue;
+            }
+            // 先拿原始 last 比较，再刷新 —— 反过来会让所有条目「同样新」，
+            // 去重退化成「最后遍历到的那条赢」。
+            let last = s.last;
+            s.last = now;
+            match best.get(&s.app) {
+                Some((seen, _)) if *seen >= last => {}
+                _ => {
+                    best.insert(s.app, (last, *slot));
+                }
             }
         }
-        hit
+        best.into_iter().map(|(app, (_, slot))| (slot, app)).collect()
     }
 
     fn evict_older_than(&self, age: Duration) -> usize {
@@ -188,6 +211,12 @@ impl TcUdpRelay {
         })
     }
 
+    /// 计数器句柄。主循环把它们汇进全局 stats 行 —— 这三个数是判断
+    /// 「TC 有没有真的在改写包」的唯一依据，不打出来排查全靠猜。
+    pub fn stats(&self) -> Arc<TcUdpStats> {
+        Arc::clone(&self.stats)
+    }
+
     /// 主循环：收 TC 改写过的包，还原目标，送进隧道。
     pub async fn run(self: Arc<Self>) -> io::Result<()> {
         let fd = self.sock.as_raw_fd();
@@ -229,6 +258,12 @@ impl TcUdpRelay {
                             Err(e) => {
                                 if e.kind() == io::ErrorKind::WouldBlock {
                                     break;
+                                }
+                                // 「没有 IP_PKTINFO」是配置级故障（setsockopt
+                                // 未生效），每一个包都会失败。单独计数，否则
+                                // 现场只看到 UDP 全灭、日志里一条错误都没有。
+                                if e.to_string().contains("IP_PKTINFO") {
+                                    self.stats.no_pktinfo.fetch_add(1, Ordering::Relaxed);
                                 }
                                 debug!("tc udp recv error: {e}");
                                 break;
@@ -274,31 +309,116 @@ impl TcUdpRelay {
 
     /// 从隧道回包 → 发给 App。
     ///
-    /// # 源地址必须伪造
+    /// # 源地址的分工：用户态只写标记，内核负责还原
     ///
-    /// App 的 socket 虽然没 `connect()` 到 `127.a.b.c`，但它**确实**发往了
-    /// 原始目标（8.8.8.8:53）。netd 与多数 DNS 库会校验回包源地址等于
-    /// 原始目标，不符就静默丢弃（表现为「DNS 超时但抓包能看到响应」）。
+    /// App 的 socket 发往的是原始目标（8.8.8.8:53），回包源地址必须
+    /// 恰好是它，否则 `connect()` 过的 UDP socket 会静默丢弃 —— 实测确认
+    /// （源地址不匹配时 `recvfrom` 永远超时，抓包能看到包已到达）。
     ///
-    /// 所以回包必须用 `IP_PKTINFO` 把源地址伪造成原始目标 —— 这一步需要
-    /// `IP_TRANSPARENT` 才能绑非本机地址。
+    /// 但源地址**不能在这里伪造完整**：
+    ///
+    /// * 源端口由 socket bind 决定，一个 relay socket 只有一个源端口，
+    ///   伪造不出 DNS 需要的 53。
+    /// * relay 发出的回包 `dst` 是 App 真实地址，会被挂在物理网卡 egress
+    ///   的 TC 程序再次改写成 `127.slot:UDP_PORT` 送回自己 —— 死循环。
+    ///
+    /// 所以这里只用 `IP_PKTINFO` 把源 **IP** 写成标记地址 `127.a.b.c`
+    /// （不需要 `IP_TRANSPARENT`，那个是用来 bind 非本机地址的），
+    /// 由内核 TC 的 egress 钩子按 slot 还原成原始目标的地址**与端口**。
     pub fn deliver_from_tunnel(&self, pkt: &UdpPacket) -> io::Result<()> {
         // `pkt.peer` 是**原始目标**（隧道对端），按它找回发过包的 App。
-        let Some(app) = self.slots.by_target(pkt.peer) else {
+        let targets = self.slots.apps_for_target(pkt.peer);
+        if targets.is_empty() {
             // 没有对应会话：App 可能已经关了。丢弃即可。
+            return Ok(());
+        }
+
+        let mut first_err = None;
+        for (slot, app) in targets {
+            if let Err(e) = self.send_to_app(slot, app, &pkt.payload) {
+                self.stats.send_failed.fetch_add(1, Ordering::Relaxed);
+                first_err.get_or_insert(e);
+            } else {
+                self.stats.to_app.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// 用带 `IP_PKTINFO` 的 `sendmsg` 发一个还原用的回包。
+    ///
+    /// 源 IP 写 `127.a.b.c`（slot 标记），内核 TC 出站钩子会把它连同
+    /// 源端口一起改回原始目标。
+    fn send_to_app(&self, slot: u32, app: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        // TC 只接管 IPv4 回包（v6 目标没有 127/8 标记可用）。v6 会话退回
+        // 普通 sendto —— 源地址不对会被丢弃，但至少不会串到别的会话。
+        let IpAddr::V4(app_ip) = app.ip() else {
+            self.sock.try_send_to(payload, app)?;
             return Ok(());
         };
 
-        match self.sock.try_send_to(&pkt.payload, app) {
-            Ok(_) => {
-                self.stats.to_app.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+        // `udp_slot_addr` 返回的是**内存里就是** [127, a, b, c] 的 u32
+        // （它与内核 `bpf_sock_addr.user_ip4` 的 `__be32` 语义对齐）。
+        // `in_addr.s_addr` 也按内存字节解释，所以直接透传，不做换序 ——
+        // 中间任何一次 swap 都会得到 `69.35.1.127` 这种反向地址。
+        let marker = udp_slot_addr(slot);
+        let pktinfo = libc::in_pktinfo {
+            ipi_ifindex: 0,
+            ipi_spec_dst: libc::in_addr { s_addr: marker },
+            ipi_addr: libc::in_addr { s_addr: 0 },
+        };
+
+        let mut dst: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        dst.sin_family = libc::AF_INET as libc::sa_family_t;
+        dst.sin_port = app.port().to_be();
+        dst.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(app_ip.octets()) };
+
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+        let mut cbuf = [0u8; 64];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = &mut dst as *mut libc::sockaddr_in as *mut libc::c_void;
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+
+        // SAFETY: `cbuf` 足够容纳一个 cmsghdr + in_pktinfo（各 16/12 字节，
+        // 对齐后 32 字节以内）；`msg` 的所有指针都指向本函数栈上的有效缓冲区。
+        unsafe {
+            msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+            // `CMSG_SPACE` / `CMSG_LEN` 收 `c_uint`，返回 `c_uint`；而
+            // `msg_controllen` 与 `cmsg_len` 的宽度随 target 变（android 是
+            // u32、gnu 是 u64），一律 `as _` 让编译器按目标类型收敛。
+            msg.msg_controllen =
+                libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(io::Error::other("CMSG_FIRSTHDR 返回空"));
             }
-            Err(e) => {
-                self.stats.send_failed.fetch_add(1, Ordering::Relaxed);
-                Err(io::Error::other(format!("send to app {app} failed: {e}")))
-            }
+            (*cmsg).cmsg_level = libc::IPPROTO_IP;
+            (*cmsg).cmsg_type = libc::IP_PKTINFO;
+            (*cmsg).cmsg_len =
+                libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+            std::ptr::copy_nonoverlapping(
+                &pktinfo as *const libc::in_pktinfo as *const u8,
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<libc::in_pktinfo>(),
+            );
         }
+
+        // SAFETY: `msg` 已完整初始化，fd 有效。
+        let n = unsafe { libc::sendmsg(self.sock.as_raw_fd(), &msg, 0) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
@@ -452,9 +572,41 @@ mod tests {
         assert_eq!(t.app_of(0x0002_0002), Some(b));
         assert_eq!(t.app_of(0x0003_0003), None);
         // 按原始目标反查（隧道回包路径）
-        assert_eq!(t.by_target(ta), Some(a));
-        assert_eq!(t.by_target(tb), Some(b));
-        assert_eq!(t.by_target("9.9.9.9:53".parse().unwrap()), None);
+        assert_eq!(t.apps_for_target(ta), vec![(0x0001_0001, a)]);
+        assert_eq!(t.apps_for_target(tb), vec![(0x0002_0002, b)]);
+        assert!(t.apps_for_target("9.9.9.9:53".parse().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn slot_table_fans_out_to_every_app_sharing_a_target() {
+        // 多个 App 查同一个 DNS：回包必须每个 App 都投到，不能只投第一个。
+        // 旧实现 `break` 只返回一个，其余 App 永远解析失败且无任何日志。
+        let t = SlotTable::default();
+        let a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let b: SocketAddr = "10.0.0.2:2000".parse().unwrap();
+        let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        t.bind(0x0001_0001, a, dns);
+        t.bind(0x0002_0002, b, dns);
+
+        let mut got = t.apps_for_target(dns);
+        got.sort_by_key(|(slot, _)| *slot);
+        assert_eq!(got, vec![(0x0001_0001, a), (0x0002_0002, b)]);
+    }
+
+    #[test]
+    fn slot_table_dedups_repeated_queries_from_one_app() {
+        // 同一个 App 连发 3 个查询 → 3 个 slot，但回包只能给这个 App 发 1 份。
+        // 内核每个出站包都分配新 slot，不去重就会重复投递。
+        let t = SlotTable::default();
+        let a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let dns: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        t.bind(0x0001_0001, a, dns);
+        t.bind(0x0002_0002, a, dns);
+        t.bind(0x0003_0003, a, dns);
+
+        let got = t.apps_for_target(dns);
+        assert_eq!(got.len(), 1, "同一 App 只该收一份，实际 {got:?}");
+        assert_eq!(got[0].1, a);
     }
 
     #[test]

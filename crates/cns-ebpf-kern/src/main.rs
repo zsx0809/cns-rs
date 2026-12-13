@@ -56,10 +56,10 @@ use aya_ebpf::{
 };
 
 use cns_ebpf_common::{
-    udp_slot_addr, udp_slot_from_counter, AllowIpKey, ClientTuple, OrigDst, CFG_ENABLED,
-    CFG_IPV6, CFG_LO_IFINDEX, CFG_MAX, CFG_PROXY_GID, CFG_PROXY_TGID, CFG_TCP_PORT,
+    udp_addr_slot, udp_slot_addr, udp_slot_from_counter, AllowIpKey, ClientTuple, OrigDst,
+    CFG_ENABLED, CFG_IPV6, CFG_LO_IFINDEX, CFG_MAX, CFG_PROXY_GID, CFG_PROXY_TGID, CFG_TCP_PORT,
     CFG_UDP_ON, CFG_UDP_PORT, ENTRIES_ALLOW_IP, ENTRIES_COOKIE_DST, ENTRIES_TUPLE_DST,
-    ENTRIES_UDP_TARGET, HEARTBEAT_DEAD_NS,
+    ENTRIES_UDP_TARGET, HEARTBEAT_DEAD_NS, UDP_SLOT_MIN,
 };
 
 // ============================================================================
@@ -633,8 +633,10 @@ const IPH_VIHL_OFF: usize = ETH_HLEN;
 /// 绝不按错误偏移改写（那会破坏包内容，比不处理严重得多）。
 const IPH_PROTO_OFF: usize = ETH_HLEN + 9;
 const IPH_CHECK_OFF: usize = ETH_HLEN + 10;
+const IPH_SADDR_OFF: usize = ETH_HLEN + 12;
 const IPH_DADDR_OFF: usize = ETH_HLEN + 16;
 const UDP_OFF: usize = ETH_HLEN + 20;
+const UDP_SPORT_OFF: usize = UDP_OFF;
 const UDP_DPORT_OFF: usize = UDP_OFF + 2;
 const UDP_CHECK_OFF: usize = UDP_OFF + 6;
 
@@ -688,6 +690,104 @@ fn alloc_slot() -> u32 {
     }
 }
 
+/// 回包还原：把 relay 发出的 `127.a.b.c:<任意端口>` 改回原始目标。
+///
+/// # 为什么这一步必须在内核里做
+///
+/// relay 用 `IP_PKTINFO` 伪造**源 IP** 是可行的，但伪造不了**源端口** ——
+/// 那是 socket bind 决定的，一个 relay socket 只能有一个源端口，而
+/// DNS 回包的源端口必须恰好是 53。更要命的是 relay 发出的回包
+/// `dst` 是 App 的真实地址，会被挂在物理网卡 egress 上的本程序
+/// **再次改写**成 `127.slot:UDP_PORT` 送回 relay，自己吃自己。
+///
+/// 所以源地址的最终还原放在这里：relay 只负责把源 IP 写成标记地址
+/// `127.a.b.c`，本函数按 slot 查表拿回原始目标，改回地址与端口。
+///
+/// # verifier 约束
+///
+/// 同出站：先把要用的值全读进标量，之后只用标量调 helper。
+fn rewrite_udp_reply(ctx: &TcContext, old_saddr: u32) -> i32 {
+    // 解 slot。`127.0.0.1` 这类真实回环流量解出的值低于下限，放行。
+    let slot = match udp_addr_slot(old_saddr) {
+        Some(s) if s >= UDP_SLOT_MIN => s,
+        _ => return TC_ACT_OK,
+    };
+
+    // 查原始目标。
+    //
+    // 【这张表不再「查到即删」】出站走同一张表，回包也要查 —— 一个 slot
+    // 对应的是「一次 App 发往某目标的数据报」，回包可能有多条（DNS 的
+    // 截断重试、QUIC 的多帧），删掉第一条就再也还原不回来。回收交给
+    // LRU 容量上限与用户态会话表。
+    //
+    // SAFETY: LRU hash 的 `get` 返回借用指针，这里立刻复制出值，
+    // 借用在下一次 map 操作前结束。
+    let dst = match unsafe { UDP_TARGET.get(&slot) } {
+        Some(v) => *v,
+        None => return TC_ACT_OK,
+    };
+    // IPv6 目标不经 127/8 标记（v6 目标没有接管），出现即放行。
+    if dst.family != 2 {
+        return TC_ACT_OK;
+    }
+
+    let old_sport: u16 = match ctx.load(UDP_SPORT_OFF) {
+        Ok(v) => v,
+        Err(_) => return TC_ACT_OK,
+    };
+    let udp_csum: u16 = match ctx.load(UDP_CHECK_OFF) {
+        Ok(v) => v,
+        Err(_) => return TC_ACT_OK,
+    };
+
+    let new_saddr = dst.ip4_net();
+    let new_sport = dst.port;
+
+    // L3 校验和：只改 saddr。
+    if ctx
+        .l3_csum_replace(IPH_CHECK_OFF, old_saddr as u64, new_saddr as u64, 4)
+        .is_err()
+    {
+        return TC_ACT_OK;
+    }
+
+    // L4 校验和：源地址在伪头部里，用 PSEUDO_HDR 让内核一并算进去。
+    if udp_csum != 0 {
+        if ctx
+            .l4_csum_replace(
+                UDP_CHECK_OFF,
+                old_saddr as u64,
+                new_saddr as u64,
+                4 | BPF_F_PSEUDO_HDR,
+            )
+            .is_err()
+        {
+            return TC_ACT_OK;
+        }
+    }
+
+    if ctx.store(IPH_SADDR_OFF, &new_saddr, 0).is_err() {
+        return TC_ACT_OK;
+    }
+
+    // L4 校验和：改源端口（与出站改目的端口的顺序对称）。
+    if udp_csum != 0 {
+        if ctx
+            .l4_csum_replace(UDP_CHECK_OFF, old_sport as u64, new_sport as u64, 2)
+            .is_err()
+        {
+            return TC_ACT_OK;
+        }
+    }
+
+    if ctx.store(UDP_SPORT_OFF, &new_sport, 0).is_err() {
+        return TC_ACT_OK;
+    }
+
+    // 放行：改完之后 dst 是 App 的真实地址，本机协议栈直接本地投递。
+    TC_ACT_OK
+}
+
 /// clsact egress 钩子：把出站 UDP 改写到本地中继。
 ///
 /// # 只处理 IPv4 UDP
@@ -736,6 +836,36 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
     };
     if proto != IPPROTO_UDP {
         return TC_ACT_OK;
+    }
+
+    // 3b. 回包分支：源地址是 127/8 标记地址 → 还原成原始目标
+    //
+    // 【为什么回包必须在 TC 上做，而不是用户态 sendto 时伪造】
+    //
+    // relay 用 `IP_PKTINFO` 伪造源 IP 是可行的，但伪造不了「源端口」——
+    // 那是 socket bind 决定的，一个 relay socket 只能有一个源端口。
+    // 更要命的是：relay 发出的回包 dst 是 App 的真实地址，不是 127/8，
+    // 于是会被本程序（挂在物理网卡 egress 上）**再次改写**成
+    // `127.slot:UDP_PORT` 送回 relay —— 自己吃自己，死循环。
+    // 用户态要绕开只能靠 mark / uid 开洞，那是补丁不是设计。
+    //
+    // 所以回包走同一条 TC 路径做对称改写：出站改 dst，回包改 src。
+    // 判别天然对称 —— `dst` 在 127/8 = 已被改写过的出站包（放行），
+    // `src` 在 127/8 且 `dst` 不在 = relay 发出的回包。
+    let old_saddr: u32 = match ctx.load(IPH_SADDR_OFF) {
+        Ok(v) => v,
+        Err(_) => return TC_ACT_OK,
+    };
+    if is_v4_loopback(old_saddr) {
+        let old_daddr_ret: u32 = match ctx.load(IPH_DADDR_OFF) {
+            Ok(v) => v,
+            Err(_) => return TC_ACT_OK,
+        };
+        // dst 也是 127/8：出站包被 redirect 回 lo 后的第二次经过，放行。
+        if is_v4_loopback(old_daddr_ret) {
+            return TC_ACT_OK;
+        }
+        return rewrite_udp_reply(&ctx, old_saddr);
     }
 
     // 4. 读出所有需要的值到标量（之后不再解引用包指针）
