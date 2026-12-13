@@ -23,10 +23,23 @@
 
 use std::io;
 
-/// `SYS_BPF` —— 所有架构统一是 321（x86_64 也是 321，不是 280）。
+/// `SYS_BPF` 的 syscall 号。
 ///
-/// 【280 是老的 `__NR_bpf`】某些旧内核头文件里写 280，实际 syscall 号是 321。
-/// 用错会得到 ENOSYS。
+/// 【arm64 是 280，不是 321】—— 这里踩过一次，实机报 `ENOSYS`（os error 38）：
+///
+/// ```text
+/// Error: failed to initialize eBPF mode: 挂载 connect4 失败：Function not implemented (os error 38)
+/// ```
+///
+/// 各架构的 `__NR_bpf` 不同：
+///   · arm64 / aarch64: 280
+///   · x86_64:          321
+///
+/// 本项目的目标平台只有 aarch64（Android），所以用 `cfg` 分开写，
+/// 不用「统一 321」这种一厢情愿的常量。
+#[cfg(target_arch = "aarch64")]
+pub const SYS_BPF: libc::c_long = 280;
+#[cfg(not(target_arch = "aarch64"))]
 pub const SYS_BPF: libc::c_long = 321;
 
 // BPF syscall 命令字
@@ -288,10 +301,14 @@ mod tests {
         assert_eq!(BPF_CGROUP_SOCK_OPS, 3);
     }
 
+    /// 回归：syscall 号必须按架构分开。写错就是 ENOSYS，而错误信息
+    /// 「Function not implemented」完全指不到 syscall 号。
     #[test]
     fn syscall_number() {
-        // 321 是通用值；280 是老内核头文件的误记
-        assert_eq!(SYS_BPF, 321);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(SYS_BPF, 280, "aarch64 的 __NR_bpf 是 280");
+        #[cfg(not(target_arch = "aarch64"))]
+        assert_eq!(SYS_BPF, 321, "x86_64 的 __NR_bpf 是 321");
     }
 
     #[test]
