@@ -469,7 +469,18 @@ impl UdpBridge {
         framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
         framed.extend_from_slice(query);
         // 单向流游标从 0 起：这条 TCP 只承载一次往返。
+        let plain_prefix = [framed[0], framed[1]];
         let _ = dns.cipher.crypt_in_place(&mut framed, 0);
+        // 诊断：明文长度前缀 vs 实际发上线的密文前缀。
+        // 服务端 `invalid DNS message length` 若等于这里 plain_prefix 解出的值，
+        // 就说明它没解密；若等于 wire_prefix 解出的值，说明客户端没加密。
+        warn!(
+            "dns tx len={} cipher_empty={} plain={:02x?} wire={:02x?}",
+            query.len(),
+            dns.cipher.is_empty(),
+            plain_prefix,
+            [framed[0], framed[1]],
+        );
         stream.write_all(&framed).await?;
         stream.flush().await?;
 
