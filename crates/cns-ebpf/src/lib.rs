@@ -286,7 +286,17 @@ impl EbpfManager {
                     // 【TC 失败不阻断启动】UDP 接管是可选能力，失败只降级为
                     // 「UDP 直连」—— TCP 代理照常工作。反过来把整个客户端
                     // 拖死才是真事故。
-                    warn!("TC 挂载失败，UDP 将直连（TCP 不受影响）：{e}");
+                    // 【逐行打】verifier 输出是多行文本，`{e}` 走 tracing 时
+                    // 只会写出首行，后面的断言结论全丢 —— 排查时会误判成
+                    // 「反汇编到第 N 条就断了」。这里显式按行切分，每行一条日志。
+                    let detail = format!("{e}");
+                    warn!(
+                        "TC 挂载失败，UDP 将直连（TCP 不受影响）：{}",
+                        detail.lines().next().unwrap_or("")
+                    );
+                    for line in detail.lines().skip(1) {
+                        warn!("  bpftrace| {line}");
+                    }
                 }
             }
         }

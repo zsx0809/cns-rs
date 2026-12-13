@@ -699,9 +699,18 @@ fn heartbeat_alive() -> bool {
 }
 
 /// 读 `u16`（网络序，原样返回）。
+///
+/// 【为什么用 `load_bytes` 而不是 `load::<u16>`】`load::<T>` 对非 8 字节
+/// 对齐的类型会走 `bpf_skb_load_bytes`，而 verifier 要求栈目标缓冲区
+/// **全部字节已初始化**（反汇编里 `fp-112=mmmm????` 的后 4 字节是 `?`，
+/// 正是被拒的那次调用）。读进一个已零初始化的定长数组可以避开这条要求。
 #[inline(always)]
 fn load_u16(ctx: &TcContext, off: usize) -> Option<u16> {
-    ctx.load::<u16>(off).ok()
+    // 返回**网络序原值**（内存里那两个字节按 u16 原样读），与旧的
+    // `ctx.load::<u16>` 语义一致，调用处的 `to_be` / `to_net16` 不用改。
+    let mut b = [0u8; 2];
+    ctx.load_bytes(off, &mut b).ok()?;
+    Some(u16::from_ne_bytes(b))
 }
 
 /// 解析这个包：返回 `(l3 起点, family, 协议号, L4 起点)`。
