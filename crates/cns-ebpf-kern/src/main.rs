@@ -605,46 +605,84 @@ const REDIRECT_FLAGS: u64 = 0;
 /// 把伪头部里的地址也算进去。
 const BPF_F_PSEUDO_HDR: u64 = 0x10;
 
-/// IPv4 头部字段偏移（从 skb data 起算，假设以太网 + 无 IP 选项 ihl=5）。
+/// 以太网头长度。
 ///
-/// 【clsact 的 data 起点**不含**以太网头】
-///
-/// 这是本模块最容易踩的一个坑，实测确认（`cns_udp_target_map` 恒为 0 条、
-/// `udp_seq_map` 计数器恒为 0 —— TC 从未改写任何包）：
-///
-/// `tc clsact egress` 拿到的 skb，`ctx.data()` 指向的是 **IP 头第一个字节**，
-/// 不是以太网头。这与 `XDP`（含 eth）和 `tc ingress`（含 eth）都不同。
-///
-/// 所以偏移必须是 `0 + IP 头内偏移`，写成 14 会让 `ctx.load(9)` 读到 IP 头
-/// 里的 `total_len` 高字节，永远不等于 17（UDP），程序一路 fail-open，
-/// 表面上「挂载成功」但一个包都不处理。
-///
-/// 若某天需要兼容带 eth 的场景，正确做法是读 `skb->protocol` 或用
-/// `bpf_skb_load_bytes` 配合动态偏移 —— 而不是把 14 写死。
-const ETH_HLEN: usize = 0;
+/// **不能当常量偏移用** —— `ctx.data()` 起点随钩子位置变化，见 [`udp_l3_off`]。
+const ETH_HDR_LEN: usize = 14;
 
-/// IP 头首字节（version + ihl）。
-const IPH_VIHL_OFF: usize = ETH_HLEN;
+// ---- IP 头内的相对偏移（相对 L3 起点，不含任何 L2 头）----
+//
+// 全部按 **ihl = 5**（无 IP 选项，20 字节头）计算。带选项的 IPv4 包很少见，
+// 一旦出现 UDP 头会整体后移；[`udp_v4_at`] 会因 `ihl != 5` 判否，整条路径
+// 放行 —— 宁可不管，绝不按错误偏移改写（那会破坏包内容，比不处理严重得多）。
 
-/// 以下偏移全部按 **ihl = 5**（无 IP 选项，20 字节头）计算。
-///
-/// 带选项的 IPv4 包（ihl > 5）很少见，但一旦出现，UDP 头会整体后移。
-/// 程序在入口处检查 `ihl == 5`，不等于就 fail-open 放行 —— 宁可不管，
-/// 绝不按错误偏移改写（那会破坏包内容，比不处理严重得多）。
-const IPH_PROTO_OFF: usize = ETH_HLEN + 9;
-const IPH_CHECK_OFF: usize = ETH_HLEN + 10;
-const IPH_SADDR_OFF: usize = ETH_HLEN + 12;
-const IPH_DADDR_OFF: usize = ETH_HLEN + 16;
-const UDP_OFF: usize = ETH_HLEN + 20;
-const UDP_SPORT_OFF: usize = UDP_OFF;
-const UDP_DPORT_OFF: usize = UDP_OFF + 2;
-const UDP_CHECK_OFF: usize = UDP_OFF + 6;
+/// IP 头首字节（version + ihl）
+const IPH_VIHL_IN: usize = 0;
+/// 协议号
+const IPH_PROTO_IN: usize = 9;
+/// 首部校验和
+const IPH_CHECK_IN: usize = 10;
+/// 源地址
+const IPH_SADDR_IN: usize = 12;
+/// 目的地址
+const IPH_DADDR_IN: usize = 16;
+/// UDP 源端口
+const UDP_SPORT_IN: usize = 20;
+/// UDP 目的端口
+const UDP_DPORT_IN: usize = 22;
+/// UDP 校验和
+const UDP_CHECK_IN: usize = 26;
 
 /// ihl 的标准值：20 字节 IP 头（无选项）。
 const IPH_IHL_STD: u8 = 5;
 
 /// `IPPROTO_UDP` = 17
 const IPPROTO_UDP: u8 = 17;
+
+/// 探测 L3（IPv4）头在 `skb->data` 里的起点。
+///
+/// # 为什么必须运行时探测，不能写死
+///
+/// `ctx.data()` 的起点**随钩子位置变化**，这是本模块最容易踩的坑，两种
+/// 硬编码都各自踩过一遍：
+///
+/// * 写死 14（以太网头）：`lo` 上出站被 `bpf_redirect` 回来的包没有真实
+///   以太网头，偏移整体后移 14 字节，`load(9)` 读到的是 IP 头里的别的字段，
+///   永远不等于 17（UDP），程序一路 fail-open ——「挂载成功」但零处理。
+/// * 写死 0：物理网卡 egress 上 `data` 指向以太网头，`load(9)` 读到的是
+///   IP 头内的 `total_len` 高字节，同样永远不等于 17。
+///
+/// 两种错误的表现完全一样：`tc_udp to_tunnel=0 unknown_slot=0`，UDP 静默
+/// 直连、DNS 照旧被投毒，而日志里没有任何错误。
+///
+/// 所以按「哪个起点真的解析出 IPv4 + ihl=5 + proto=17」来判别，两个场景
+/// 都覆盖。两个都不匹配 = 不是我们要处理的包，返回 `None` 让调用方放行。
+#[inline(always)]
+fn udp_l3_off(ctx: &TcContext) -> Option<usize> {
+    if udp_v4_at(ctx, 0) {
+        return Some(0);
+    }
+    if udp_v4_at(ctx, ETH_HDR_LEN) {
+        return Some(ETH_HDR_LEN);
+    }
+    None
+}
+
+/// 在 `off` 处是否是一个「IPv4 + 无选项头 + UDP」的包。
+///
+/// 三个条件都查：只看 version 会把 IPv4/TCP 误判，只看 proto 会把以太网头
+/// 里的随机字节误判。必须同时成立才算命中。
+#[inline(always)]
+fn udp_v4_at(ctx: &TcContext, off: usize) -> bool {
+    let vihl: u8 = match ctx.load(off + IPH_VIHL_IN) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if (vihl >> 4) != 4 || (vihl & 0x0f) != IPH_IHL_STD {
+        return false;
+    }
+    matches!(ctx.load::<u8>(off + IPH_PROTO_IN), Ok(p) if p == IPPROTO_UDP)
+}
 
 /// 心跳还活着吗。`false` = 守护已死，TC 必须 fail-open。
 #[inline(always)]
@@ -706,7 +744,7 @@ fn alloc_slot() -> u32 {
 /// # verifier 约束
 ///
 /// 同出站：先把要用的值全读进标量，之后只用标量调 helper。
-fn rewrite_udp_reply(ctx: &TcContext, old_saddr: u32) -> i32 {
+fn rewrite_udp_reply(ctx: &TcContext, l3: usize, old_saddr: u32) -> i32 {
     // 解 slot。`127.0.0.1` 这类真实回环流量解出的值低于下限，放行。
     let slot = match udp_addr_slot(old_saddr) {
         Some(s) if s >= UDP_SLOT_MIN => s,
@@ -731,11 +769,11 @@ fn rewrite_udp_reply(ctx: &TcContext, old_saddr: u32) -> i32 {
         return TC_ACT_OK;
     }
 
-    let old_sport: u16 = match ctx.load(UDP_SPORT_OFF) {
+    let old_sport: u16 = match ctx.load(l3 + UDP_SPORT_IN) {
         Ok(v) => v,
         Err(_) => return TC_ACT_OK,
     };
-    let udp_csum: u16 = match ctx.load(UDP_CHECK_OFF) {
+    let udp_csum: u16 = match ctx.load(l3 + UDP_CHECK_IN) {
         Ok(v) => v,
         Err(_) => return TC_ACT_OK,
     };
@@ -745,7 +783,7 @@ fn rewrite_udp_reply(ctx: &TcContext, old_saddr: u32) -> i32 {
 
     // L3 校验和：只改 saddr。
     if ctx
-        .l3_csum_replace(IPH_CHECK_OFF, old_saddr as u64, new_saddr as u64, 4)
+        .l3_csum_replace(l3 + IPH_CHECK_IN, old_saddr as u64, new_saddr as u64, 4)
         .is_err()
     {
         return TC_ACT_OK;
@@ -755,7 +793,7 @@ fn rewrite_udp_reply(ctx: &TcContext, old_saddr: u32) -> i32 {
     if udp_csum != 0 {
         if ctx
             .l4_csum_replace(
-                UDP_CHECK_OFF,
+                l3 + UDP_CHECK_IN,
                 old_saddr as u64,
                 new_saddr as u64,
                 4 | BPF_F_PSEUDO_HDR,
@@ -766,21 +804,21 @@ fn rewrite_udp_reply(ctx: &TcContext, old_saddr: u32) -> i32 {
         }
     }
 
-    if ctx.store(IPH_SADDR_OFF, &new_saddr, 0).is_err() {
+    if ctx.store(l3 + IPH_SADDR_IN, &new_saddr, 0).is_err() {
         return TC_ACT_OK;
     }
 
     // L4 校验和：改源端口（与出站改目的端口的顺序对称）。
     if udp_csum != 0 {
         if ctx
-            .l4_csum_replace(UDP_CHECK_OFF, old_sport as u64, new_sport as u64, 2)
+            .l4_csum_replace(l3 + UDP_CHECK_IN, old_sport as u64, new_sport as u64, 2)
             .is_err()
         {
             return TC_ACT_OK;
         }
     }
 
-    if ctx.store(UDP_SPORT_OFF, &new_sport, 0).is_err() {
+    if ctx.store(l3 + UDP_SPORT_IN, &new_sport, 0).is_err() {
         return TC_ACT_OK;
     }
 
@@ -815,28 +853,16 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    // 2. 版本与头长检查
+    // 2. 定位 IPv4 头起点 + 确认是 UDP
     //
-    // `ctx.data()` 指向 IP 头首字节（clsact egress 不含以太网头），
-    // 首字节高 4 位是 version、低 4 位是 ihl（头长，单位 32 位）。
-    let vihl: u8 = match ctx.load(IPH_VIHL_OFF) {
-        Ok(v) => v,
-        Err(_) => return TC_ACT_OK,
+    // 【必须运行时探测，不能写死偏移】`ctx.data()` 起点在物理网卡 egress
+    // 上含以太网头、在 lo 上不含，两种硬编码都各自踩过一遍，表现完全一样：
+    // `to_tunnel=0 unknown_slot=0`，UDP 静默直连、DNS 照旧被投毒，日志无错。
+    // 详见 [`udp_l3_off`]。
+    let l3 = match udp_l3_off(&ctx) {
+        Some(o) => o,
+        None => return TC_ACT_OK,
     };
-    // 只处理 IPv4 + 无选项头（ihl=5，20 字节）。
-    // 带选项的包放行 —— 我们的偏移是按 ihl=5 算的，硬套会破坏包内容。
-    if (vihl >> 4) != 4 || (vihl & 0x0f) != IPH_IHL_STD {
-        return TC_ACT_OK;
-    }
-
-    // 3. 只处理 UDP
-    let proto: u8 = match ctx.load(IPH_PROTO_OFF) {
-        Ok(v) => v,
-        Err(_) => return TC_ACT_OK,
-    };
-    if proto != IPPROTO_UDP {
-        return TC_ACT_OK;
-    }
 
     // 3b. 回包分支：源地址是 127/8 标记地址 → 还原成原始目标
     //
@@ -852,12 +878,12 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
     // 所以回包走同一条 TC 路径做对称改写：出站改 dst，回包改 src。
     // 判别天然对称 —— `dst` 在 127/8 = 已被改写过的出站包（放行），
     // `src` 在 127/8 且 `dst` 不在 = relay 发出的回包。
-    let old_saddr: u32 = match ctx.load(IPH_SADDR_OFF) {
+    let old_saddr: u32 = match ctx.load(l3 + IPH_SADDR_IN) {
         Ok(v) => v,
         Err(_) => return TC_ACT_OK,
     };
     if is_v4_loopback(old_saddr) {
-        let old_daddr_ret: u32 = match ctx.load(IPH_DADDR_OFF) {
+        let old_daddr_ret: u32 = match ctx.load(l3 + IPH_DADDR_IN) {
             Ok(v) => v,
             Err(_) => return TC_ACT_OK,
         };
@@ -865,19 +891,19 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         if is_v4_loopback(old_daddr_ret) {
             return TC_ACT_OK;
         }
-        return rewrite_udp_reply(&ctx, old_saddr);
+        return rewrite_udp_reply(&ctx, l3, old_saddr);
     }
 
     // 4. 读出所有需要的值到标量（之后不再解引用包指针）
-    let old_daddr: u32 = match ctx.load(IPH_DADDR_OFF) {
+    let old_daddr: u32 = match ctx.load(l3 + IPH_DADDR_IN) {
         Ok(v) => v,
         Err(_) => return TC_ACT_OK,
     };
-    let old_dport: u16 = match ctx.load(UDP_DPORT_OFF) {
+    let old_dport: u16 = match ctx.load(l3 + UDP_DPORT_IN) {
         Ok(v) => v,
         Err(_) => return TC_ACT_OK,
     };
-    let udp_csum: u16 = match ctx.load(UDP_CHECK_OFF) {
+    let udp_csum: u16 = match ctx.load(l3 + UDP_CHECK_IN) {
         Ok(v) => v,
         Err(_) => return TC_ACT_OK,
     };
@@ -924,12 +950,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
 
     // L3 校验和：只改 daddr
     if ctx
-        .l3_csum_replace(
-            IPH_CHECK_OFF,
-            old_daddr as u64,
-            new_daddr as u64,
-            4,
-        )
+        .l3_csum_replace(l3 + IPH_CHECK_IN, old_daddr as u64, new_daddr as u64, 4)
         .is_err()
     {
         return TC_ACT_OK;
@@ -939,7 +960,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
     if udp_csum != 0 {
         if ctx
             .l4_csum_replace(
-                UDP_CHECK_OFF,
+                l3 + UDP_CHECK_IN,
                 old_daddr as u64,
                 new_daddr as u64,
                 4 | BPF_F_PSEUDO_HDR,
@@ -951,14 +972,14 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
     }
 
     // 写入新地址
-    if ctx.store(IPH_DADDR_OFF, &new_daddr, 0).is_err() {
+    if ctx.store(l3 + IPH_DADDR_IN, &new_daddr, 0).is_err() {
         return TC_ACT_OK;
     }
 
     // L4 校验和：改端口
     if udp_csum != 0 {
         if ctx
-            .l4_csum_replace(UDP_CHECK_OFF, old_dport as u64, new_dport as u64, 2)
+            .l4_csum_replace(l3 + UDP_CHECK_IN, old_dport as u64, new_dport as u64, 2)
             .is_err()
         {
             return TC_ACT_OK;
@@ -966,7 +987,7 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
     }
 
     // 写入新端口
-    if ctx.store(UDP_DPORT_OFF, &new_dport, 0).is_err() {
+    if ctx.store(l3 + UDP_DPORT_IN, &new_dport, 0).is_err() {
         return TC_ACT_OK;
     }
 
