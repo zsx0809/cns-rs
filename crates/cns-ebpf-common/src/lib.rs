@@ -591,6 +591,12 @@ unsafe impl aya::Pod for OrigDst {}
 unsafe impl aya::Pod for ClientTuple {}
 #[cfg(feature = "host")]
 unsafe impl aya::Pod for AllowIpKey {}
+#[cfg(feature = "host")]
+unsafe impl aya::Pod for TokenKey {}
+#[cfg(feature = "host")]
+unsafe impl aya::Pod for TokenRevKey {}
+#[cfg(feature = "host")]
+unsafe impl aya::Pod for TokenValue {}
 
 // ============================================================================
 //  编译期断言
