@@ -340,7 +340,8 @@ async fn main() -> anyhow::Result<()> {
         } else {
             Some(DnsCfg {
                 upstream: config.dns_upstream.trim().to_string(),
-                config: (**config).clone(),
+                // `config` 在此处已是 `Arc<ClientConfig>`，解一次即可。
+                config: (*config).clone(),
                 cipher: Arc::clone(&cipher),
             })
         };
