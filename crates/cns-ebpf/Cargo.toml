@@ -15,7 +15,6 @@ cns-ebpf-common = { workspace = true, features = ["host"] }
 aya = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true }
 thiserror = { workspace = true }
 
 [build-dependencies]

@@ -374,14 +374,14 @@ impl EbpfManager {
                 IpAddr::V4(v4) => {
                     // 原生 v4 形态
                     let key = AllowIpKey::new_v4(u32::from_ne_bytes(v4.octets()), port_net);
-                    map.insert(key, one, 0)
+                    map.insert(&key, &one, 0)
                         .map_err(|e| EbpfError::Load(format!("写 allow_ip v4：{e}")))?;
 
                     // v4-mapped v6 形态（AF_INET6 socket 连 v4 目标走 connect6）
                     let mapped = Ipv6Addr::from(v4.to_ipv6_mapped());
                     let words = Self::v6_words(mapped);
                     let key = AllowIpKey::new_v6(words, port_net);
-                    map.insert(key, one, 0)
+                    map.insert(&key, &one, 0)
                         .map_err(|e| EbpfError::Load(format!("写 allow_ip mapped：{e}")))?;
                 }
                 IpAddr::V6(v6) => {
@@ -391,7 +391,7 @@ impl EbpfManager {
                         continue;
                     }
                     let key = AllowIpKey::new_v6(Self::v6_words(*v6), port_net);
-                    map.insert(key, one, 0)
+                    map.insert(&key, &one, 0)
                         .map_err(|e| EbpfError::Load(format!("写 allow_ip v6：{e}")))?;
                 }
             }
