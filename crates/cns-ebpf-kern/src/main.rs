@@ -41,7 +41,7 @@ use aya_ebpf::{
     bindings::bpf_sock_addr,
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_get_prandom_u32,
-        bpf_get_socket_cookie, bpf_ktime_get_ns,
+        bpf_get_socket_cookie,
     },
     macros::{cgroup_sock_addr, map, sock_ops},
     maps::{Array, LruHashMap},
@@ -295,7 +295,7 @@ fn should_pass_sock_addr(dst_port_net: u16) -> bool {
     if let Some(t) = cfg(CFG_PROXY_TGID) {
         if t != 0 {
             // SAFETY: helper 无副作用。
-            let cur = (unsafe { bpf_get_current_pid_tgid() } >> 32) as u32;
+            let cur = (bpf_get_current_pid_tgid() >> 32) as u32;
             if cur == t {
                 return true;
             }
@@ -306,7 +306,7 @@ fn should_pass_sock_addr(dst_port_net: u16) -> bool {
     if let Some(g) = cfg(CFG_PROXY_GID) {
         if g != 0 {
             // SAFETY: helper 无副作用。
-            let cur = (unsafe { bpf_get_current_uid_gid() } >> 32) as u32;
+            let cur = (bpf_get_current_uid_gid() >> 32) as u32;
             if cur == g {
                 return true;
             }
@@ -679,7 +679,7 @@ fn udp_should_bypass(sa: *mut bpf_sock_addr) -> bool {
 #[inline(always)]
 fn current_uid() -> u32 {
     // SAFETY: helper 无副作用。
-    unsafe { bpf_get_current_uid_gid() as u32 }
+    bpf_get_current_uid_gid() as u32
 }
 
 /// 这个 UDP 目标该放行吗（回环 / 链路本地 / 服务端白名单 / 自身端口）。
@@ -736,7 +736,7 @@ fn is_token_addr_v6_u32(w: [u32; 4]) -> bool {
 #[inline(always)]
 fn random_token_v4() -> u32 {
     // SAFETY: helper 无副作用。
-    let r = unsafe { bpf_get_prandom_u32() };
+    let r = bpf_get_prandom_u32();
     token_addr_v4(r)
 }
 
@@ -744,9 +744,9 @@ fn random_token_v4() -> u32 {
 #[inline(always)]
 fn random_token_v6() -> [u32; 4] {
     // SAFETY: helper 无副作用。
-    let h1 = unsafe { bpf_get_prandom_u32() };
+    let h1 = bpf_get_prandom_u32();
     // SAFETY: 同上。
-    let h2 = unsafe { bpf_get_prandom_u32() };
+    let h2 = bpf_get_prandom_u32();
     let bytes = token_addr_v6(h1, h2);
     [
         u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
@@ -783,7 +783,7 @@ fn udp_connect4(sa: *mut bpf_sock_addr, dst_ip4: u32, dst_port_net: u16) -> Opti
     }
 
     // SAFETY: `user_ip4` / `user_port` 对 connect4 可写。
-    let cookie = unsafe { bpf_get_socket_cookie(sa as *mut core::ffi::c_void) };
+    let cookie = bpf_get_socket_cookie(sa as *mut core::ffi::c_void);
     let token_port_net = to_net16(bridge_port);
 
     // 先看 peer 缓存里有没有现成的 token（同一 socket 重连同一目标时复用）。
@@ -812,7 +812,7 @@ fn udp_connect4(sa: *mut bpf_sock_addr, dst_ip4: u32, dst_port_net: u16) -> Opti
         current_uid(),
     );
     // SAFETY: helper 只写 map。
-    if unsafe { TOKEN.insert(&key, &val, 0) }.is_err() {
+    if TOKEN.insert(&key, &val, 0).is_err() {
         // 写不进表就不要改写 —— 否则包会送到 relay 但查不到目标，等于静默丢包。
         return Some(1);
     }
@@ -827,7 +827,7 @@ fn udp_connect4(sa: *mut bpf_sock_addr, dst_ip4: u32, dst_port_net: u16) -> Opti
         reserved: [0; 2],
         token_addr: key.token_addr,
     };
-    let _ = unsafe { UDP_PEER.insert(&pk, &pv, 0) };
+    let _ = UDP_PEER.insert(&pk, &pv, 0);
 
     // 改写目标为 token:BRIDGE_PORT。
     //
@@ -867,7 +867,7 @@ fn udp_connect6(sa: *mut bpf_sock_addr, w: [u32; 4], dst_port_net: u16) -> Optio
     }
 
     // SAFETY: helper 只读上下文。
-    let cookie = unsafe { bpf_get_socket_cookie(sa as *mut core::ffi::c_void) };
+    let cookie = bpf_get_socket_cookie(sa as *mut core::ffi::c_void);
     let token_port_net = to_net16(bridge_port);
 
     let pk = UdpPeerKey::new(cookie, AF_INET6);
@@ -894,7 +894,7 @@ fn udp_connect6(sa: *mut bpf_sock_addr, w: [u32; 4], dst_port_net: u16) -> Optio
         client_addr: [0u8; 16],
     };
     let val = OrigDstUdp::new(AF_INET6, dst_port_net, token_v6_bytes(w), ORIGINAL_DST_FLAG_CONNECTED_UDP, current_uid());
-    if unsafe { TOKEN.insert(&key, &val, 0) }.is_err() {
+    if TOKEN.insert(&key, &val, 0).is_err() {
         return Some(1);
     }
 
@@ -907,7 +907,7 @@ fn udp_connect6(sa: *mut bpf_sock_addr, w: [u32; 4], dst_port_net: u16) -> Optio
         reserved: [0; 2],
         token_addr: token_bytes,
     };
-    let _ = unsafe { UDP_PEER.insert(&pk, &pv, 0) };
+    let _ = UDP_PEER.insert(&pk, &pv, 0);
     let _ = reused;
 
     // SAFETY: `user_ip6` / `user_port` 对 connect6 可写。
@@ -1001,8 +1001,8 @@ macro_rules! udp_sendmsg_prog {
     };
 }
 
-udp_sendmsg_prog!(cns_udp4_sendmsg, udp4_sendmsg, AF_INET);
-udp_sendmsg_prog!(cns_udp6_sendmsg, udp6_sendmsg, AF_INET6);
+udp_sendmsg_prog!(cns_udp4_sendmsg, sendmsg4, AF_INET);
+udp_sendmsg_prog!(cns_udp6_sendmsg, sendmsg6, AF_INET6);
 
 /// 回包兜底：`user_ip` 落在 token 前缀内就还原成原始目标。
 ///
@@ -1091,8 +1091,8 @@ fn peer_token_v6_raw(a: &[u8; 16]) -> [u32; 4] {
     ]
 }
 
-udp_recvmsg_prog!(cns_udp4_recvmsg, udp4_recvmsg, true);
-udp_recvmsg_prog!(cns_udp6_recvmsg, udp6_recvmsg, false);
+udp_recvmsg_prog!(cns_udp4_recvmsg, recvmsg4, true);
+udp_recvmsg_prog!(cns_udp6_recvmsg, recvmsg6, false);
 
 /// `getpeername`：connected UDP socket 的 peer 还原成原始目标。
 macro_rules! getpeername_prog {
