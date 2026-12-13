@@ -702,96 +702,143 @@ fn heartbeat_alive() -> bool {
 //  包内读取
 // ============================================================================
 //
-// 【只能用 `ctx.load::<T>()`，**不能**显式调 `ctx.load_bytes`】
+// # 三条弯路，都踩过
 //
-// 实测两次踩反：
+// 1. `ctx.load::<T>()`：aya 内部是 `MaybeUninit::<T>::uninit()` +
+//    `bpf_skb_load_bytes` + `assume_init()`。`assume_init` 向 LLVM 断言
+//    「内存已完全初始化」，与 helper 可能返回非 0 的事实冲突，内联后
+//    LLVM 生成 `if r0 != 0 goto pc-1`（自跳转）→ verifier 判无限循环。
 //
-// * 用 `ctx.load_bytes(off, &mut [u8; 1])` 时，verifier 报
-//   `invalid zero-sized read` —— aya 的 `load_bytes` 会把长度限制成
-//   `min(buf.len(), skb->len - off)`，当 `skb->len == off` 时长度变成 0，
-//   而 `bpf_skb_load_bytes` 拒绝零长度读。反汇编里能看到
-//   `r4 = (ctx->len != 0) ? 1 : 0` 这个条件化长度，外加 `if r4 == 0` 分支。
+// 2. `ctx.load_bytes(off, &mut buf)`：aya 把 length 限制成
+//    `min(buf.len(), skb->len - off)`，当 `skb->len == off` 时是 0，
+//    helper 拒绝零长度读（`invalid zero-sized read`）。
 //
-// * 用 `ctx.load::<T>()` 时长度恒为编译期常量（`size_of::<T>()`），
-//   没有零长度问题；代价是偏移必须是 `T` 的对齐倍数，否则 LLVM 会拆成
-//   逐字节写，那又会被 verifier 拒（`(73) *(u8 *)(r1 +N) = r2` 序列表）。
+// 3. 自己调 helper：`SkBuff` 的 `skb` 字段私有、`as_raw_ptr` 是
+//    `pub(crate)`，从外部 crate 够不到。
 //
-// 所以：**只用对齐的 1/2/4 字节类型读，16 字节地址拆成 4 次 `u32` 读**。
+// # 最终写法
+//
+// 只用 `ctx.load::<u8>()` —— 单字节，`size_of` 恒为 1：
+//   · 没有对齐问题，LLVM 不会拆成逐字节写；
+//   · 长度是常量 1，不会出现零长度；
+//   · 多字节值由多次 `u8` 读手工拼接，编译期全展开。
+//
+// 代价是指令数变多（16 字节地址 = 16 次调用），但 ingress 实测才 1010 条，
+// 距离 verifier 上限很远。
 
 /// 读 1 字节。
 #[inline(always)]
 fn load_u8(ctx: &TcContext, off: usize) -> Option<u8> {
-    ctx.load::<u8>(off).ok()
+    match ctx.load::<u8>(off) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
 }
 
 /// 读 2 字节（原样内存序）。
 #[inline(always)]
 fn load_u16(ctx: &TcContext, off: usize) -> Option<u16> {
-    ctx.load::<u16>(off).ok()
+    let a = match load_u8(ctx, off) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b = match load_u8(ctx, off + 1) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some(u16::from_ne_bytes([a, b]))
 }
 
 /// 读 4 字节（原样内存序）。
-///
-/// 【偏移必须按 2 字节对齐读，不能直接 `load::<u32>`】
-///
-/// `bpf_skb_load_bytes` / `ctx.load::<T>` 都要求访问不跨越 `skb->data_end`，
-/// 而对齐要求更严：当 `off` 不是 4 的倍数时（例如 v6 地址在 `l3=14` 处，
-/// 14+8=22），LLVM 会把一次 `u32` 读拆成 4 次单字节读，那正是 verifier
-/// 拒绝的 `(73) *(u8 *)(r1 +N) = r2` 序列。
-///
-/// 所以拆成两次 `u16` 读再拼 —— `off` 在这种场景下总是偶数（l3 ∈ {0,14}，
-/// 加偶数偏移仍是偶数），`u16` 天然对齐。
 #[inline(always)]
 fn load_u32(ctx: &TcContext, off: usize) -> Option<u32> {
-    // 【不用 `?`】`?` 在 `#[inline(always)]` 的多层嵌套里会让 LLVM 生成
-    // `if r0 != 0 goto pc-1`（跳回自身）—— verifier 直接判死循环拒绝。
-    // 显式 match 让每个失败分支都跳到最后统一返回，控制流图线性。
-    let lo = match load_u16(ctx, off) {
+    let a = match load_u8(ctx, off) {
         Some(v) => v,
         None => return None,
     };
-    let hi = match load_u16(ctx, off + 2) {
+    let b = match load_u8(ctx, off + 1) {
         Some(v) => v,
         None => return None,
     };
-    // 两者都是「按内存原样」读出的 u16。小端机上低地址是低位，直接拼接。
-    Some(((hi as u32) << 16) | lo as u32)
+    let c = match load_u8(ctx, off + 2) {
+        Some(v) => v,
+        None => return None,
+    };
+    let d = match load_u8(ctx, off + 3) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some(u32::from_ne_bytes([a, b, c, d]))
 }
 
-/// 读 16 字节地址，拆成 4 次对齐的 `u32` 读。
-///
-/// 不用 `load::<[u8; 16]>()`：aya 对非 1/2/4/8 字节类型会退化成
-/// `bpf_skb_load_bytes`，又回到零长度那个坑。
+/// 读 16 字节地址。全部字面量展开（动态下标与 `?` 都会被 verifier 拒）。
 #[inline(always)]
 fn load_addr16(ctx: &TcContext, off: usize) -> Option<[u8; 16]> {
-    let w0 = match load_u32(ctx, off) {
+    let b0 = match load_u8(ctx, off + 0) {
         Some(v) => v,
         None => return None,
     };
-    let w1 = match load_u32(ctx, off + 4) {
+    let b1 = match load_u8(ctx, off + 1) {
         Some(v) => v,
         None => return None,
     };
-    let w2 = match load_u32(ctx, off + 8) {
+    let b2 = match load_u8(ctx, off + 2) {
         Some(v) => v,
         None => return None,
     };
-    let w3 = match load_u32(ctx, off + 12) {
+    let b3 = match load_u8(ctx, off + 3) {
         Some(v) => v,
         None => return None,
     };
-    // 按 ne 语义摊回字节（与 transmute 等价，但下标全是字面量，
-    // verifier 不用推导数组边界）。
-    let b0 = w0.to_ne_bytes();
-    let b1 = w1.to_ne_bytes();
-    let b2 = w2.to_ne_bytes();
-    let b3 = w3.to_ne_bytes();
-    Some([
-        b0[0], b0[1], b0[2], b0[3],
-        b1[0], b1[1], b1[2], b1[3],
-        b2[0], b2[1], b2[2], b2[3],
-        b3[0], b3[1], b3[2], b3[3],
-    ])
+    let b4 = match load_u8(ctx, off + 4) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b5 = match load_u8(ctx, off + 5) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b6 = match load_u8(ctx, off + 6) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b7 = match load_u8(ctx, off + 7) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b8 = match load_u8(ctx, off + 8) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b9 = match load_u8(ctx, off + 9) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b10 = match load_u8(ctx, off + 10) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b11 = match load_u8(ctx, off + 11) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b12 = match load_u8(ctx, off + 12) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b13 = match load_u8(ctx, off + 13) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b14 = match load_u8(ctx, off + 14) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b15 = match load_u8(ctx, off + 15) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some([b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15])
 }
 
 /// 解析这个包：返回 `(l3 起点, family, 协议号, L4 起点)`。
@@ -838,11 +885,17 @@ fn parse_packet(ctx: &TcContext) -> Option<(usize, u8, u8, usize)> {
 fn parse_l3(ctx: &TcContext, l3: usize, family: u8) -> Option<(usize, u8, u8, usize)> {
     match family {
         AF_INET => {
-            let vihl: u8 = load_u8(ctx, l3)?;
+            let vihl: u8 = match load_u8(ctx, l3) {
+                Some(v) => v,
+                None => return None,
+            };
             if (vihl >> 4) != 4 || (vihl & 0x0f) != IPV4_IHL_STD {
                 return None;
             }
-            let proto: u8 = load_u8(ctx, l3 + IPV4_PROTO_IN)?;
+            let proto: u8 = match load_u8(ctx, l3 + IPV4_PROTO_IN) {
+                Some(v) => v,
+                None => return None,
+            };
             if proto != IPPROTO_UDP {
                 return None;
             }
@@ -851,11 +904,17 @@ fn parse_l3(ctx: &TcContext, l3: usize, family: u8) -> Option<(usize, u8, u8, us
         }
         _ => {
             // IPv6：高 4 位是 version。
-            let vtf: u32 = load_u32(ctx, l3)?;
+            let vtf: u32 = match load_u32(ctx, l3) {
+                Some(v) => v,
+                None => return None,
+            };
             if (u32::from_be(vtf) >> 28) != 6 {
                 return None;
             }
-            let proto: u8 = load_u8(ctx, l3 + IPV6_NEXTHDR_IN)?;
+            let proto: u8 = match load_u8(ctx, l3 + IPV6_NEXTHDR_IN) {
+                Some(v) => v,
+                None => return None,
+            };
             if proto != IPPROTO_UDP {
                 return None;
             }
@@ -873,8 +932,14 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
     let mut dst = [0u8; 16];
     match family {
         AF_INET => {
-            let s: u32 = load_u32(ctx, l3 + IPV4_SADDR_IN)?;
-            let d: u32 = load_u32(ctx, l3 + IPV4_DADDR_IN)?;
+            let s: u32 = match load_u32(ctx, l3 + IPV4_SADDR_IN) {
+                Some(v) => v,
+                None => return None,
+            };
+            let d: u32 = match load_u32(ctx, l3 + IPV4_DADDR_IN) {
+                Some(v) => v,
+                None => return None,
+            };
             // 【不要用 `src[..4].copy_from_slice(...)`】那会被 LLVM 展开成
             // 逐字节写，而 verifier 无法证明栈数组下标有界，直接拒绝加载。
             // 用 `transmute` 让编译器生成单条 16 字节定长赋值。
@@ -884,8 +949,14 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
             dst = unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>([d, 0, 0, 0]) };
         }
         _ => {
-            src = load_addr16(ctx, l3 + IPV6_SADDR_IN)?;
-            dst = load_addr16(ctx, l3 + IPV6_DADDR_IN)?;
+            src = match load_addr16(ctx, l3 + IPV6_SADDR_IN) {
+                Some(v) => v,
+                None => return None,
+            };
+            dst = match load_addr16(ctx, l3 + IPV6_DADDR_IN) {
+                Some(v) => v,
+                None => return None,
+            };
         }
     }
     Some((src, dst))
