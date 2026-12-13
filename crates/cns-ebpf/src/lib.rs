@@ -280,7 +280,7 @@ impl EbpfManager {
             match Self::attach_tc(&mut bpf) {
                 Ok(()) => {
                     tc_attached = true;
-                    info!("TC egress 已挂到 lo，UDP 接管生效");
+                    info!("TC egress 已挂到全部网卡，UDP 接管生效");
                 }
                 Err(e) => {
                     // 【TC 失败不阻断启动】UDP 接管是可选能力，失败只降级为
@@ -505,22 +505,22 @@ impl EbpfManager {
     /// 两个钩子都挂到**所有**网卡（含 `lo`），谁先看到就谁处理，判据互斥
     /// 不会重复改写。
     fn attach_tc_all_ifaces(bpf: &mut Ebpf) -> Result<(), EbpfError> {
-        // 先 load 两个程序。
-        for name in [PROG_TC_INGRESS, PROG_TC_EGRESS] {
-            let prog = bpf
-                .program_mut(name)
-                .ok_or_else(|| EbpfError::Elf(name.to_string()))?;
-            let prog: &mut SchedClassifier = match prog {
-                aya::programs::Program::SchedClassifier(p) => p,
-                _ => {
-                    return Err(EbpfError::Load(format!("{name} 类型不符：期望 sched_cls")))
-                }
-            };
-            // `Ebpf::load()` 只是解析，程序还没进内核。不 load 直接 attach
-            // 会得到 `the program is not loaded`。
-            prog.load()
-                .map_err(|e| EbpfError::Load(format!("{name} load: {e}")))?;
-        }
+        // 只有一个程序，挂在 egress。
+        let prog = bpf
+            .program_mut(PROG_TC_EGRESS)
+            .ok_or_else(|| EbpfError::Elf(PROG_TC_EGRESS.to_string()))?;
+        let prog: &mut SchedClassifier = match prog {
+            aya::programs::Program::SchedClassifier(p) => p,
+            _ => {
+                return Err(EbpfError::Load(format!(
+                    "{PROG_TC_EGRESS} 类型不符：期望 sched_cls"
+                )))
+            }
+        };
+        // `Ebpf::load()` 只是解析，程序还没进内核。不 load 直接 attach
+        // 会得到 `the program is not loaded`。
+        prog.load()
+            .map_err(|e| EbpfError::Load(format!("{PROG_TC_EGRESS} load: {e}")))?;
 
         let ifaces = Self::list_ifaces();
         if ifaces.is_empty() {
@@ -528,7 +528,6 @@ impl EbpfManager {
         }
 
         let mut ok = 0usize;
-        let mut ingress_ok = 0usize;
         for iface in &ifaces {
             // aya 的 `NetworkInterface` 要 `&CStr`，不是 `&str`。
             let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
@@ -547,17 +546,6 @@ impl EbpfManager {
                 }
             }
 
-            // ingress
-            if let Some(aya::programs::Program::SchedClassifier(prog)) =
-                bpf.program_mut(PROG_TC_INGRESS)
-            {
-                match prog.attach(cname.as_c_str(), TcAttachType::Ingress) {
-                    Ok(_) => ingress_ok += 1,
-                    Err(e) => warn!("{iface}: TC ingress attach 失败：{e}"),
-                }
-            }
-
-            // egress
             if let Some(aya::programs::Program::SchedClassifier(prog)) =
                 bpf.program_mut(PROG_TC_EGRESS)
             {
@@ -568,19 +556,14 @@ impl EbpfManager {
             }
         }
 
-        if ok == 0 || ingress_ok == 0 {
+        if ok == 0 {
             return Err(EbpfError::Tc(format!(
-                "TC 挂载失败（ingress {ingress_ok}/{}，egress {ok}/{}）",
-                ifaces.len(),
+                "TC 挂载失败（egress 0/{}）",
                 ifaces.len()
             )));
         }
 
-        info!(
-            "TC 已挂载：ingress {ingress_ok}/{}，egress {ok}/{}",
-            ifaces.len(),
-            ifaces.len()
-        );
+        info!("TC 已挂载：egress {ok}/{}", ifaces.len());
         Ok(())
     }
 
@@ -827,6 +810,8 @@ impl EbpfManager {
             let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
                 continue;
             };
+            // 【ingress 也摘】现在只挂 egress，但旧版本在同一台机器上挂过
+            // ingress —— TC 过滤器不随进程退出解绑，不摘就会永久留在内核里。
             for (t, p) in [
                 (TcAttachType::Egress, PROG_TC_EGRESS),
                 (TcAttachType::Ingress, PROG_TC_INGRESS),
@@ -865,9 +850,10 @@ impl Drop for EbpfManager {
                     continue;
                 };
                 // 按程序名摘除，失败不阻断（接口可能已经消失）。
-                // 【两个方向都要摘】只摘 egress 会把 ingress 留在内核里，
-                // 下一次启动挂第二份，旧那份指向已释放的 map —— 查表恒 miss，
-                // 表现为「UDP 全部静默丢弃」。
+                // 【两个方向都要摘】当前只挂 egress，但旧版本挂过 ingress；
+                // TC 过滤器不随进程退出解绑，留在内核里的话下一次启动会挂
+                // 第二份，旧那份指向已释放的 map —— 查表恒 miss，表现为
+                // 「UDP 全部静默丢弃」。
                 for (t, p) in [
                     (TcAttachType::Egress, PROG_TC_EGRESS),
                     (TcAttachType::Ingress, PROG_TC_INGRESS),

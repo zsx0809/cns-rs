@@ -5,13 +5,30 @@
 //! 只做一件事：**把出站目标改写到本地监听端口，并把原始目标带出去**。
 //! 不做协议识别、不做 HTTP 嗅探、不做流量统计。
 //!
-//! # 四个钩子
+//! # 三个钩子
 //!
 //! ```text
 //! connect4 / connect6   TCP：记 cookie → 改写为 127.0.0.1:TCP_PORT
 //! sockops               TCP：握手完成时 cookie → (回环, 本地端口) 供 accept 反查
-//! tc (clsact egress)    UDP：分配 slot → 记 map → 改写为 127.a.b.c:UDP_PORT
+//! tc (clsact egress)    UDP：正向改 dst → token，回程还原 src
 //! ```
+//!
+//! # 【UDP 只有 egress 一个 TC 钩子，两个方向都在里面】
+//!
+//! 早期版本把「App → 外网」的重写挂在 **ingress** 上，实测 relay 一个包都
+//! 收不到（`stats tc_udp to_tunnel=0`），DNS 全灭 —— 因为**本机进程发出的
+//! 包只经过 qdisc egress，永远不回到 ingress**。ingress 收的是「从对端进来」
+//! 的包，本机 socket 发出的流量不经过它。
+//!
+//! 判据互斥，先判回程再判正向：
+//!
+//! | 方向 | 判据 |
+//! |---|---|
+//! | 回程 relay → App | `src` 在 token 前缀内 且 `src_port == RELAY_PORT` |
+//! | 正向 App → 外网 | `dst` 不在 token 前缀内 且 `dst_port != RELAY_PORT` |
+//!
+//! 先判回程是必须的：回程包的 `dst` 是 App 地址，若先按正向算，会把回程包
+//! 当成新流量再改写一次，回包永远到不了 App。
 //!
 //! # 为什么 UDP 必须走 TC，而不是 cgroup/sendmsg
 //!
@@ -957,21 +974,13 @@ fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 
     Some((src, dst))
 }
 
-/// 【`#[inline(always)]` 是必须的，不是优化】
+/// **正向**：App 发出的 UDP → 改写目的地址为 token。
 ///
-/// 内核 BPF 的 `BPF-to-BPF` 调用**最多传 5 个参数**。第 6 个起 LLVM 会写到
-/// `r11 - 8` 开始的 outgoing 参数区，而 `r11` 在 eBPF 里是只读帧指针，
-/// verifier 直接报 `R11 is invalid`。实测出现在 `call pc+256` 之后，
-/// `stack depth 368` 只是伴随现象，不是根因。
-///
-/// 这些函数收的地址/端口都是「已经在寄存器里的标量」，内联后没有任何
-/// 真实调用，问题从根上消失。
-///
-/// **ingress**：App 发出的 UDP → 改写目的地址为 token。
+/// 只在 egress 钩子里调用 —— 本机出站流量不经过 ingress。
 ///
 /// 判据：`dst` 不在 token 前缀内（是真实目标），且端口不是中继端口。
 #[inline(always)]
-fn handle_ingress(ctx: &TcContext) -> i32 {
+fn handle_forward(ctx: &TcContext) -> i32 {
     let Some((l3, family, _proto, l4)) = parse_packet(ctx) else {
         return TC_ACT_OK;
     };
@@ -1143,51 +1152,72 @@ fn build_token(key: &TokenKey, family: u8) -> [u8; 16] {
     }
 }
 
-/// **egress**：中继回程 → 把 token 源地址还原成原始目标。
+/// **回程**：中继 → App，把 token 源地址还原成原始目标。
 ///
 /// 判据：`src` 在 token 前缀内，且 `src_port == 中继端口`。
+///
+/// # 返回值
+///
+/// * `Some(ret)` —— **确认**这是回程包（判据全中），`ret` 是最终 TC 动作。
+///   调用方必须直接返回，不能再拿它去试正向改写。
+/// * `None` —— 不是回程包。调用方继续走正向判据。
+///
+/// 用 `Option` 而不是「返回 TC_ACT_OK 表示没处理」，是因为「判据命中但
+/// 查表失败」也必须算已处理 —— 否则那个包会被当成新流量再改写一次，
+/// 症状是回程包永远到不了 App。
 #[inline(always)]
-fn handle_egress(ctx: &TcContext) -> i32 {
-    let Some((l3, family, _proto, l4)) = parse_packet(ctx) else {
-        return TC_ACT_OK;
+fn handle_egress(ctx: &TcContext) -> Option<i32> {
+    let (l3, family, _proto, l4) = match parse_packet(ctx) {
+        Some(v) => v,
+        None => return None,
     };
-    let Some((token_addr, client_addr)) = read_addrs(ctx, l3, family) else {
-        return TC_ACT_OK;
+    // 只需要源地址（token），目的地址（App 地址）不参与判据。
+    let (token_addr, _) = match read_addrs(ctx, l3, family) {
+        Some(v) => v,
+        None => return None,
     };
-    let Some(src_port) = load_u16(ctx, l4 + UDP_SPORT_IN) else {
-        return TC_ACT_OK;
+    let src_port = match load_u16(ctx, l4 + UDP_SPORT_IN) {
+        Some(v) => v,
+        None => return None,
     };
     let relay_port = match cfg_u16(CFG_UDP_PORT) {
         Some(p) => p,
-        None => return TC_ACT_OK,
+        None => return None,
     };
     // 源端口必须正好是中继端口，否则可能是别的进程在用同一前缀段。
     if src_port != to_net16(relay_port) {
-        return TC_ACT_OK;
+        return None;
     }
 
     // 源地址必须在 token 前缀内。
     let key = if family == AF_INET {
         let t = u32::from_ne_bytes([token_addr[0], token_addr[1], token_addr[2], token_addr[3]]);
         if !is_token_addr_v4(t) {
-            return TC_ACT_OK;
+            return None;
         }
         TokenRevKey::new_v4(t)
     } else {
         if !is_token_addr_v6(&token_addr) {
-            return TC_ACT_OK;
+            return None;
         }
         TokenRevKey::new_v6(token_addr)
     };
 
-    let Some(original) = (unsafe { TOKEN_REV.get(&key) }).copied() else {
-        return TC_ACT_OK;
+    // 【查不到也算「已处理」】src 已经在 token 前缀内且源端口正好是中继
+    // 端口 —— 这个包只可能来自 relay。查不到条目通常是会话已过期被 LRU
+    // 淘汰，此时放行（`TC_ACT_OK`）比拿它当新流量改写更安全：后者会给
+    // 一个已经结束的会话重新算 token，进而把包送去 relay，形成幽灵流量。
+    let original = match unsafe { TOKEN_REV.get(&key) } {
+        Some(v) => *v,
+        None => return Some(TC_ACT_OK),
     };
     if original.original_port == 0 {
-        return TC_ACT_OK;
+        return Some(TC_ACT_OK);
     }
 
-    rewrite_src(
+    // 走到这里说明确实是「中继 → App」的回程包，无论改写成功与否都算
+    // 已处理，不再降级去走正向判据。
+    Some(rewrite_src(
         ctx,
         l3,
         l4,
@@ -1196,7 +1226,7 @@ fn handle_egress(ctx: &TcContext) -> i32 {
         &original.original_addr,
         src_port,
         original.original_port,
-    )
+    ))
 }
 
 /// 改写 IPv4/v6 的目的地址与端口，同步两个校验和。
@@ -1377,23 +1407,39 @@ fn write_addr_v6(
     TC_ACT_OK
 }
 
-/// ingress 钩子：App 出站 UDP → 改写成 token。
+/// 【`#[inline(always)]` 是必须的，不是优化】
 ///
-/// # SAFETY
-/// 由内核在 TC ingress 处调用，`ctx` 指向有效的 `__sk_buff`。
-#[unsafe(no_mangle)]
-#[unsafe(link_section = "classifier/ingress")]
-pub fn cns_tc_ingress(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
-    // SAFETY: 内核保证 `ctx` 有效。
-    let ctx = unsafe { core::ptr::NonNull::new_unchecked(ctx) };
-    let ctx = TcContext::new(ctx);
-    if !heartbeat_alive() || !cfg_bool(CFG_ENABLED) || !cfg_bool(CFG_UDP_ON) {
-        return TC_ACT_OK;
-    }
-    handle_ingress(&ctx)
-}
-
-/// egress 钩子：中继回程 → token 还原成原始目标。
+/// 内核 BPF 的 `BPF-to-BPF` 调用**最多传 5 个参数**。第 6 个起 LLVM 会写到
+/// `r11 - 8` 开始的 outgoing 参数区，而 `r11` 在 eBPF 里是只读帧指针，
+/// verifier 直接报 `R11 is invalid`。实测出现在 `call pc+256` 之后，
+/// `stack depth 368` 只是伴随现象，不是根因。
+///
+/// 这些函数收的地址/端口都是「已经在寄存器里的标量」，内联后没有任何
+/// 真实调用，问题从根上消失。
+///
+/// egress 钩子：**两个方向都在这里**。
+///
+/// # 【本机 App 的出站 UDP 只经过 egress，不经过 ingress】
+///
+/// 这是踩了整整一轮的坑：原来把「App → 外网」的正向改写挂在 ingress 上，
+/// 结果 relay 一个包都收不到（`stats tc_udp to_tunnel=0`），DNS 全灭，
+/// 而表面上 TC 明明挂上了（`ingress 26/26, egress 26/26`）。
+///
+/// 原因是本机进程发出的包走 `dev_queue_xmit` → qdisc **egress**，
+/// 从来不会回到 ingress。ingress 只收「从网线/对端进来」的包。
+///
+/// 对照 `steer-android`：它的 UDP 正向处理就在 `steer_tc_egress` 里 ——
+/// 它跑通了，因为它没把正向放到 ingress。
+///
+/// 两个方向的判据互斥，谁先看到谁处理，重复经过也幂等：
+///
+/// | 方向 | 判据 | 动作 |
+/// |---|---|---|
+/// | 回程（relay → App） | `src` 在 token 前缀内 且 `src_port == RELAY_PORT` | `src` 还原成原始目标 |
+/// | 正向（App → 外网） | `dst` 不在 token 前缀内 且 `dst_port != RELAY_PORT` | `dst` 改成 token |
+///
+/// 先判回程：回程包的 `dst` 是 App 的地址，若先按正向判据算，会把回程
+/// 包的 `dst`（App 地址）当成新目标再改写一次，回包就永远到不了 App。
 ///
 /// # SAFETY
 /// 由内核在 TC egress 处调用，`ctx` 指向有效的 `__sk_buff`。
@@ -1406,7 +1452,13 @@ pub fn cns_tc_egress(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
     if !heartbeat_alive() || !cfg_bool(CFG_ENABLED) || !cfg_bool(CFG_UDP_ON) {
         return TC_ACT_OK;
     }
-    handle_egress(&ctx)
+    // 回程优先。`None` 表示「这不是中继回程包」，才继续往下试正向。
+    if let Some(ret) = handle_egress(&ctx) {
+        return ret;
+    }
+    // 正向内部会在「已是 token / 是中继端口 / 是 loopback」时直接放行，
+    // 所以这里不需要再判断一次。
+    handle_forward(&ctx)
 }
 
 #[panic_handler]

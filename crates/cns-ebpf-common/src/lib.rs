@@ -80,9 +80,13 @@ pub const MAP_HEARTBEAT: &str = "cns_heartbeat_map";
 pub const PROG_CONNECT4: &str = "cns_connect4";
 pub const PROG_CONNECT6: &str = "cns_connect6";
 pub const PROG_SOCKOPS: &str = "cns_sockops";
-/// TC ingress：App 出站，把目的地址改写成 token
+/// TC ingress：**仅用于摘除旧版本残留**，当前不再挂载/加载。
+///
+/// 早期版本把「App 出站」的正向改写挂在这里，但本机进程发出的包只走
+/// qdisc egress，永远不经过 ingress —— relay 一个包都收不到。正向已合并
+/// 进 [`PROG_TC_EGRESS`]，这个常量只为 detach 旧残留而保留。
 pub const PROG_TC_INGRESS: &str = "cns_tc_ingress";
-/// TC egress：中继回程，把 token 源地址还原成原始目标
+/// TC egress：**两个方向都在这里** —— 回程还原 src，正向改写 dst。
 pub const PROG_TC_EGRESS: &str = "cns_tc_egress";
 
 // ============================================================================
