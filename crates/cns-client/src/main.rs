@@ -338,7 +338,7 @@ async fn main() -> anyhow::Result<()> {
 
     // ---- 3c. TC 劫持的 UDP 中继 ----
     //
-    // 【这一块不能省】TC 程序把出站 UDP 改写到 127.a.b.c:udp_relay_port，
+    // 【这一块不能省】TC 程序把出站 UDP 改写成 <token>:udp_relay_port，
     // 若用户态没有监听那个端口，内核会回 ICMP port unreachable —— 全机 UDP
     // （含 DNS）直接失效。实测踩到过：TC 挂上但 relay 没起，
     // `/proc/net/snmp` 的 `Udp NoPorts` 一路涨。
@@ -352,7 +352,7 @@ async fn main() -> anyhow::Result<()> {
         match MuxTunnel::open(&config, &cipher, Some(tx.clone())).await {
             Ok(tunnel) => match TcUdpRelay::bind(relay_port, Arc::clone(&ebpf_mgr), tx).await {
                 Ok(relay) => {
-                    info!("TC UDP relay listening on 0.0.0.0:{relay_port}");
+                    info!("TC UDP relay listening on [::]:{relay_port} (v4+v6 双栈)");
                     let relay = Arc::new(relay);
                     tc_stats = Some(relay.stats());
 

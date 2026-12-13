@@ -46,20 +46,19 @@
 use aya_ebpf::{
     bindings::bpf_sock_addr,
     helpers::{
-        bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_get_smp_processor_id,
-        bpf_get_socket_cookie, bpf_ktime_get_ns, bpf_redirect,
+        bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
     },
     macros::{cgroup_sock_addr, classifier, map, sock_ops},
-    maps::{Array, LruHashMap, PerCpuArray},
+    maps::{Array, LruHashMap},
     programs::{SockAddrContext, SockOpsContext, TcContext},
     EbpfContext,
 };
 
 use cns_ebpf_common::{
-    udp_addr_slot, udp_slot_addr, udp_slot_from_counter, AllowIpKey, ClientTuple, OrigDst,
-    CFG_ENABLED, CFG_IPV6, CFG_LO_IFINDEX, CFG_MAX, CFG_PROXY_GID, CFG_PROXY_TGID, CFG_TCP_PORT,
-    CFG_UDP_ON, CFG_UDP_PORT, ENTRIES_ALLOW_IP, ENTRIES_COOKIE_DST, ENTRIES_TUPLE_DST,
-    ENTRIES_UDP_TARGET, HEARTBEAT_DEAD_NS, UDP_SLOT_MIN,
+    hash_token_key, is_token_addr_v4, is_token_addr_v6, token_addr_v4, token_addr_v6, AllowIpKey,
+    ClientTuple, OrigDst, TokenKey, TokenRevKey, TokenValue, CFG_ENABLED, CFG_IPV6, CFG_MAX,
+    CFG_PROXY_GID, CFG_PROXY_TGID, CFG_TCP_PORT, CFG_UDP_ON, CFG_UDP_PORT, ENTRIES_ALLOW_IP,
+    ENTRIES_COOKIE_DST, ENTRIES_TOKEN, ENTRIES_TUPLE_DST, HEARTBEAT_DEAD_NS,
 };
 
 // ============================================================================
@@ -100,35 +99,25 @@ static COOKIE_DST: LruHashMap<u64, OrigDst> = LruHashMap::with_max_entries(ENTRI
 static TUPLE_DST: LruHashMap<ClientTuple, OrigDst> =
     LruHashMap::with_max_entries(ENTRIES_TUPLE_DST, 0);
 
-/// slot → 原始目标（UDP）。用户态 relay 收到包后反查，查到即删。
+/// 正向表：原始目标身份 → token 值。
 ///
-/// key 是 `u32` slot 编号（不是地址）。地址由 [`udp_slot_addr`] 编出来，
-/// 解回去用 [`cns_ebpf_common::udp_addr_slot`] —— 两个函数在同一 crate 里，
-/// 编码方式只有一份定义。
-#[map(name = "cns_udp_target_map")]
-static UDP_TARGET: LruHashMap<u32, OrigDst> =
-    LruHashMap::with_max_entries(ENTRIES_UDP_TARGET, 0);
+/// # 为什么 key 是「身份」而不是自增编号
+///
+/// 自增编号会让每个包换一个 token：同一目标的连续数据报被拆成多份，
+/// 回包时得维护多份会话，QUIC 多帧与 TCP 重传会互相覆盖。
+/// 这里用 `hash(ifindex, family, proto, client, original)` 作 key ——
+/// 纯函数、天然幂等，同一个 App 到同一个目标永远拿同一个 token。
+#[map(name = "cns_token_fwd_map")]
+static TOKEN_FWD: LruHashMap<TokenKey, TokenValue> =
+    LruHashMap::with_max_entries(ENTRIES_TOKEN, 0);
 
-/// UDP slot 分配计数器（**每 CPU 一份**）。
+/// 反向表：token 地址 + 客户端 → 原始目标。
 ///
-/// # 为什么是 PerCpuArray 而不是普通 Array
-///
-/// 普通 `Array` 是全局共享的：读 `*p` 再 `*p = v+1` 在**多核上是竞态的** ——
-/// 两个 CPU 同时读到 100，都写 101，两个不同的 UDP 流就拿到同一个 slot，
-/// 表现为**互相串包**（DNS 收到别人的响应），而且完全不报错、不告警。
-///
-/// `PerCpuArray` 的 `get_ptr_mut(0)` 返回的是**当前 CPU 自己的槽位**，
-/// 各核独立递增，天然无竞态，也不需要 `BPF_XADD`（那个要额外内核支持）。
-///
-/// # 各核计数器怎么保证不撞
-///
-/// 起始值按 CPU id 错开：CPU `i` 从 `i * STRIDE` 开始，`STRIDE` 远大于
-/// 单核在 LRU 淘汰周期内可能消耗的 slot 数。`udp_slot_from_counter` 再把它
-/// 折叠进合法地址区间。
-///
-/// 【单元素】`PerCpuArray<u64>` 只有一个索引，读写全走它。
-#[map(name = "cns_udp_seq_map")]
-static UDP_SEQ: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+/// 与 [`TOKEN_FWD`] 一一对应：出站时写正向（查是否已有）并写反向，
+/// 回程（egress）按 token 地址查反向还原源地址。
+#[map(name = "cns_token_rev_map")]
+static TOKEN_REV: LruHashMap<TokenRevKey, TokenValue> =
+    LruHashMap::with_max_entries(ENTRIES_TOKEN, 0);
 
 /// 心跳时间戳（CLOCK_MONOTONIC 纳秒），守护进程定期写入。
 ///
@@ -142,13 +131,6 @@ static UDP_SEQ: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 /// 一律放行（fail-open）。
 #[map(name = "cns_heartbeat_map")]
 static HEARTBEAT: Array<u64> = Array::with_max_entries(1, 0);
-
-/// 各 CPU 计数器的起点间隔。
-///
-/// 取 `UDP_SLOT_SPAN / 256` —— 本机 8 核，每核占区间的 1/256，
-/// 相邻核至少隔开 256 个 slot。这个量级远大于「同一毫秒内两核各发一个包」
-/// 的碰撞概率，又保证单核在整个区间内不会很快撞上别的核。
-const SLOT_CPU_STRIDE: u64 = (cns_ebpf_common::UDP_SLOT_SPAN as u64) / 256;
 
 // ============================================================================
 //  配置读取
@@ -246,6 +228,25 @@ fn is_v6_loopback(w: [u32; 4]) -> bool {
 fn is_v6_linklocal(w0: u32) -> bool {
     // fe80::/10
     (to_host32(w0) & 0xffc0_0000) == 0xfe80_0000
+}
+
+/// `[u8; 16]` 版本的回环判定（TC 侧从包里读出来的就是这个形态）。
+#[inline(always)]
+fn is_v6_loopback_bytes(a: &[u8; 16]) -> bool {
+    let mut i = 0;
+    while i < 15 {
+        if a[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    a[15] == 1
+}
+
+/// `[u8; 16]` 版本的链路本地判定（`fe80::/10`）。
+#[inline(always)]
+fn is_v6_linklocal_bytes(a: &[u8; 16]) -> bool {
+    a[0] == 0xfe && (a[1] & 0xc0) == 0x80
 }
 
 /// `::ffff:a.b.c.d` —— 前 80 位全 0，接下来 16 位全 1。
@@ -383,6 +384,15 @@ fn should_pass_skb_uid(dst_port_net: u16, skb_uid: u32) -> bool {
     }
 
     false
+}
+
+/// 只按端口判据的放行（TC 侧，拿不到 uid 时用）。
+///
+/// 中继自己的回程包端口是中继端口，`should_pass_port` 已覆盖；这条只是
+/// 给「目标是本地监听端口」再兜一次。
+#[inline(always)]
+fn should_pass_skb_uid_by_port(dst_port_net: u16) -> bool {
+    should_pass_port(dst_port_net)
 }
 
 // ============================================================================
@@ -595,94 +605,84 @@ pub fn cns_sockops(ctx: SockOpsContext) -> u32 {
 // 见文件头部长注释。一句话：`sendmsg` 对 connected UDP 不触发，而 Android
 // 的 DNS 与 QUIC 全是 connected UDP。TC 在 IP 层，一视同仁。
 
-/// TC 动作：放行。
-const TC_ACT_OK: i32 = 0;
+// ============================================================================
+//  TC：UDP 双向改写（ingress 改 dst → token，egress 还原 src）
+// ============================================================================
+//
+// # 为什么 UDP 必须走 TC，不走 cgroup
+//
+// `cgroup/sendmsg4` 对 **connected UDP** 根本不触发（`net/ipv4/udp.c` 里
+// `&& !connected`），而 Android 的 DNS resolver 与 QUIC 全是 `connect()` 过的
+// UDP socket。TC 在 IP 层，一视同仁。
+//
+// # 为什么是 ingress + egress 两个钩子
+//
+// 这是本项目第一版做错的地方，也是 UDP 一直不通的根因。
+//
+// 只挂 egress 的话：App 的 UDP 从**本机**发出，走的是 output 路径，
+// 物理网卡 egress 上看到的已经是「要发出去的包」——改 dst 有效，但
+// 中继回程的包（src=token，dst=App）同样会经过 egress，两者在同一个
+// 钩子里混在一起，只能靠 src/dst 猜方向，而 src 是不是 token 无法在
+// 改写前可靠判断（中继自己也可能发 127.x）。
+//
+// bpf2socks 的分法干净得多：
+//
+// * **ingress**（`tc filter ... ingress`）：只处理「App 发出」的包。
+//   `dst` 是真实目标 → 查 hash 得 token → 改成 `token:RELAY_PORT`。
+// * **egress**（`tc filter ... egress`）：只处理「中继回程」的包。
+//   `src` 是 token 且 `src_port == RELAY_PORT` → 查反表还原成真实目标。
+//
+// 两个钩子的判据互斥，不需要猜。
+//
+// # token 地址怎么来
+//
+// 见 `cns-ebpf-common` 的 [`token_addr_v4`] / [`token_addr_v6`]：
+// v4 用 `127.128.0.0/9` + 23 位 hash，v6 用 `fd7a:7374:6572:6973::/64`
+// + 后 64 位双 hash。两边都是「前缀 + hash」，共用同一套双向表 ——
+// **v4 与 v6 走完全相同的代码路径**，这是支持双栈的全部秘密。
 
-/// `bpf_redirect` 的 flag：0 = 从 egress 出去（本程序用这个）。
-const REDIRECT_FLAGS: u64 = 0;
+/// IPv4 头内偏移（相对 L3 起点）。
+const IPV4_PROTO_IN: usize = 9;
+const IPV4_CHECK_IN: usize = 10;
+const IPV4_SADDR_IN: usize = 12;
+const IPV4_DADDR_IN: usize = 16;
 
-/// `BPF_F_PSEUDO_HDR`（`include/uapi/linux/bpf.h`）—— 更新 L4 校验和时
-/// 把伪头部里的地址也算进去。
-const BPF_F_PSEUDO_HDR: u64 = 0x10;
+/// IPv6 固定头长度与字段偏移（相对 L3 起点）。
+const IPV6_LEN: usize = 40;
+const IPV6_NEXTHDR_IN: usize = 6;
+const IPV6_SADDR_IN: usize = 8;
+const IPV6_DADDR_IN: usize = 24;
+
+/// UDP 头内偏移（相对 L4 起点）。
+const UDP_SPORT_IN: usize = 0;
+const UDP_DPORT_IN: usize = 2;
+const UDP_CHECK_IN: usize = 6;
 
 /// 以太网头长度。
-///
-/// **不能当常量偏移用** —— `ctx.data()` 起点随钩子位置变化，见 [`udp_l3_off`]。
 const ETH_HDR_LEN: usize = 14;
 
-// ---- IP 头内的相对偏移（相对 L3 起点，不含任何 L2 头）----
-//
-// 全部按 **ihl = 5**（无 IP 选项，20 字节头）计算。带选项的 IPv4 包很少见，
-// 一旦出现 UDP 头会整体后移；[`udp_v4_at`] 会因 `ihl != 5` 判否，整条路径
-// 放行 —— 宁可不管，绝不按错误偏移改写（那会破坏包内容，比不处理严重得多）。
+/// ihl 标准值（20 字节 IPv4 头，无选项）。
+const IPV4_IHL_STD: u8 = 5;
 
-/// IP 头首字节（version + ihl）
-const IPH_VIHL_IN: usize = 0;
-/// 协议号
-const IPH_PROTO_IN: usize = 9;
-/// 首部校验和
-const IPH_CHECK_IN: usize = 10;
-/// 源地址
-const IPH_SADDR_IN: usize = 12;
-/// 目的地址
-const IPH_DADDR_IN: usize = 16;
-/// UDP 源端口
-const UDP_SPORT_IN: usize = 20;
-/// UDP 目的端口
-const UDP_DPORT_IN: usize = 22;
-/// UDP 校验和
-const UDP_CHECK_IN: usize = 26;
-
-/// ihl 的标准值：20 字节 IP 头（无选项）。
-const IPH_IHL_STD: u8 = 5;
-
-/// `IPPROTO_UDP` = 17
 const IPPROTO_UDP: u8 = 17;
 
-/// 探测 L3（IPv4）头在 `skb->data` 里的起点。
-///
-/// # 为什么必须运行时探测，不能写死
-///
-/// `ctx.data()` 的起点**随钩子位置变化**，这是本模块最容易踩的坑，两种
-/// 硬编码都各自踩过一遍：
-///
-/// * 写死 14（以太网头）：`lo` 上出站被 `bpf_redirect` 回来的包没有真实
-///   以太网头，偏移整体后移 14 字节，`load(9)` 读到的是 IP 头里的别的字段，
-///   永远不等于 17（UDP），程序一路 fail-open ——「挂载成功」但零处理。
-/// * 写死 0：物理网卡 egress 上 `data` 指向以太网头，`load(9)` 读到的是
-///   IP 头内的 `total_len` 高字节，同样永远不等于 17。
-///
-/// 两种错误的表现完全一样：`tc_udp to_tunnel=0 unknown_slot=0`，UDP 静默
-/// 直连、DNS 照旧被投毒，而日志里没有任何错误。
-///
-/// 所以按「哪个起点真的解析出 IPv4 + ihl=5 + proto=17」来判别，两个场景
-/// 都覆盖。两个都不匹配 = 不是我们要处理的包，返回 `None` 让调用方放行。
-#[inline(always)]
-fn udp_l3_off(ctx: &TcContext) -> Option<usize> {
-    if udp_v4_at(ctx, 0) {
-        return Some(0);
-    }
-    if udp_v4_at(ctx, ETH_HDR_LEN) {
-        return Some(ETH_HDR_LEN);
-    }
-    None
-}
+/// `BPF_F_PSEUDO_HDR`：更新 L4 校验和时把伪头部里的地址也算进去。
+const BPF_F_PSEUDO_HDR: u64 = 0x10;
 
-/// 在 `off` 处是否是一个「IPv4 + 无选项头 + UDP」的包。
-///
-/// 三个条件都查：只看 version 会把 IPv4/TCP 误判，只看 proto 会把以太网头
-/// 里的随机字节误判。必须同时成立才算命中。
-#[inline(always)]
-fn udp_v4_at(ctx: &TcContext, off: usize) -> bool {
-    let vihl: u8 = match ctx.load(off + IPH_VIHL_IN) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    if (vihl >> 4) != 4 || (vihl & 0x0f) != IPH_IHL_STD {
-        return false;
-    }
-    matches!(ctx.load::<u8>(off + IPH_PROTO_IN), Ok(p) if p == IPPROTO_UDP)
-}
+/// 以太网类型。
+const ETH_P_IP: u16 = 0x0800;
+const ETH_P_IPV6: u16 = 0x86dd;
+
+/// `bpf_skb_store_bytes` / `l*_csum_replace` 的 flags。
+const STORE_F: u64 = 0;
+
+const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
+
+/// TC 动作。
+const TC_ACT_OK: i32 = 0;
+/// 丢包。仅在「确认是本模块的包但反查失败」时用 —— 其余一律放行。
+const TC_ACT_SHOT: i32 = 2;
 
 /// 心跳还活着吗。`false` = 守护已死，TC 必须 fail-open。
 #[inline(always)]
@@ -697,229 +697,121 @@ fn heartbeat_alive() -> bool {
     }
 }
 
-/// 分配一个 slot 编号。
-///
-/// # 为什么用 `PerCpuArray` 而不是全局 `Array` + 原子加
-///
-/// 全局 `Array` 上做「读-改-写」在多核上是竞态的：两个 CPU 同时读到 100、
-/// 都写 101，两个不同的 UDP 流拿到同一个 slot，表现为**互相串包**，
-/// 而且完全不报错。`BPF_XADD` 能解决，但它对内核版本有要求，且 aya-ebpf
-/// 没暴露对应 helper。
-///
-/// `PerCpuArray::get_ptr_mut(0)` 返回当前 CPU 的私有槽位，各核独立递增，
-/// 从根上没有竞态。起始值按 CPU id 错开（见 `SLOT_CPU_STRIDE`），
-/// 避免两核在同一时刻分配到同一个编号。
+/// 读 `u16`（网络序，原样返回）。
 #[inline(always)]
-fn alloc_slot() -> u32 {
-    // SAFETY: helper 无副作用。
-    let cpu = unsafe { bpf_get_smp_processor_id() } as u64;
-    match UDP_SEQ.get_ptr_mut(0) {
-        Some(p) => {
-            // SAFETY: `p` 指向**当前 CPU** 的私有槽位（PerCpuArray 语义），
-            // 不存在跨核并发访问。`read_volatile`/`write_volatile` 阻止
-            // LLVM 把这两次访问合并或省略。
-            let prev = unsafe { core::ptr::read_volatile(p) };
-            unsafe { core::ptr::write_volatile(p, prev.wrapping_add(1)) };
-            udp_slot_from_counter((prev.wrapping_add(cpu.wrapping_mul(SLOT_CPU_STRIDE))) as u32)
+fn load_u16(ctx: &TcContext, off: usize) -> Option<u16> {
+    ctx.load::<u16>(off).ok()
+}
+
+/// 解析这个包：返回 `(l3 起点, family, 协议号, L4 起点)`。
+///
+/// # 为什么 L2 头长必须运行时判断
+///
+/// `ctx.data()` 的起点随钩子位置变化，两种硬编码都各自踩过一遍：
+///
+/// * 写死 14（以太网头）：`lo` 上被 redirect 回来的包没有真实以太网头，
+///   偏移整体后移 14 字节，`load(9)` 读到的不是 protocol 字段。
+/// * 写死 0：物理网卡上 `data` 指向以太网头，`load(9)` 读到的是
+///   IP 头内的 `total_len` 高字节。
+///
+/// 两次错误的表现完全一样：`to_tunnel=0 unknown_slot=0`，UDP 静默直连、
+/// DNS 照旧被投毒，日志里没有一行错。
+///
+/// 在 IPv4 上这条尤其要命：DNS 全是 UDP/53，而 `53 == 0x0035`，
+/// `total_len` 高字节恰好常是 0x00 → 与 `IPPROTO_UDP` 判据擦肩而过。
+///
+/// 这里按「以太网头的 `protocol` 字段」判别（bpf2socks 的做法）：
+/// `0x0800` → 有 L2，l3=14；`0x86dd` → 有 L2，l3=14；其余 → 无 L2，l3=0。
+#[inline(always)]
+fn parse_packet(ctx: &TcContext) -> Option<(usize, u8, u8, usize)> {
+    // 先试「有以太网头」：读到的 u16 若正好是 0x0800 / 0x86dd 就用 14。
+    if let Some(eth_proto) = load_u16(ctx, 12) {
+        // 注意 `load` 是原样内存读，大端值需要换序才能和常量比较。
+        let p = u16::from_be(eth_proto);
+        if p == ETH_P_IP {
+            return parse_l3(ctx, ETH_HDR_LEN, AF_INET);
         }
-        // map 读不到（不该发生）：返回区间起点，
-        // 至少包还能发出去并被 relay 当作「未登记 slot」丢弃。
-        None => udp_slot_from_counter(0),
+        if p == ETH_P_IPV6 {
+            return parse_l3(ctx, ETH_HDR_LEN, AF_INET6);
+        }
+    }
+    // 没有 L2（raw IP，rmnet / redirect 回来的包）：L3 从 0 开始。
+    if let Some(r) = parse_l3(ctx, 0, AF_INET) {
+        return Some(r);
+    }
+    parse_l3(ctx, 0, AF_INET6)
+}
+
+/// 在 `l3` 处解析 IPv4 / IPv6 头，确认是 UDP。
+#[inline(always)]
+fn parse_l3(ctx: &TcContext, l3: usize, family: u8) -> Option<(usize, u8, u8, usize)> {
+    match family {
+        AF_INET => {
+            let vihl: u8 = ctx.load(l3).ok()?;
+            if (vihl >> 4) != 4 || (vihl & 0x0f) != IPV4_IHL_STD {
+                return None;
+            }
+            let proto: u8 = ctx.load(l3 + IPV4_PROTO_IN).ok()?;
+            if proto != IPPROTO_UDP {
+                return None;
+            }
+            // ihl=5 时 L4 从 l3+20 开始
+            Some((l3, AF_INET, proto, l3 + 20))
+        }
+        _ => {
+            // IPv6：高 4 位是 version。
+            let vtf: u32 = ctx.load(l3).ok()?;
+            if (u32::from_be(vtf) >> 28) != 6 {
+                return None;
+            }
+            let proto: u8 = ctx.load(l3 + IPV6_NEXTHDR_IN).ok()?;
+            if proto != IPPROTO_UDP {
+                return None;
+            }
+            Some((l3, AF_INET6, proto, l3 + IPV6_LEN))
+        }
     }
 }
 
-/// 回包还原：把 relay 发出的 `127.a.b.c:<任意端口>` 改回原始目标。
+/// 从包里读出 `(源地址, 目的地址)` 的 16 字节表示。
 ///
-/// # 为什么这一步必须在内核里做
-///
-/// relay 用 `IP_PKTINFO` 伪造**源 IP** 是可行的，但伪造不了**源端口** ——
-/// 那是 socket bind 决定的，一个 relay socket 只能有一个源端口，而
-/// DNS 回包的源端口必须恰好是 53。更要命的是 relay 发出的回包
-/// `dst` 是 App 的真实地址，会被挂在物理网卡 egress 上的本程序
-/// **再次改写**成 `127.slot:UDP_PORT` 送回 relay，自己吃自己。
-///
-/// 所以源地址的最终还原放在这里：relay 只负责把源 IP 写成标记地址
-/// `127.a.b.c`，本函数按 slot 查表拿回原始目标，改回地址与端口。
-///
-/// # verifier 约束
-///
-/// 同出站：先把要用的值全读进标量，之后只用标量调 helper。
-fn rewrite_udp_reply(ctx: &TcContext, l3: usize, old_saddr: u32) -> i32 {
-    // 解 slot。`127.0.0.1` 这类真实回环流量解出的值低于下限，放行。
-    let slot = match udp_addr_slot(old_saddr) {
-        Some(s) if s >= UDP_SLOT_MIN => s,
-        _ => return TC_ACT_OK,
-    };
-
-    // 查原始目标。
-    //
-    // 【这张表不再「查到即删」】出站走同一张表，回包也要查 —— 一个 slot
-    // 对应的是「一次 App 发往某目标的数据报」，回包可能有多条（DNS 的
-    // 截断重试、QUIC 的多帧），删掉第一条就再也还原不回来。回收交给
-    // LRU 容量上限与用户态会话表。
-    //
-    // SAFETY: LRU hash 的 `get` 返回借用指针，这里立刻复制出值，
-    // 借用在下一次 map 操作前结束。
-    let dst = match unsafe { UDP_TARGET.get(&slot) } {
-        Some(v) => *v,
-        None => return TC_ACT_OK,
-    };
-    // IPv6 目标不经 127/8 标记（v6 目标没有接管），出现即放行。
-    if dst.family != 2 {
-        return TC_ACT_OK;
-    }
-
-    let old_sport: u16 = match ctx.load(l3 + UDP_SPORT_IN) {
-        Ok(v) => v,
-        Err(_) => return TC_ACT_OK,
-    };
-    let udp_csum: u16 = match ctx.load(l3 + UDP_CHECK_IN) {
-        Ok(v) => v,
-        Err(_) => return TC_ACT_OK,
-    };
-
-    let new_saddr = dst.ip4_net();
-    let new_sport = dst.port;
-
-    // L3 校验和：只改 saddr。
-    if ctx
-        .l3_csum_replace(l3 + IPH_CHECK_IN, old_saddr as u64, new_saddr as u64, 4)
-        .is_err()
-    {
-        return TC_ACT_OK;
-    }
-
-    // L4 校验和：源地址在伪头部里，用 PSEUDO_HDR 让内核一并算进去。
-    if udp_csum != 0 {
-        if ctx
-            .l4_csum_replace(
-                l3 + UDP_CHECK_IN,
-                old_saddr as u64,
-                new_saddr as u64,
-                4 | BPF_F_PSEUDO_HDR,
-            )
-            .is_err()
-        {
-            return TC_ACT_OK;
+/// v4 用前 4 字节，其余补 0 —— 与 [`TokenKey`] 的布局一致。
+#[inline(always)]
+fn read_addrs(ctx: &TcContext, l3: usize, family: u8) -> Option<([u8; 16], [u8; 16])> {
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    match family {
+        AF_INET => {
+            let s: u32 = ctx.load(l3 + IPV4_SADDR_IN).ok()?;
+            let d: u32 = ctx.load(l3 + IPV4_DADDR_IN).ok()?;
+            src[..4].copy_from_slice(&s.to_be_bytes());
+            dst[..4].copy_from_slice(&d.to_be_bytes());
+        }
+        _ => {
+            src = ctx.load(l3 + IPV6_SADDR_IN).ok()?;
+            dst = ctx.load(l3 + IPV6_DADDR_IN).ok()?;
         }
     }
-
-    if ctx.store(l3 + IPH_SADDR_IN, &new_saddr, 0).is_err() {
-        return TC_ACT_OK;
-    }
-
-    // L4 校验和：改源端口（与出站改目的端口的顺序对称）。
-    if udp_csum != 0 {
-        if ctx
-            .l4_csum_replace(l3 + UDP_CHECK_IN, old_sport as u64, new_sport as u64, 2)
-            .is_err()
-        {
-            return TC_ACT_OK;
-        }
-    }
-
-    if ctx.store(l3 + UDP_SPORT_IN, &new_sport, 0).is_err() {
-        return TC_ACT_OK;
-    }
-
-    // 放行：改完之后 dst 是 App 的真实地址，本机协议栈直接本地投递。
-    TC_ACT_OK
+    Some((src, dst))
 }
 
-/// clsact egress 钩子：把出站 UDP 改写到本地中继。
+/// **ingress**：App 发出的 UDP → 改写目的地址为 token。
 ///
-/// # 只处理 IPv4 UDP
-///
-/// - 非 IPv4（IPv6）直接放行：v6 目标不能用 `127/8` 标记地址（见 common 注释），
-///   纯 v6 UDP 走物理链路。
-/// - 非 UDP 直接放行：TCP 由 cgroup 钩子处理，这里不能重复改写。
-///
-/// # verifier 约束
-///
-/// 【任何可能改动 skb 的 helper 调用之后，直接包指针就失效】
-///
-/// `bpf_l3_csum_replace` / `bpf_skb_store_bytes` 都会改动 skb，之后再用
-/// `ip->daddr` 这类指针会被 verifier 拒绝。所以必须**先把所有要用的值读进
-/// 标量**，之后只用标量调 helper。
-#[classifier]
-pub fn cns_tc_egress(ctx: TcContext) -> i32 {
-    // 0. 死手开关：守护死了就一律放行，绝不能让全机 UDP 瘫痪
-    if !heartbeat_alive() {
+/// 判据：`dst` 不在 token 前缀内（是真实目标），且端口不是中继端口。
+fn handle_ingress(ctx: &TcContext) -> i32 {
+    let Some((l3, family, _proto, l4)) = parse_packet(ctx) else {
         return TC_ACT_OK;
-    }
-
-    // 1. 总开关
-    if !cfg_bool(CFG_ENABLED) || !cfg_bool(CFG_UDP_ON) {
+    };
+    let Some((client_addr, original_addr)) = read_addrs(ctx, l3, family) else {
         return TC_ACT_OK;
-    }
-
-    // 2. 定位 IPv4 头起点 + 确认是 UDP
-    //
-    // 【必须运行时探测，不能写死偏移】`ctx.data()` 起点在物理网卡 egress
-    // 上含以太网头、在 lo 上不含，两种硬编码都各自踩过一遍，表现完全一样：
-    // `to_tunnel=0 unknown_slot=0`，UDP 静默直连、DNS 照旧被投毒，日志无错。
-    // 详见 [`udp_l3_off`]。
-    let l3 = match udp_l3_off(&ctx) {
-        Some(o) => o,
-        None => return TC_ACT_OK,
     };
-
-    // 3b. 回包分支：源地址是 127/8 标记地址 → 还原成原始目标
-    //
-    // 【为什么回包必须在 TC 上做，而不是用户态 sendto 时伪造】
-    //
-    // relay 用 `IP_PKTINFO` 伪造源 IP 是可行的，但伪造不了「源端口」——
-    // 那是 socket bind 决定的，一个 relay socket 只能有一个源端口。
-    // 更要命的是：relay 发出的回包 dst 是 App 的真实地址，不是 127/8，
-    // 于是会被本程序（挂在物理网卡 egress 上）**再次改写**成
-    // `127.slot:UDP_PORT` 送回 relay —— 自己吃自己，死循环。
-    // 用户态要绕开只能靠 mark / uid 开洞，那是补丁不是设计。
-    //
-    // 所以回包走同一条 TC 路径做对称改写：出站改 dst，回包改 src。
-    // 判别天然对称 —— `dst` 在 127/8 = 已被改写过的出站包（放行），
-    // `src` 在 127/8 且 `dst` 不在 = relay 发出的回包。
-    let old_saddr: u32 = match ctx.load(l3 + IPH_SADDR_IN) {
-        Ok(v) => v,
-        Err(_) => return TC_ACT_OK,
-    };
-    if is_v4_loopback(old_saddr) {
-        let old_daddr_ret: u32 = match ctx.load(l3 + IPH_DADDR_IN) {
-            Ok(v) => v,
-            Err(_) => return TC_ACT_OK,
-        };
-        // dst 也是 127/8：出站包被 redirect 回 lo 后的第二次经过，放行。
-        if is_v4_loopback(old_daddr_ret) {
-            return TC_ACT_OK;
-        }
-        return rewrite_udp_reply(&ctx, l3, old_saddr);
-    }
-
-    // 4. 读出所有需要的值到标量（之后不再解引用包指针）
-    let old_daddr: u32 = match ctx.load(l3 + IPH_DADDR_IN) {
-        Ok(v) => v,
-        Err(_) => return TC_ACT_OK,
-    };
-    let old_dport: u16 = match ctx.load(l3 + UDP_DPORT_IN) {
-        Ok(v) => v,
-        Err(_) => return TC_ACT_OK,
-    };
-    let udp_csum: u16 = match ctx.load(l3 + UDP_CHECK_IN) {
-        Ok(v) => v,
-        Err(_) => return TC_ACT_OK,
-    };
-
-    // 5. 放行判定
-    if is_v4_loopback(old_daddr) || is_v4_linklocal(old_daddr) {
+    let Some(client_port) = load_u16(ctx, l4 + UDP_SPORT_IN) else {
         return TC_ACT_OK;
-    }
-    // 用 socket uid 判据 —— TC 上下文不能用 bpf_get_current_pid_tgid
-    // （tracing helper，sched_cls 禁用，实机报 `unknown func`）。
-    let skb_uid = ctx.get_socket_uid();
-    if should_pass_skb_uid(old_dport, skb_uid) {
+    };
+    let Some(original_port) = load_u16(ctx, l4 + UDP_DPORT_IN) else {
         return TC_ACT_OK;
-    }
-    // 服务端出口：隧道自身的 UDP 必须直连，否则被抓回隧道形成死循环。
-    if allow_ip4_hit(old_daddr, old_dport) {
+    };
+    if original_port == 0 {
         return TC_ACT_OK;
     }
 
@@ -927,79 +819,357 @@ pub fn cns_tc_egress(ctx: TcContext) -> i32 {
         Some(p) => p,
         None => return TC_ACT_OK,
     };
-    let lo_ifindex = match cfg(CFG_LO_IFINDEX) {
-        Some(v) if v != 0 => v,
-        _ => return TC_ACT_OK,
+    // 目标已经是中继端口 = 中继自己的包，放行（防自回环）。
+    if original_port == to_net16(relay_port) {
+        return TC_ACT_OK;
+    }
+    // 目标已在 token 前缀内 = 已被改写过的包，放行。
+    match family {
+        AF_INET => {
+            let d = u32::from_ne_bytes([
+                original_addr[0],
+                original_addr[1],
+                original_addr[2],
+                original_addr[3],
+            ]);
+            if is_token_addr_v4(d) {
+                return TC_ACT_OK;
+            }
+            if is_v4_loopback(d) || is_v4_linklocal(d) {
+                return TC_ACT_OK;
+            }
+        }
+        _ => {
+            if is_token_addr_v6(&original_addr) {
+                return TC_ACT_OK;
+            }
+            if is_v6_loopback_bytes(&original_addr) || is_v6_linklocal_bytes(&original_addr) {
+                return TC_ACT_OK;
+            }
+        }
+    }
+    // 服务端直连放行（隧道自身的 UDP）。
+    if family == AF_INET {
+        let d = u32::from_ne_bytes([
+            original_addr[0],
+            original_addr[1],
+            original_addr[2],
+            original_addr[3],
+        ]);
+        if allow_ip4_hit(d, original_port) {
+            return TC_ACT_OK;
+        }
+    }
+    if should_pass_skb_uid_by_port(original_port) {
+        return TC_ACT_OK;
+    }
+
+    // ---- 算出 token ----
+    let ifindex = ctx.ifindex();
+    let key = if family == AF_INET {
+        TokenKey::new_v4(
+            ifindex,
+            u32::from_ne_bytes([
+                client_addr[0],
+                client_addr[1],
+                client_addr[2],
+                client_addr[3],
+            ]),
+            client_port,
+            u32::from_ne_bytes([
+                original_addr[0],
+                original_addr[1],
+                original_addr[2],
+                original_addr[3],
+            ]),
+            original_port,
+        )
+    } else {
+        TokenKey::new_v6(ifindex, client_addr, client_port, original_addr, original_port)
     };
 
-    // 6. 分配 slot 并登记原始目标
-    let slot = alloc_slot();
-    let val = OrigDst::from_v4(old_daddr, old_dport);
-    if UDP_TARGET.insert(&slot, &val, 0).is_err() {
-        // 写不进 map 就不要改写目标 —— 否则包会被送到 relay 但查不到原始目标，
-        // 等于静默丢包。原样放行至少让应用自己超时重试。
-        return TC_ACT_OK;
-    }
+    let h1 = hash_token_key(&key, 0);
+    let token16 = if family == AF_INET {
+        let a = token_addr_v4(h1);
+        let b = a.to_ne_bytes();
+        let mut t = [0u8; 16];
+        t[..4].copy_from_slice(&b);
+        t
+    } else {
+        token_addr_v6(h1, hash_token_key(&key, 0x85eb_ca6b))
+    };
 
-    // 7. 改写目的地址与端口
+    // ---- 写两张表 ----
     //
-    // 顺序有讲究：先改地址（同时更新 L3/L4 校验和），再改端口。
-    // 每一步失败都直接放行 —— 半改的包比不改更糟。
-    let new_daddr = udp_slot_addr(slot);
-    let new_dport = to_net16(relay_port);
-
-    // L3 校验和：只改 daddr
-    if ctx
-        .l3_csum_replace(l3 + IPH_CHECK_IN, old_daddr as u64, new_daddr as u64, 4)
-        .is_err()
-    {
+    // 正向表记「这个身份已经分配过」，反向表记「这个 token 对应哪个目标」。
+    // 用 BPF_ANY 覆盖：同一身份重复写等价值，无副作用。
+    let mut val = TokenValue::default();
+    val.family = family;
+    val.protocol = IPPROTO_UDP;
+    val.original_port = original_port;
+    val.original_addr = original_addr;
+    val.generation = 1;
+    if TOKEN_FWD.insert(&key, &val, 0).is_err() {
+        // 写不进表就不要改写包 —— 否则包会被送到中继但查不到目标，等于静默丢包。
+        return TC_ACT_OK;
+    }
+    // 反表的 key 只由 token 地址构成 —— 查询方（用户态 relay、egress 钩子）
+    // 手上只有 token，拿不到原始身份。见 `TokenRevKey` 的文档。
+    let rev_key = if family == AF_INET {
+        TokenRevKey::new_v4(u32::from_ne_bytes([
+            token16[0],
+            token16[1],
+            token16[2],
+            token16[3],
+        ]))
+    } else {
+        TokenRevKey::new_v6(token16)
+    };
+    if TOKEN_REV.insert(&rev_key, &val, 0).is_err() {
         return TC_ACT_OK;
     }
 
-    // L4 校验和：UDP 校验和为 0 表示「未计算」，此时不需要更新
-    if udp_csum != 0 {
-        if ctx
-            .l4_csum_replace(
-                l3 + UDP_CHECK_IN,
-                old_daddr as u64,
-                new_daddr as u64,
-                4 | BPF_F_PSEUDO_HDR,
-            )
-            .is_err()
-        {
-            return TC_ACT_OK;
-        }
-    }
-
-    // 写入新地址
-    if ctx.store(l3 + IPH_DADDR_IN, &new_daddr, 0).is_err() {
-        return TC_ACT_OK;
-    }
-
-    // L4 校验和：改端口
-    if udp_csum != 0 {
-        if ctx
-            .l4_csum_replace(l3 + UDP_CHECK_IN, old_dport as u64, new_dport as u64, 2)
-            .is_err()
-        {
-            return TC_ACT_OK;
-        }
-    }
-
-    // 写入新端口
-    if ctx.store(l3 + UDP_DPORT_IN, &new_dport, 0).is_err() {
-        return TC_ACT_OK;
-    }
-
-    // 8. 塞回本机：127/8 是本机地址，redirect 到 lo 后由协议栈本地投递
-    //
-    // SAFETY: `ctx` 有效；`lo_ifindex` 已校验非 0；helper 无副作用。
-    unsafe { bpf_redirect(lo_ifindex, REDIRECT_FLAGS) as i32 }
+    // ---- 改写 dst 地址 + 端口 ----
+    let mut rev = val;
+    rev.original_addr = token16;
+    rewrite_dst(ctx, l3, l4, family, &original_addr, &token16, original_port, to_net16(relay_port))
 }
 
-// ============================================================================
-//  panic handler 与 license
-// ============================================================================
+/// **egress**：中继回程 → 把 token 源地址还原成原始目标。
+///
+/// 判据：`src` 在 token 前缀内，且 `src_port == 中继端口`。
+fn handle_egress(ctx: &TcContext) -> i32 {
+    let Some((l3, family, _proto, l4)) = parse_packet(ctx) else {
+        return TC_ACT_OK;
+    };
+    let Some((token_addr, client_addr)) = read_addrs(ctx, l3, family) else {
+        return TC_ACT_OK;
+    };
+    let Some(src_port) = load_u16(ctx, l4 + UDP_SPORT_IN) else {
+        return TC_ACT_OK;
+    };
+    let relay_port = match cfg_u16(CFG_UDP_PORT) {
+        Some(p) => p,
+        None => return TC_ACT_OK,
+    };
+    // 源端口必须正好是中继端口，否则可能是别的进程在用同一前缀段。
+    if src_port != to_net16(relay_port) {
+        return TC_ACT_OK;
+    }
+
+    // 源地址必须在 token 前缀内。
+    let ifindex = ctx.ifindex();
+    let key = if family == AF_INET {
+        let t = u32::from_ne_bytes([token_addr[0], token_addr[1], token_addr[2], token_addr[3]]);
+        if !is_token_addr_v4(t) {
+            return TC_ACT_OK;
+        }
+        TokenRevKey::new_v4(t)
+    } else {
+        if !is_token_addr_v6(&token_addr) {
+            return TC_ACT_OK;
+        }
+        TokenRevKey::new_v6(token_addr)
+    };
+
+    let Some(original) = (unsafe { TOKEN_REV.get(&key) }).copied() else {
+        return TC_ACT_OK;
+    };
+    if original.original_port == 0 {
+        return TC_ACT_OK;
+    }
+
+    rewrite_src(
+        ctx,
+        l3,
+        l4,
+        family,
+        &token_addr,
+        &original.original_addr,
+        src_port,
+        original.original_port,
+    )
+}
+
+/// 改写 IPv4/v6 的目的地址与端口，同步两个校验和。
+///
+/// # verifier 约束
+///
+/// 任何「可能改动 skb」的 helper 调用之后，直接包指针就失效。所以所有值
+/// 必须**先读进标量**再调 helper，本函数只接收标量与数组。
+fn rewrite_dst(
+    ctx: &TcContext,
+    l3: usize,
+    l4: usize,
+    family: u8,
+    old_addr: &[u8; 16],
+    new_addr: &[u8; 16],
+    old_port: u16,
+    new_port: u16,
+) -> i32 {
+    let (addr_off, len) = match family {
+        AF_INET => (l3 + IPV4_DADDR_IN, 4usize),
+        _ => (l3 + IPV6_DADDR_IN, 16usize),
+    };
+    write_addr(ctx, addr_off, family, l3, l4, old_addr, new_addr, old_port, new_port, len, true)
+}
+
+/// 改写源地址与端口。
+fn rewrite_src(
+    ctx: &TcContext,
+    l3: usize,
+    l4: usize,
+    family: u8,
+    old_addr: &[u8; 16],
+    new_addr: &[u8; 16],
+    old_port: u16,
+    new_port: u16,
+) -> i32 {
+    let (addr_off, len) = match family {
+        AF_INET => (l3 + IPV4_SADDR_IN, 4usize),
+        _ => (l3 + IPV6_SADDR_IN, 16usize),
+    };
+    write_addr(ctx, addr_off, family, l3, l4, old_addr, new_addr, old_port, new_port, len, false)
+}
+
+/// 统一的地址+端口改写实现。
+#[allow(clippy::too_many_arguments)]
+fn write_addr(
+    ctx: &TcContext,
+    addr_off: usize,
+    family: u8,
+    l3: usize,
+    l4: usize,
+    old_addr: &[u8; 16],
+    new_addr: &[u8; 16],
+    old_port: u16,
+    new_port: u16,
+    addr_len: usize,
+    is_dst: bool,
+) -> i32 {
+    let is_v4 = family == AF_INET;
+    let l3_csum = l3 + IPV4_CHECK_IN;
+    let l4_csum = l4 + UDP_CHECK_IN;
+
+    // IPv4 才需要改 L3 头校验和（IPv6 头没有校验和）。
+    if is_v4 {
+        let from = u32::from_ne_bytes([old_addr[0], old_addr[1], old_addr[2], old_addr[3]]);
+        let to = u32::from_ne_bytes([new_addr[0], new_addr[1], new_addr[2], new_addr[3]]);
+        if ctx.l3_csum_replace(l3_csum, from as u64, to as u64, 4).is_err() {
+            return TC_ACT_OK;
+        }
+    }
+
+    // L4 校验和：地址部分按 4 字节一段逐步替换（v6 是 16 字节 = 4 段）。
+    //
+    // UDP 校验和为 0 表示「发送方没算」，此时不要动它 —— 动了反而会被
+    // 接收端判为校验失败。
+    let udp_csum = load_u16(ctx, l4_csum).unwrap_or(0);
+    if udp_csum != 0 {
+        let mut i = 0;
+        while i < addr_len {
+            let from = u32::from_ne_bytes([
+                old_addr[i],
+                old_addr[i + 1],
+                old_addr[i + 2],
+                old_addr[i + 3],
+            ]);
+            let to = u32::from_ne_bytes([
+                new_addr[i],
+                new_addr[i + 1],
+                new_addr[i + 2],
+                new_addr[i + 3],
+            ]);
+            if ctx
+                .l4_csum_replace(l4_csum, from as u64, to as u64, 4 | BPF_F_PSEUDO_HDR)
+                .is_err()
+            {
+                return TC_ACT_OK;
+            }
+            i += 4;
+        }
+        if ctx
+            .l4_csum_replace(l4_csum, old_port as u64, new_port as u64, 2)
+            .is_err()
+        {
+            return TC_ACT_OK;
+        }
+    }
+
+    // 写入新地址与新端口。
+    //
+    // `store` 每次只写定长——v4 用 u32、v6 按 4 字节一段写。分段落写是
+    // 必须的：aya 的 `store::<T>` 需要编译期定长类型，而 v6 是 16 字节。
+    if is_v4 {
+        let a = u32::from_ne_bytes([new_addr[0], new_addr[1], new_addr[2], new_addr[3]]);
+        if ctx.store(addr_off, &a, STORE_F).is_err() {
+            return TC_ACT_OK;
+        }
+    } else {
+        let mut i = 0;
+        while i < 16 {
+            let w = u32::from_ne_bytes([
+                new_addr[i],
+                new_addr[i + 1],
+                new_addr[i + 2],
+                new_addr[i + 3],
+            ]);
+            if ctx.store(addr_off + i, &w, STORE_F).is_err() {
+                return TC_ACT_OK;
+            }
+            i += 4;
+        }
+    }
+    let port_off = if is_dst { l4 + UDP_DPORT_IN } else { l4 + UDP_SPORT_IN };
+    if ctx.store(port_off, &new_port, STORE_F).is_err() {
+        return TC_ACT_OK;
+    }
+
+    TC_ACT_OK
+}
+
+// 【为什么不用 `#[classifier]`】
+//
+// aya 的 `#[classifier]` 把 section 名**写死**成 `"classifier"`（见
+// aya-ebpf-macros 的 tc.rs），两个 TC 程序会同名。aya-obj 解析时会把它们
+// 当成同一个程序的两段代码，`program_mut("cns_tc_ingress")` 与
+// `program_mut("cns_tc_egress")` 只能取到一个 —— 另一个永远挂不上。
+//
+// 所以这里手写 `link_section`，各用独立的 section 名。副作用是 aya 侧
+// `program_mut(name)` 的 name 变成 section 名而不是函数名，所以
+// `PROG_TC_INGRESS` / `PROG_TC_EGRESS` 必须与 section 名一字不差。
+
+/// ingress 钩子：App 出站 UDP → 改写成 token。
+///
+/// # SAFETY
+/// 由内核在 TC ingress 处调用，`ctx` 指向有效的 `__sk_buff`。
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier/ingress")]
+pub fn cns_tc_ingress(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    // SAFETY: 内核保证 `ctx` 有效。
+    let ctx = unsafe { core::ptr::NonNull::new_unchecked(ctx) };
+    let ctx = TcContext::new(ctx);
+    if !heartbeat_alive() || !cfg_bool(CFG_ENABLED) || !cfg_bool(CFG_UDP_ON) {
+        return TC_ACT_OK;
+    }
+    handle_ingress(&ctx)
+}
+
+/// egress 钩子：中继回程 → token 还原成原始目标。
+///
+/// # SAFETY
+/// 由内核在 TC egress 处调用，`ctx` 指向有效的 `__sk_buff`。
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier/egress")]
+pub fn cns_tc_egress(ctx: *mut aya_ebpf::bindings::__sk_buff) -> i32 {
+    // SAFETY: 内核保证 `ctx` 有效。
+    let ctx = unsafe { core::ptr::NonNull::new_unchecked(ctx) };
+    let ctx = TcContext::new(ctx);
+    if !heartbeat_alive() || !cfg_bool(CFG_ENABLED) || !cfg_bool(CFG_UDP_ON) {
+        return TC_ACT_OK;
+    }
+    handle_egress(&ctx)
+}
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {

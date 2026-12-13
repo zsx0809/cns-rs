@@ -30,8 +30,10 @@ pub const CFG_TCP_PORT: u32 = 0;
 
 /// 本地 UDP 中继端口（TC 程序的改写目标）
 ///
-/// TC 把 UDP 目的地址改写成 `127.a.b.c:UDP_RELAY_PORT`，端口固定用这一个。
-/// 不同目标之间靠 `127.a.b.c` 的 a/b/c 三个字节区分（见 [`udp_slot_addr`]）。
+/// TC 把 UDP 目的地址改写成 `<token 地址>:UDP_RELAY_PORT`，端口固定用这一个。
+/// 不同目标之间靠 token 地址区分：v4 用 `127.128.0.0/9` 的主机位（见
+/// [`token_addr_v4`]），v6 用 `fd7a:7374:6572:6973::/64` 的后 64 位（见
+/// [`token_addr_v6`]）。
 pub const CFG_UDP_PORT: u32 = 1;
 
 /// 代理自身 TGID，命中即放行（防自回环主手段）
@@ -71,13 +73,18 @@ pub const MAP_CONFIG: &str = "cns_config_map";
 pub const MAP_ALLOW_IP: &str = "cns_allow_ip_map";
 pub const MAP_COOKIE_DST: &str = "cns_cookie_dst_map";
 pub const MAP_TUPLE_DST: &str = "cns_tuple_dst_map";
-pub const MAP_UDP_TARGET: &str = "cns_udp_target_map";
-pub const MAP_UDP_SEQ: &str = "cns_udp_seq_map";
+/// 正向表：原始目标身份 → token 值（含 token 地址与端口）
+pub const MAP_TOKEN_FWD: &str = "cns_token_fwd_map";
+/// 反向表：token 地址 + 客户端 → 原始目标
+pub const MAP_TOKEN_REV: &str = "cns_token_rev_map";
 pub const MAP_HEARTBEAT: &str = "cns_heartbeat_map";
 
 pub const PROG_CONNECT4: &str = "cns_connect4";
 pub const PROG_CONNECT6: &str = "cns_connect6";
 pub const PROG_SOCKOPS: &str = "cns_sockops";
+/// TC ingress：App 出站，把目的地址改写成 token
+pub const PROG_TC_INGRESS: &str = "cns_tc_ingress";
+/// TC egress：中继回程，把 token 源地址还原成原始目标
 pub const PROG_TC_EGRESS: &str = "cns_tc_egress";
 
 // ============================================================================
@@ -92,8 +99,8 @@ pub const ENTRIES_COOKIE_DST: u32 = 65536;
 /// 客户端四元组 → 原始目标。用户态 accept 后反查，查到即删。
 pub const ENTRIES_TUPLE_DST: u32 = 65536;
 
-/// slot → 原始目标。用户态 relay 读出即删，LRU 兜底回收。
-pub const ENTRIES_UDP_TARGET: u32 = 65536;
+/// token 双向表的容量。两张表一一对应，容量必须一致。
+pub const ENTRIES_TOKEN: u32 = 65536;
 
 /// 服务端地址白名单。一个域名可能解析出十几个 A/AAAA 记录，逐个登记。
 pub const ENTRIES_ALLOW_IP: u32 = 256;
@@ -269,10 +276,10 @@ impl AllowIpKey {
 }
 
 // ============================================================================
-//  UDP slot —— 把「原始目标」从 TC 程序带出去的载体
+//  UDP token —— 把「原始目标」从 TC 程序带出去的载体
 // ============================================================================
 //
-// # 为什么 UDP 需要 slot，而 TCP 不需要
+// # 为什么 UDP 需要 token，而 TCP 不需要
 //
 // TCP 有 `connect` 钩子，能用 `bpf_get_socket_cookie` 拿到稳定标识；
 // `sockops` 在握手完成时把 cookie 转成 `(回环, 本地端口)`，用户态 `accept()`
@@ -281,65 +288,260 @@ impl AllowIpKey {
 // UDP 没有握手。而且 **TC 在 IP 层看不到 socket cookie** —— skb 里只有
 // 五元组。所以 UDP 必须换一条把原始目标带出去的路径。
 //
-// # 方案：把 slot 编号编进环回目的地址
+// # 方案：把「原始目标的 hash」编进一个专用前缀地址
 //
-// TC 程序把目的地址改写成一个**只在 127/8 内**的地址（端口保持 CFG_UDP_PORT），
-// 用户态 relay 用 `0.0.0.0:PORT` 绑定后能收到发往任意 `127.x.y.z` 的包，
-// 再用 `IP_PKTINFO` 读回真实目的地址 → 解出 slot → 查 map 得到原始目标。
+// 借鉴 bpf2socks 的做法（它跑通了 v4 + v6 双栈 UDP）：
 //
-// # 为什么 slot 第一字节必须 ≥ 1
+// * **v4**：`127.128.0.0/9` + 23 位 hash。用 /9 而不是 /8 是刻意的 ——
+//   避开了 `127.0.0.0/16`（`127.0.0.1` 这类常用回环）与 `127.255.255.255`
+//   广播，留出一整段没人会用的地址做标记。
+// * **v6**：`fd7a:7374:6572:6973::/64` + 后 64 位双 hash。ULA 段（`fd00::/8`）
+//   按 RFC 4193 就是给私有用途的，公网不会路由，本机路由表天然可达。
 //
-// 要避开 `127.0.0.0/16` —— `127.0.0.1` 是最常用的回环地址，把 slot 编进去
-// 会和正常回环流量（DNS 转发、App 连 localhost）混淆。
+// hash 输入的 `OriginalKey` 含 `(ifindex, family, protocol, client, original)`，
+// 所以**同一个 App 到同一个目标永远拿到同一个 token**，回包能稳定反查；
+// 而不同 App / 不同目标几乎不可能撞。
 //
-// # 为什么第一字节最大 254
+// # 为什么不用自增 slot
 //
-// `127.255.255.255` 是 127/8 的广播地址，`sendto` 返回 `EACCES`。
+// 自增会让每个包换一个地址：同一目标的连续数据报被拆成多份 token，
+// 回包时得维护多份会话，且 TCP 重传 / QUIC 多帧会互相覆盖。
+// hash 是纯函数，天然幂等，两张表（正向/反向）一一对应。
 
-/// slot 编码后的最小值（对应 `127.1.0.0`）。
-pub const UDP_SLOT_MIN: u32 = 0x0001_0000;
+/// IPv4 token 前缀：`127.128.0.0/9`。前 9 位固定，后 23 位放 hash。
+pub const TOKEN_IPV4_PREFIX: [u8; 4] = [127, 128, 0, 0];
 
-/// slot 编码后的最大值（对应 `127.254.255.255`）。
-pub const UDP_SLOT_MAX: u32 = 0x00FE_FFFF;
+/// IPv4 token 前缀掩码（主机序）。
+pub const TOKEN_IPV4_MASK: u32 = 0xFF80_0000;
 
-/// slot 编码空间大小。
-pub const UDP_SLOT_SPAN: u32 = UDP_SLOT_MAX - UDP_SLOT_MIN + 1;
+/// IPv4 token 的 hash 位数。
+pub const TOKEN_IPV4_HOST_BITS: u32 = 23;
 
-/// 把自增计数器折叠进合法 slot 区间。
+/// IPv6 token 前缀：`fd7a:7374:6572:6973::/64`。
 ///
-/// **不要用 [`udp_slot_addr`] 做钳位来代替它**：钳位会让超出区间的两个不同
-/// 计数器落到同一个地址，表现为「偶尔发到错误的目标」，而且完全不报错。
-#[inline]
-pub const fn udp_slot_from_counter(counter: u32) -> u32 {
-    UDP_SLOT_MIN + (counter % UDP_SLOT_SPAN)
+/// 这串不是随手编的 —— `fd` 是 ULA + 本地标志，后面 15 字节按 RFC 4193
+/// 该是随机生成的 global ID。选一组固定值只是为了让日志好认。
+pub const TOKEN_IPV6_PREFIX: [u8; 16] = [
+    0xfd, 0x7a, 0x73, 0x74, 0x65, 0x72, 0x69, 0x73, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// IPv6 token 的前缀字节数（前 8 字节固定，后 8 字节放双 hash）。
+pub const TOKEN_IPV6_PREFIX_BYTES: usize = 8;
+
+/// 地址族常量。
+pub const AF_INET: u8 = 2;
+pub const AF_INET6: u8 = 10;
+
+/// 协议号。
+pub const IPPROTO_UDP: u8 = 17;
+
+/// 原始目标的身份：够唯一即可，不要求可逆。
+///
+/// 布局按「先放变化大的、后放变化小的」排，让 hash 输入的前缀尽量分散。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenKey {
+    /// 出接口 ifindex（换网卡后同一目标要算不同 token，避免旧条目串用）
+    pub ifindex: u32,
+    /// AF_INET = 2, AF_INET6 = 10
+    pub family: u8,
+    /// IPPROTO_UDP = 17
+    pub protocol: u8,
+    pub _pad: [u8; 2],
+    /// 客户端（App）地址：v4 用前 4 字节
+    pub client_addr: [u8; 16],
+    /// 客户端端口（网络序）
+    pub client_port: u16,
+    /// 原始目标端口（网络序）
+    pub original_port: u16,
+    /// 原始目标地址：v4 用前 4 字节
+    pub original_addr: [u8; 16],
 }
 
-/// slot 编号 → 标记地址（网络字节序 u32）。
-///
-/// 输入必须已在 `[UDP_SLOT_MIN, UDP_SLOT_MAX]` 内；越界时钳位，
-/// 保证程序里永远能产出一个可投递的地址。
-#[inline]
-pub const fn udp_slot_addr(slot: u32) -> u32 {
-    let s = if slot < UDP_SLOT_MIN {
-        UDP_SLOT_MIN
-    } else if slot > UDP_SLOT_MAX {
-        UDP_SLOT_MAX
-    } else {
-        slot
-    };
-    // 127.a.b.c 在网络序 u32 里是 0x7F_aabbcc。用 `from_ne_bytes` 让它在内存里
-    // 就是 [0x7F, a, b, c] —— 与 `bpf_sock_addr.user_ip4` 的 `__be32` 语义一致。
-    u32::from_ne_bytes([127, (s >> 16) as u8, (s >> 8) as u8, s as u8])
-}
-
-/// 标记地址（网络字节序 u32）→ slot 编号。非 `127.x.y.z` 返回 `None`。
-#[inline]
-pub const fn udp_addr_slot(addr_net: u32) -> Option<u32> {
-    let b = addr_net.to_ne_bytes();
-    if b[0] != 127 {
-        return None;
+impl TokenKey {
+    /// 构造一个 IPv4 的 key。
+    pub const fn new_v4(
+        ifindex: u32,
+        client_addr: u32,
+        client_port: u16,
+        original_addr: u32,
+        original_port: u16,
+    ) -> Self {
+        // SAFETY: `[u32; 4]` 与 `[u8; 16]` 同大小同对齐，transmute 恒安全。
+        Self {
+            ifindex,
+            family: 2,
+            protocol: 17,
+            _pad: [0; 2],
+            client_addr: unsafe {
+                core::mem::transmute::<[u32; 4], [u8; 16]>([client_addr, 0, 0, 0])
+            },
+            client_port,
+            original_port,
+            original_addr: unsafe {
+                core::mem::transmute::<[u32; 4], [u8; 16]>([original_addr, 0, 0, 0])
+            },
+        }
     }
-    Some(((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32))
+
+    /// 构造一个 IPv6 的 key。地址按**内存字节**传入（与包里的字节序一致）。
+    pub const fn new_v6(
+        ifindex: u32,
+        client_addr: [u8; 16],
+        client_port: u16,
+        original_addr: [u8; 16],
+        original_port: u16,
+    ) -> Self {
+        Self {
+            ifindex,
+            family: 10,
+            protocol: 17,
+            _pad: [0; 2],
+            client_addr,
+            client_port,
+            original_port,
+            original_addr,
+        }
+    }
+}
+
+/// 反向表的 key：只有 token 地址有意义。
+///
+/// # 为什么单独一个结构体，不复用 [`TokenKey`]
+///
+/// [`TokenKey`] 是**正向**的「身份」，含 `ifindex` / `client` / `original`，
+/// 用来算 hash。反向表要回答的是「这个 token 是谁的」，而查询方
+/// （用户态 relay、内核 egress 钩子）手上**只有 token 地址**，拿不到
+/// 原始身份。所以反向 key 必须只由 token 地址构成，否则查不到。
+///
+/// egress 钩子还能多给一个 `client_addr`（回包的 dst），但用户态 relay
+/// 给不出 —— 两边必须用同一个 key，所以 client 也不参与。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenRevKey {
+    /// AF_INET = 2, AF_INET6 = 10
+    pub family: u8,
+    pub protocol: u8,
+    pub _pad: [u8; 2],
+    /// token 地址（v4 用前 4 字节，内存字节序与包里一致）
+    pub token_addr: [u8; 16],
+}
+
+impl TokenRevKey {
+    pub const fn new(family: u8, token_addr: [u8; 16]) -> Self {
+        Self { family, protocol: 17, _pad: [0; 2], token_addr }
+    }
+
+    pub const fn new_v4(token_addr: u32) -> Self {
+        // SAFETY: 同 `TokenKey::new_v4`。
+        Self {
+            family: 2,
+            protocol: 17,
+            _pad: [0; 2],
+            token_addr: unsafe {
+                core::mem::transmute::<[u32; 4], [u8; 16]>([token_addr, 0, 0, 0])
+            },
+        }
+    }
+
+    pub const fn new_v6(token_addr: [u8; 16]) -> Self {
+        Self { family: 10, protocol: 17, _pad: [0; 2], token_addr }
+    }
+}
+
+/// 双向表的值：token 反查回来的原始目标。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenValue {
+    /// AF_INET = 2, AF_INET6 = 10
+    pub family: u8,
+    pub protocol: u8,
+    pub _pad: [u8; 2],
+    /// 原始目标端口（网络序）
+    pub original_port: u16,
+    pub _pad2: [u8; 2],
+    /// 原始目标地址：v4 用前 4 字节
+    pub original_addr: [u8; 16],
+    /// 会话代数：守护重启后旧条目自动失效，避免读到上一个进程的残留
+    pub generation: u32,
+}
+
+/// FNV-1a + 两轮 mix 的 32 位 hash。
+///
+/// `const fn` 是必须的：内核程序在 verifier 侧要求全静态，运行时用不可变
+/// 的常量参数折叠能省一次完整计算。
+#[inline]
+pub const fn hash_token_key(key: &TokenKey, salt: u32) -> u32 {
+    let bytes = unsafe {
+        core::slice::from_raw_parts(key as *const TokenKey as *const u8, core::mem::size_of::<TokenKey>())
+    };
+    let mut hash = 2_166_136_261u32 ^ salt;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u32;
+        hash = hash.wrapping_mul(16_777_619);
+        i += 1;
+    }
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x7feb_352d);
+    hash ^= hash >> 15;
+    hash = hash.wrapping_mul(0x846c_a68b);
+    hash ^= hash >> 16;
+    hash
+}
+
+/// token hash → IPv4 标记地址（网络字节序 u32）。
+///
+/// hash 只取低 23 位塞进前缀主机位。**避开两个边界**：全 0（会撞 `x.x.x.0`
+/// 网段地址）与全 1（会撞广播），退回 hash 置换后的另一段。
+#[inline]
+pub const fn token_addr_v4(hash: u32) -> u32 {
+    let host = hash & 0x007F_FFFF;
+    let host = if host == 0 || host == 0x007F_FFFF {
+        // 两个边界都不可用：xor 一个常量换一个位置，仍在 23 位内。
+        (host ^ 0x0055_5555) & 0x007F_FFFF
+    } else {
+        host
+    };
+    let prefix = ((TOKEN_IPV4_PREFIX[0] as u32) << 24) | ((TOKEN_IPV4_PREFIX[1] as u32) << 16);
+    u32::from_ne_bytes((prefix | host).to_be_bytes())
+}
+
+/// 地址（网络序 u32）是否落在 IPv4 token 前缀内。
+#[inline]
+pub const fn is_token_addr_v4(addr_net: u32) -> bool {
+    let host = u32::from_be(addr_net);
+    (host & TOKEN_IPV4_MASK) == (0x7F80_0000 & TOKEN_IPV4_MASK)
+}
+
+/// 两个 hash → IPv6 标记地址。
+#[inline]
+pub const fn token_addr_v6(h1: u32, h2: u32) -> [u8; 16] {
+    let mut out = TOKEN_IPV6_PREFIX;
+    let a = h1.to_be_bytes();
+    let b = h2.to_be_bytes();
+    out[8] = a[0];
+    out[9] = a[1];
+    out[10] = a[2];
+    out[11] = a[3];
+    out[12] = b[0];
+    out[13] = b[1];
+    out[14] = b[2];
+    out[15] = b[3];
+    out
+}
+
+/// 地址是否落在 IPv6 token 前缀内（只比前 8 字节）。
+#[inline]
+pub const fn is_token_addr_v6(addr: &[u8; 16]) -> bool {
+    let mut i = 0;
+    while i < TOKEN_IPV6_PREFIX_BYTES {
+        if addr[i] != TOKEN_IPV6_PREFIX[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 // ============================================================================
@@ -417,21 +619,26 @@ const _: () = assert!(core::mem::offset_of!(AllowIpKey, family) == 0);
 const _: () = assert!(core::mem::offset_of!(AllowIpKey, port) == 2);
 const _: () = assert!(core::mem::offset_of!(AllowIpKey, ip_raw) == 4);
 
-/// slot 编解码必须自洽，且覆盖区间两端。
-const fn slot_roundtrip(slot: u32) -> bool {
-    match udp_addr_slot(udp_slot_addr(slot)) {
-        Some(v) => v == slot,
-        None => false,
-    }
-}
-const _: () = assert!(slot_roundtrip(UDP_SLOT_MIN));
-const _: () = assert!(slot_roundtrip(UDP_SLOT_MAX));
+/// token 地址必须真的落在前缀内 —— 否则内核改写完，包会发到公网去。
+const _: () = assert!(is_token_addr_v4(token_addr_v4(0x1234_5678)));
+const _: () = assert!(is_token_addr_v4(token_addr_v4(0)));
+const _: () = assert!(is_token_addr_v4(token_addr_v4(0x007F_FFFF)));
 
-/// 计数器折叠结果必须始终落在合法区间。
-const _: () = assert!(udp_slot_from_counter(0) == UDP_SLOT_MIN);
-const _: () = assert!(udp_slot_from_counter(UDP_SLOT_SPAN - 1) == UDP_SLOT_MAX);
-const _: () = assert!(udp_slot_from_counter(UDP_SLOT_SPAN) == UDP_SLOT_MIN);
-const _: () = assert!(udp_slot_from_counter(u32::MAX) <= UDP_SLOT_MAX);
+/// 两个边界 host 段必须被避开：`x.x.x.0`（网段地址）与广播。
+const fn _token_host_not_edge(hash: u32) -> bool {
+    let a = u32::from_be(token_addr_v4(hash)) & 0x007F_FFFF;
+    a != 0 && a != 0x007F_FFFF
+}
+const _: () = assert!(_token_host_not_edge(0));
+const _: () = assert!(_token_host_not_edge(0x007F_FFFF));
+
+/// 普通回环（`127.0.0.1`）绝不能落进 token 前缀。
+const _: () = assert!(!is_token_addr_v4(u32::from_ne_bytes([127, 0, 0, 1])));
+const _: () = assert!(!is_token_addr_v4(u32::from_ne_bytes([127, 127, 255, 255])));
+
+/// v6 token 必须落在 ULA 前缀内。
+const _: () = assert!(is_token_addr_v6(&token_addr_v6(1, 2)));
+const _: () = assert!(!is_token_addr_v6(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
 
 #[cfg(test)]
 mod tests {
@@ -455,50 +662,70 @@ mod tests {
     }
 
     #[test]
-    fn slot_encoding_roundtrip() {
-        for slot in [UDP_SLOT_MIN, 0x0001_0001, 0x0080_8080, UDP_SLOT_MAX] {
-            let a = udp_slot_addr(slot);
-            assert_eq!(udp_addr_slot(a), Some(slot), "slot {slot:#x} 编解码不自洽");
+    fn token_v4_always_in_prefix() {
+        // hash 空间里抽一批，全部必须落在 /9 前缀内 —— 否则包会发到公网。
+        for h in [0u32, 1, 0x1234_5678, 0x7FFF_FFFF, 0xFFFF_FFFF] {
+            let a = token_addr_v4(h);
+            assert!(is_token_addr_v4(a), "hash {h:#x} 生成的 {a:#x} 不在 token 前缀内");
         }
     }
 
     #[test]
-    fn slot_addr_is_in_loopback() {
-        for slot in [UDP_SLOT_MIN, 0x00AB_CDEF, UDP_SLOT_MAX] {
-            let b = udp_slot_addr(slot).to_ne_bytes();
-            assert_eq!(b[0], 127, "slot {slot:#x} 不在 127/8");
-            assert!(b[1] >= 1, "slot {slot:#x} 落进 127.0.0.0/16");
-            assert!(b[1] <= 254, "slot {slot:#x} 撞上广播 127.255.255.255");
+    fn token_v4_avoids_host_edges() {
+        // 全 0 会变成网段地址、全 1 会变成广播，两者都不可投递。
+        for h in [0u32, 0x007F_FFFF] {
+            let host = u32::from_be(token_addr_v4(h)) & 0x007F_FFFF;
+            assert_ne!(host, 0, "hash {h:#x} 落到网段地址");
+            assert_ne!(host, 0x007F_FFFF, "hash {h:#x} 落到广播地址");
         }
     }
 
-    /// 计数器折叠必须覆盖整个区间且永不越界 —— 这是 slot 唯一不会被误用的保证。
     #[test]
-    fn counter_folds_into_range() {
-        assert_eq!(udp_slot_from_counter(0), UDP_SLOT_MIN);
-        assert_eq!(udp_slot_from_counter(UDP_SLOT_SPAN - 1), UDP_SLOT_MAX);
-        assert_eq!(udp_slot_from_counter(UDP_SLOT_SPAN), UDP_SLOT_MIN);
-        for c in [1u32, 12345, 0x7FFF_FFFF, u32::MAX - 1, u32::MAX] {
-            let s = udp_slot_from_counter(c);
+    fn plain_loopback_is_never_a_token() {
+        // 正常回环流量（尤其 127.0.0.1）绝不能被当成 token 去查表。
+        for ip in [[127u8, 0, 0, 1], [127, 0, 0, 0], [127, 127, 255, 255], [8, 8, 8, 8]] {
             assert!(
-                (UDP_SLOT_MIN..=UDP_SLOT_MAX).contains(&s),
-                "counter {c} 折叠出非法 slot {s:#x}"
+                !is_token_addr_v4(u32::from_ne_bytes(ip)),
+                "{}.{}.{}.{} 被误判成 token",
+                ip[0], ip[1], ip[2], ip[3]
             );
         }
     }
 
     #[test]
-    fn non_loopback_is_not_a_slot() {
-        assert_eq!(udp_addr_slot(u32::from_ne_bytes([8, 8, 8, 8])), None);
-        assert_eq!(udp_addr_slot(u32::from_ne_bytes([0, 0, 0, 0])), None);
+    fn token_is_stable_for_same_key() {
+        // 同一 App 到同一目标必须永远算出同一个 token，否则回包查不到。
+        let k = TokenKey::new_v4(5, u32::from_ne_bytes([10, 0, 0, 1]), 0x1000, u32::from_ne_bytes([8, 8, 8, 8]), 0x3500);
+        assert_eq!(hash_token_key(&k, 0), hash_token_key(&k, 0));
+        assert_eq!(token_addr_v4(hash_token_key(&k, 0)), token_addr_v4(hash_token_key(&k, 0)));
     }
 
-    /// `127.0.0.1` 解出的值低于 `UDP_SLOT_MIN`，relay 会当未知 slot 丢弃。
-    /// 这保证正常回环流量不会被误认成隧道流量。
     #[test]
-    fn plain_loopback_is_below_slot_min() {
-        let s = udp_addr_slot(u32::from_ne_bytes([127, 0, 0, 1])).unwrap();
-        assert!(s < UDP_SLOT_MIN, "127.0.0.1 解出 {s:#x}，不该落进 slot 区间");
+    fn different_keys_get_different_tokens() {
+        // 不同目标 / 不同客户端不能撞同一个 token，否则回包会串。
+        let a = TokenKey::new_v4(5, u32::from_ne_bytes([10, 0, 0, 1]), 0x1000, u32::from_ne_bytes([8, 8, 8, 8]), 0x3500);
+        let b = TokenKey::new_v4(5, u32::from_ne_bytes([10, 0, 0, 1]), 0x1000, u32::from_ne_bytes([1, 1, 1, 1]), 0x3500);
+        let c = TokenKey::new_v4(5, u32::from_ne_bytes([10, 0, 0, 2]), 0x1000, u32::from_ne_bytes([8, 8, 8, 8]), 0x3500);
+        let ha = hash_token_key(&a, 0);
+        assert_ne!(ha, hash_token_key(&b, 0), "不同目标撞 hash");
+        assert_ne!(ha, hash_token_key(&c, 0), "不同客户端撞 hash");
+    }
+
+    #[test]
+    fn token_v6_in_ula_prefix() {
+        for (h1, h2) in [(0u32, 0u32), (1, 2), (0xFFFF_FFFF, 0x1234_5678)] {
+            let a = token_addr_v6(h1, h2);
+            assert!(is_token_addr_v6(&a), "v6 token 不在 ULA 前缀内");
+            assert_eq!(a[0], 0xfd, "v6 token 不是 ULA（fd00::/8）");
+        }
+    }
+
+    #[test]
+    fn normal_v6_is_never_a_token() {
+        // 链路本地、全局单播、回环都不能被误判成 v6 token。
+        assert!(!is_token_addr_v6(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(!is_token_addr_v6(&[0x24, 0x08, 0x87, 0x56, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!is_token_addr_v6(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
     }
 
     #[test]

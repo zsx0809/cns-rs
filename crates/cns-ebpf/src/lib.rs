@@ -42,10 +42,10 @@ use aya::Ebpf;
 use tracing::{debug, info, warn};
 
 use cns_ebpf_common::{
-    AllowIpKey, ClientTuple, OrigDst, CFG_ENABLED, CFG_IPV6, CFG_LO_IFINDEX, CFG_PROXY_GID,
-    CFG_PROXY_TGID, CFG_TCP_PORT, CFG_UDP_ON, CFG_UDP_PORT, MAP_ALLOW_IP, MAP_CONFIG,
-    MAP_HEARTBEAT, MAP_TUPLE_DST, MAP_UDP_TARGET, PROG_CONNECT4, PROG_CONNECT6,
-    PROG_SOCKOPS, PROG_TC_EGRESS,
+    AllowIpKey, ClientTuple, OrigDst, TokenRevKey, TokenValue, CFG_ENABLED, CFG_IPV6, CFG_LO_IFINDEX,
+    CFG_PROXY_GID, CFG_PROXY_TGID, CFG_TCP_PORT, CFG_UDP_ON, CFG_UDP_PORT, MAP_ALLOW_IP,
+    MAP_CONFIG, MAP_HEARTBEAT, MAP_TOKEN_REV, MAP_TUPLE_DST, PROG_CONNECT4, PROG_CONNECT6,
+    PROG_SOCKOPS, PROG_TC_EGRESS, PROG_TC_INGRESS,
 };
 
 /// 内核程序对象。由 `build.rs` 在构建期编出来放进 `OUT_DIR`。
@@ -476,30 +476,41 @@ impl EbpfManager {
         Self::attach_tc_all_ifaces(bpf)
     }
 
-    /// 把 TC 程序挂到所有非回环网卡的 egress，外加 `lo`。
+    /// 把两个 TC 程序分别挂到「ingress」与「egress」。
     ///
-    /// # 为什么要遍历网卡
+    /// # 两个钩子各管一个方向（这是 UDP 能通的关键）
     ///
-    /// egress 钩子只对「从这块网卡发出去的包」生效。手机上网卡会变
-    /// （wlan0 / rmnet_data0 / ccmni0 …），只挂一个会在切网后失效。
-    /// 遍历 `/sys/class/net` 把所有非 `lo` 的接口都挂上。
+    /// | 钩子 | 方向 | 干什么 |
+    /// |---|---|---|
+    /// | ingress | App → 外网 | `dst` 改成 `token:RELAY_PORT` |
+    /// | egress  | 中继 → App | `src` 从 token 还原成原始目标 |
+    ///
+    /// 第一版只挂了 egress，两个方向的包混在一个钩子里，只能靠 src/dst 猜，
+    /// 而「src 是不是 token」在改写前无法可靠判断 → UDP 全灭。
+    ///
+    /// # 为什么挂在物理网卡上而不是 `lo`
+    ///
+    /// App 的 UDP 从本机发出，走的是网卡 egress/output 路径，物理网卡上
+    /// 能拦到。中继的回程包目标是本机地址，走 `lo`，所以 egress 也要挂 `lo`。
+    /// 两个钩子都挂到**所有**网卡（含 `lo`），谁先看到就谁处理，判据互斥
+    /// 不会重复改写。
     fn attach_tc_all_ifaces(bpf: &mut Ebpf) -> Result<(), EbpfError> {
-        let prog = bpf
-            .program_mut(PROG_TC_EGRESS)
-            .ok_or_else(|| EbpfError::Elf(PROG_TC_EGRESS.to_string()))?;
-        let prog: &mut SchedClassifier = match prog {
-            aya::programs::Program::SchedClassifier(p) => p,
-            _ => {
-                return Err(EbpfError::Load(format!(
-                    "{PROG_TC_EGRESS} 类型不符：期望 sched_cls"
-                )))
-            }
-        };
-
-        // 同 cgroup 那边：`Ebpf::load()` 只是解析，程序还没进内核。
-        // 不 load 直接 attach 会得到 `the program is not loaded`。
-        prog.load()
-            .map_err(|e| EbpfError::Load(format!("{PROG_TC_EGRESS} load: {e}")))?;
+        // 先 load 两个程序。
+        for name in [PROG_TC_INGRESS, PROG_TC_EGRESS] {
+            let prog = bpf
+                .program_mut(name)
+                .ok_or_else(|| EbpfError::Elf(name.to_string()))?;
+            let prog: &mut SchedClassifier = match prog {
+                aya::programs::Program::SchedClassifier(p) => p,
+                _ => {
+                    return Err(EbpfError::Load(format!("{name} 类型不符：期望 sched_cls")))
+                }
+            };
+            // `Ebpf::load()` 只是解析，程序还没进内核。不 load 直接 attach
+            // 会得到 `the program is not loaded`。
+            prog.load()
+                .map_err(|e| EbpfError::Load(format!("{name} load: {e}")))?;
+        }
 
         let ifaces = Self::list_ifaces();
         if ifaces.is_empty() {
@@ -507,11 +518,9 @@ impl EbpfManager {
         }
 
         let mut ok = 0usize;
+        let mut ingress_ok = 0usize;
         for iface in &ifaces {
-            // 【aya 的 NetworkInterface 要 `&CStr`，不是 `&str`】
-            //
-            // 0.16 起接口名走 `impl Into<NetworkInterface>`，而 `From<&CStr>`
-            // 是唯一稳定的来源 —— `&str` 没有实现（无法表达「不含 NUL」）。
+            // aya 的 `NetworkInterface` 要 `&CStr`，不是 `&str`。
             let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
                 continue;
             };
@@ -528,26 +537,40 @@ impl EbpfManager {
                 }
             }
 
-            match prog.attach(cname.as_c_str(), TcAttachType::Egress) {
-                Ok(_) => {
-                    ok += 1;
-                    debug!("{iface}: TC egress 已挂载");
+            // ingress
+            if let Some(aya::programs::Program::SchedClassifier(prog)) =
+                bpf.program_mut(PROG_TC_INGRESS)
+            {
+                match prog.attach(cname.as_c_str(), TcAttachType::Ingress) {
+                    Ok(_) => ingress_ok += 1,
+                    Err(e) => warn!("{iface}: TC ingress attach 失败：{e}"),
                 }
-                Err(e) => {
-                    // 单个网卡失败不影响其它网卡；全失败才报错。
-                    warn!("{iface}: TC attach 失败：{e}");
+            }
+
+            // egress
+            if let Some(aya::programs::Program::SchedClassifier(prog)) =
+                bpf.program_mut(PROG_TC_EGRESS)
+            {
+                match prog.attach(cname.as_c_str(), TcAttachType::Egress) {
+                    Ok(_) => ok += 1,
+                    Err(e) => warn!("{iface}: TC egress attach 失败：{e}"),
                 }
             }
         }
 
-        if ok == 0 {
+        if ok == 0 || ingress_ok == 0 {
             return Err(EbpfError::Tc(format!(
-                "所有 {} 个网卡都挂载失败",
+                "TC 挂载失败（ingress {ingress_ok}/{}，egress {ok}/{}）",
+                ifaces.len(),
                 ifaces.len()
             )));
         }
 
-        info!("TC egress 已挂到 {ok}/{} 个网卡", ifaces.len());
+        info!(
+            "TC 已挂载：ingress {ingress_ok}/{}，egress {ok}/{}",
+            ifaces.len(),
+            ifaces.len()
+        );
         Ok(())
     }
 
@@ -722,35 +745,38 @@ impl EbpfManager {
         Ok(val)
     }
 
-    /// 按 slot 反查 UDP 原始目标。
+    /// 按 token 地址查反向表，拿回原始目标。
     ///
-    /// 用户态 relay 收到发往 `127.a.b.c:UDP_PORT` 的包后，从 `IP_PKTINFO`
-    /// 取出真实目的地址，解出 slot，调这里查原始目标。
+    /// # 为什么需要遍历 ifindex
     ///
-    /// # 为什么不删条目
+    /// 反表 key 里含 `ifindex`（换网卡后同一目标要算不同 token），但用户态
+    /// 收到包时只有 `IP_PKTINFO` 给的地址，不知道它从哪块网卡进来。
     ///
-    /// 【这张表现在被内核回包路径共用】relay 发出的回包源地址是
-    /// `127.a.b.c`，由 TC 的 egress 钩子按同一个 slot 查这张表还原成
-    /// 原始目标。查到即删会让内核查不到 —— App 收到的回包源地址就成了
-    /// `127.a.b.c`，被 `connect()` 过的 UDP socket 静默丢弃（DNS 全灭）。
-    ///
-    /// 回收交给 LRU 容量上限（`ENTRIES_UDP_TARGET`），以及 relay 侧会话表
-    /// 的 TTL 清扫：会话过期后该 slot 不再产生回包，被 LRU 淘汰也无影响。
-    pub fn lookup_udp_target(&self, slot: u32) -> io::Result<OrigDst> {
+    /// 简化处理：**反表的 key 不参与 ifindex 匹配**。内核侧写反表时把
+    /// ifindex 置 0，用户态查表也用 0 —— 代价是同一目标经不同网卡时会
+    /// 命中同一条（这正是期望行为：回包内容与出口网卡无关）。
+    pub fn lookup_token_rev(&self, token: &[u8; 16], is_v4: bool) -> io::Result<TokenValue> {
         let mut guard = self
             .bpf
             .lock()
             .map_err(|_| io::Error::other("eBPF 对象锁中毒"))?;
-        let map = guard.map_mut(MAP_UDP_TARGET).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("map {MAP_UDP_TARGET}"))
+        let map = guard.map_mut(MAP_TOKEN_REV).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("map {MAP_TOKEN_REV}"))
         })?;
-        let mut map: aya::maps::HashMap<_, u32, OrigDst> = aya::maps::HashMap::try_from(map)
-            .map_err(|e| io::Error::other(format!("{MAP_UDP_TARGET} 类型不符：{e}")))?;
+        let mut map: aya::maps::HashMap<_, TokenRevKey, TokenValue> =
+            aya::maps::HashMap::try_from(map)
+                .map_err(|e| io::Error::other(format!("{MAP_TOKEN_REV} 类型不符：{e}")))?;
 
-        map.get(&slot, 0).map_err(|e| {
+        let key = if is_v4 {
+            TokenRevKey::new_v4(u32::from_ne_bytes([token[0], token[1], token[2], token[3]]))
+        } else {
+            TokenRevKey::new_v6(*token)
+        };
+
+        map.get(&key, 0).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("udp_target 查不到 slot {slot:#x}: {e}"),
+                format!("token_rev 查不到 {token:02x?}: {e}"),
             )
         })
     }
@@ -791,11 +817,12 @@ impl EbpfManager {
             let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
                 continue;
             };
-            let _ = tc::qdisc_detach_program(
-                cname.as_c_str(),
-                TcAttachType::Egress.into(),
-                PROG_TC_EGRESS,
-            );
+            for (t, p) in [
+                (TcAttachType::Egress, PROG_TC_EGRESS),
+                (TcAttachType::Ingress, PROG_TC_INGRESS),
+            ] {
+                let _ = tc::qdisc_detach_program(cname.as_c_str(), t.into(), p);
+            }
         }
 
         warn!("UDP 接管已关闭（TC filter 已摘除，UDP 退回直连）");
@@ -827,12 +854,16 @@ impl Drop for EbpfManager {
                 let Ok(cname) = std::ffi::CString::new(iface.as_str()) else {
                     continue;
                 };
-                // 按程序名摘除，失败不阻断（接口可能已经消失）
-                let _ = tc::qdisc_detach_program(
-                    cname.as_c_str(),
-                    TcAttachType::Egress.into(),
-                    PROG_TC_EGRESS,
-                );
+                // 按程序名摘除，失败不阻断（接口可能已经消失）。
+                // 【两个方向都要摘】只摘 egress 会把 ingress 留在内核里，
+                // 下一次启动挂第二份，旧那份指向已释放的 map —— 查表恒 miss，
+                // 表现为「UDP 全部静默丢弃」。
+                for (t, p) in [
+                    (TcAttachType::Egress, PROG_TC_EGRESS),
+                    (TcAttachType::Ingress, PROG_TC_INGRESS),
+                ] {
+                    let _ = tc::qdisc_detach_program(cname.as_c_str(), t.into(), p);
+                }
             }
             self.tc_attached = false;
         }
