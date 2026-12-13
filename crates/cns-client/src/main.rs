@@ -453,9 +453,12 @@ async fn main() -> anyhow::Result<()> {
         let cfg = Arc::clone(&config);
         let shutdown = Arc::clone(&shutdown);
         let tc = tc_stats.clone();
+        let dbg_mgr = Arc::clone(&ebpf_mgr);
+        // 先把值取出来：`async move` 里再读 `args.xxx` 会把 `args` 整体捕获，
+        // 后面 `args.pid_file` 就用不了了。
+        let stats_interval = args.stats_interval;
         handles.push(tokio::spawn(async move {
-            let dbg_mgr = Arc::clone(&ebpf_mgr);
-            let every = Duration::from_secs(args.stats_interval.max(5));
+            let every = Duration::from_secs(stats_interval.max(5));
             loop {
                 if tokio::time::timeout(every, shutdown.notified()).await.is_ok() {
                     return;
