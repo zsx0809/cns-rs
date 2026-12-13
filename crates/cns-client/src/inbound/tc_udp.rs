@@ -519,8 +519,16 @@ fn ensure_token_v6_route() {
     }
 }
 
-/// `struct rtmsg` 的大小（`linux/rtnetlink.h`，`libc` 未提供该类型）。
+/// `struct rtmsg` 的大小（`linux/rtnetlink.h`，`libc` 在 android 目标下不提供）。
 const RTMSG_SIZE: usize = 12;
+
+/// 写一个 rtnetlink 属性头：`{ rta_len: u16, rta_type: u16 }`。
+///
+/// `len` 含头部自身的 4 字节。调用方负责随后写入净荷。
+fn write_rtattr_hdr(buf: &mut [u8], off: usize, len: usize, type_: u16) {
+    buf[off..off + 2].copy_from_slice(&(len as u16).to_ne_bytes());
+    buf[off + 2..off + 4].copy_from_slice(&type_.to_ne_bytes());
+}
 
 /// 通过 rtnetlink 加一条 `local <prefix>/<plen> dev lo` 的 IPv6 路由。
 fn add_local_route_v6(prefix: &[u8; 16], plen: u8) -> io::Result<()> {
@@ -590,12 +598,14 @@ fn add_local_route_v6(prefix: &[u8; 16], plen: u8) -> io::Result<()> {
     }
 
     // ---- RTA_DST ----
+    //
+    // 【不用 `libc::rtattr`】它只在非 android 的 linux 模块下导出，
+    // 编到 `aarch64-linux-android` 时报 `cannot find type rtattr in libc`。
+    // 属性头是 `{ rta_len: u16, rta_type: u16 }`，4 字节，直接按字节写。
     let dst_off = NLMSG_LEN + RTMSG_LEN;
-    // SAFETY: `dst_off + attr_dst_len <= total`。
+    write_rtattr_hdr(&mut buf, dst_off, attr_dst_len, libc::RTA_DST as u16);
+    // SAFETY: `dst_off + 4 + 16 <= total`。
     unsafe {
-        let a = buf.as_mut_ptr().add(dst_off) as *mut libc::rtattr;
-        (*a).rta_type = libc::RTA_DST as u16;
-        (*a).rta_len = attr_dst_len as u16;
         std::ptr::copy_nonoverlapping(prefix.as_ptr(), buf.as_mut_ptr().add(dst_off + 4), 16);
     }
 
@@ -606,11 +616,9 @@ fn add_local_route_v6(prefix: &[u8; 16], plen: u8) -> io::Result<()> {
         .and_then(|t| t.trim().parse().ok())
         .unwrap_or(1);
     let oif_off = dst_off + attr_dst_len;
-    // SAFETY: `oif_off + attr_oif_len == total`。
+    write_rtattr_hdr(&mut buf, oif_off, attr_oif_len, libc::RTA_OIF as u16);
+    // SAFETY: `oif_off + 4 + 4 == total`。
     unsafe {
-        let a = buf.as_mut_ptr().add(oif_off) as *mut libc::rtattr;
-        (*a).rta_type = libc::RTA_OIF as u16;
-        (*a).rta_len = attr_oif_len as u16;
         std::ptr::copy_nonoverlapping(
             &lo_index as *const i32 as *const u8,
             buf.as_mut_ptr().add(oif_off + 4),
