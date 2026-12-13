@@ -405,9 +405,11 @@ impl UdpBridge {
         // 临时 bind 同端口会和 up4/up6 抢，且拿不到已 bind 的 socket。
         let fd4 = self.up4.as_raw_fd();
         let fd6 = self.up6.as_raw_fd();
+        // `query` 是借用，必须拷成 owned 才能 move 进 spawn 的任务。
+        let query = query.to_vec();
 
         tokio::spawn(async move {
-            match Self::dns_roundtrip(&dns, query).await {
+            match Self::dns_roundtrip(&dns, &query).await {
                 Ok(answer) => {
                     stats.to_tunnel.fetch_add(1, Ordering::Relaxed);
                     let Some(app) = app else { return };

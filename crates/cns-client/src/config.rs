@@ -146,6 +146,7 @@ impl Default for ClientConfig {
             socks5_udp_listen: String::new(),
             buffer_pool_cap: default_pool_cap(),
             tun_mtu: 0,
+            dns_upstream: default_dns_upstream(),
         }
     }
 }
