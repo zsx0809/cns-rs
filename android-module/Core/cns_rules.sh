@@ -42,6 +42,14 @@ bd_whitelist="${bd_whitelist:-}"
 TPORT_OVERRIDE="${tproxy_port:-}"
 allowWifi="${allowWifi:-1}"
 allowApps="${allowApps:-}"
+# 日志详细程度：'1' = 详细，其它一律简略。
+#
+# 白名单式判断（只认 1）而不是黑名单：config.ini 里写错、留空、压根没这一行，
+# 都落到简略 —— 默认不写日志是对的，手机存储比排查便利更稀缺。
+case "${log:-0}" in
+    1) LOG_DETAIL=1 ;;
+    *) LOG_DETAIL=0 ;;
+esac
 # 遗留键（已不生效，仅保留读取以便旧 config.ini 不报错）：
 #   blockQuic       —— UDP 全部直连，不再拦截 QUIC
 #   protectLocalDns —— DNS 走 netd 直连，不再有本地劫持需要放行
@@ -261,18 +269,25 @@ start_rules() {
         fi
     fi
 
-    # RUST_LOG=info 是刻意的：eBPF 的放行白名单、钩子挂载结果、隧道建立、
-    # 隧道建立/关闭、tproxy accept 全都走 info 级且按标签限流。默认 warn 会让 client.log
-    # 一片空白，出问题时无从下手（之前排查「钩子没挂上」时就吃过这个亏：
-    # 日志空 ≠ 一切正常）。
+    # 日志详细程度由 config.ini 的 `log` 控制：
+    #   log='0'（默认）只留启动信息、每 30s 统计行与所有 WARN/ERROR
+    #   log='1'        加上每次连接、隧道建立/关闭、tproxy 明细
     #
-    # 排查更细的问题时用：CNS_LOG_LEVEL=debug ./开启.sh
-    # debug 会额外打出每次 map 查询、隧道帧收发。
+    # 排查流程：出问题 → 改 log='1' → 重启一次 → 复现 → 看 client.log。
+    # 问题能稳定复现，所以不需要日常开着详细日志等它发生。
+    #
+    # RUST_LOG 固定 info：启动信息与统计行是裸 `info!`，简略与详细都要可见。
+    # 高频明细的裁剪发生在客户端 logutil 里（CNS_LOG_DETAIL），不靠级别区分 ——
+    # 两类日志同为 info，级别层面切不开。
+    #
+    # 更细的排查（每次 map 查询、隧道帧收发）仍可用：
+    #   CNS_LOG_LEVEL=debug ./开启.sh
     #
     # 日志先轮转：手机存储有限，反复开关很容易把 client.log 撑到几十 MB，
     # 而真正有用的是**最近一次**启动的记录。
     [ -f client.log ] && mv -f client.log client.log.prev 2>/dev/null
     RUST_LOG="${CNS_LOG_LEVEL:-info}" \
+    CNS_LOG_DETAIL="$LOG_DETAIL" \
     ./cns-client -c "$CONF" -g "$GID_OWNER" -t "$tproxy_port" \
         $EXTRA_ARGS \
         -p client.pid >client.log 2>&1 &

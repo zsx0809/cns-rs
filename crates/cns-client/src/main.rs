@@ -94,6 +94,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // 高频明细日志的总开关，由模块脚本按 `config.ini` 的 `log='0'/'1'` 传入。
+    //
+    // 只认 "1"：任何其它值（含空、未设、"0"）都按简略处理。默认简略是对的 ——
+    // 忘了配、脚本没传、手敲命令启动，都不该把手机存储写满。
+    cns_client::logutil::set_detailed(
+        std::env::var("CNS_LOG_DETAIL").map(|v| v.trim() == "1").unwrap_or(false),
+    );
+
     let args = Args::parse();
 
     if let Some(ref pid_path) = args.pid_file {
@@ -756,7 +764,9 @@ async fn run_tproxy_listener(
                             {
                                 Ok(buf) => buf,
                                 Err(e) => {
-                                    info_throttled(
+                                    // 预读失败 = 这条连接直接放弃，属故障路径，
+                                    // 简略模式下也要可见。
+                                    cns_client::logutil::warn_throttled(
                                         "tproxy-peek-err",
                                         1000,
                                         || format!(
@@ -803,7 +813,8 @@ async fn run_tproxy_listener(
                             )
                             .await
                             {
-                                info_throttled(
+                                // 会话异常结束（隧道中途失败）属故障，简略模式保留。
+                                cns_client::logutil::warn_throttled(
                                     "tproxy-ended",
                                     1000,
                                     || format!("tproxy {logged} ended: {e}"),
@@ -814,7 +825,10 @@ async fn run_tproxy_listener(
                             // 环路/非劫持连接：直接拒绝，绝不转发给自己。
                             // 这条以前是 debug，于是「所有 TCP 连接被拒绝」时
                             // 日志一片空白 —— 它是 connect4/6 判据失效的唯一症状。
-                            info_throttled(
+                            //
+                            // 用 warn：这是「钩子没挂上/判据失效」的**唯一**症状，
+                            // 简略模式（log='0'）必须保留它，否则该故障彻底静默。
+                            cns_client::logutil::warn_throttled(
                                 "tproxy-no-origdst",
                                 1000,
                                 || format!("no original dst for {peer_addr}: {e}"),

@@ -195,7 +195,10 @@ impl CnsClientTunnel {
                 });
             }
             Err(e) => {
-                info_throttled("tcp-pump-err", 1000, || {
+                // 用 warn 而不是 info：隧道中途被打断是**故障**，简略模式
+                // （`config.ini` 的 `log='0'`）会吞掉所有 info 明细，
+                // 唯独不该吞掉「这条连接为什么断了」。
+                crate::logutil::warn_throttled("tcp-pump-err", 1000, || {
                     format!(
                         "TCP tunnel {target_host} pump FAILED after {:?}: {e}",
                         pump_started.elapsed()

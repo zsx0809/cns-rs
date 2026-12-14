@@ -75,7 +75,13 @@ _wait_udp_stats() {
         return 0
     fi
     # 日志行带 ANSI 转义与时间戳，用 sed 剥掉前缀，只留可读正文。
-    echo "    $(echo "$_line" | sed -e 's/\x1b\[[0-9;]*m//g' -e 's/^.*stats udp_bridge/stats udp_bridge/')"
+    #
+    # 【不能用 `\x1b`】模块脚本跑在 `su` 下，用的是 Android 自带的
+    # toybox sed（0.8.12），它不认 `\x` 十六进制转义，会直接报
+    #   sed: bad regex '\x1b\[[0-9;]*m': trailing backslash (\)
+    # 所以先用 printf 生成一个真实的 ESC 字节，再拼进正则。
+    _esc=$(printf '\033')
+    echo "    $(printf '%s' "$_line" | sed -e "s/${_esc}\[[0-9;]*m//g" -e 's/^.*stats udp_bridge/stats udp_bridge/')"
 
     case "$_line" in
         *"to_tunnel=0 to_app=0"*)
