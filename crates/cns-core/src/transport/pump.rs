@@ -56,9 +56,6 @@ impl BufferPool {
         }
     }
 
-    pub fn cached(&self) -> usize {
-        self.pool.lock().map(|p| p.len()).unwrap_or(0)
-    }
 }
 
 /// 双向传输活动跟踪器：记录最近一次双向任意一侧有数据流动的时刻。
@@ -601,61 +598,6 @@ mod tests {
         drop(b_peer);
         let r = timeout(Duration::from_secs(2), h).await;
         assert!(r.is_ok(), "session must finish gracefully");
-    }
-
-    #[test]
-    fn buffer_pool_reuses_and_validates_capacity() {
-        let pool = BufferPool::with_cap(2);
-        let b1 = pool.get();
-        assert_eq!(b1.len(), PUMP_BUFFER_SIZE);
-        pool.put(b1);
-        assert_eq!(pool.cached(), 1);
-        let b2 = pool.get();
-        assert_eq!(pool.cached(), 0);
-        pool.put(b2);
-        pool.put(pool.get());
-        assert!(pool.cached() <= 2, "cap must be honored");
-
-        // 容量不足的缓冲必须被丢弃
-        let before = pool.cached();
-        pool.put(vec![0u8; 8]);
-        pool.put(Vec::new());
-        assert_eq!(pool.cached(), before);
-    }
-
-    /// 共享池的价值所在：会话结束后缓冲必须被归还，且池不会无限增长
-    #[tokio::test]
-    async fn shared_pool_recycles_buffers_across_sessions() {
-        let pool = BufferPool::with_cap(4);
-        // 先手动掏空，确保起点为 0
-        while pool.cached() > 0 {
-            let b = pool.get();
-            drop(b);
-        }
-        assert_eq!(pool.cached(), 0);
-
-        // 跑两个会话（顺序执行，避免调度影响断言）
-        for _ in 0..2 {
-            let (a_peer, a) = tokio::io::duplex(1024);
-            let (b_peer, b) = tokio::io::duplex(1024);
-            let p = pool.clone();
-            let h = tokio::spawn(async move {
-                pump_bidirectional(a, b, CuteBiCipher::empty(), Duration::from_millis(200), &p)
-                    .await
-            });
-            drop(a_peer);
-            drop(b_peer);
-            let r = timeout(Duration::from_secs(3), h).await;
-            assert!(r.is_ok(), "session must finish on its own");
-        }
-
-        // 每个会话归还 2 个缓冲（两个方向各一），第二个会话复用后仍归还 2 个
-        assert!(
-            pool.cached() >= 2,
-            "buffers must be recycled into the shared pool, got {}",
-            pool.cached()
-        );
-        assert!(pool.cached() <= 4, "pool cap must be honored");
     }
 
     #[tokio::test]

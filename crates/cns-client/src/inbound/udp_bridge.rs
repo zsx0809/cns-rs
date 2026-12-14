@@ -79,7 +79,7 @@ use cns_core::protocol::UdpPacket;
 use cns_ebpf::EbpfManager;
 use cns_ebpf_common::{is_token_addr_v4, is_token_addr_v6};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 /// 会话空闲多久后回收。DNS 这类短查询不会占着表不放。
 const SESSION_TTL: Duration = Duration::from_secs(180);
@@ -111,20 +111,6 @@ pub struct UdpBridgeStats {
     /// 回包已改为复用上行 socket，不再建 per-target socket。字段保留只为
     /// `cns_rules.sh` / 统计行的解析兼容 —— 删掉会让脚本取值为空。
     pub reply_sock_failed: AtomicU64,
-}
-
-impl UdpBridgeStats {
-    fn snapshot(&self) -> String {
-        format!(
-            "to_tunnel={} to_app={} unknown_token={} no_pktinfo={} send_failed={} reply_sock_failed={}",
-            self.to_tunnel.load(Ordering::Relaxed),
-            self.to_app.load(Ordering::Relaxed),
-            self.unknown_token.load(Ordering::Relaxed),
-            self.no_pktinfo.load(Ordering::Relaxed),
-            self.send_failed.load(Ordering::Relaxed),
-            self.reply_sock_failed.load(Ordering::Relaxed),
-        )
-    }
 }
 
 /// `token` → App 地址 + 原始目标。
@@ -286,11 +272,6 @@ impl UdpBridge {
 
     pub fn stats(&self) -> Arc<UdpBridgeStats> {
         Arc::clone(&self.stats)
-    }
-
-    /// 打印一行统计。由 main 的 stats 任务调用。
-    pub fn log_stats(&self) {
-        info!("stats udp_bridge {}", self.stats.snapshot());
     }
 
     /// 主循环：收 App 发来的包，还原目标，送进隧道。
@@ -601,6 +582,64 @@ impl UdpBridge {
     }
 }
 
+/// `sendmsg` + 一条 pktinfo 控制消息。`sa` 是目标，`pi` 是源地址描述符。
+///
+/// # `CMSG_SPACE` 与 `CMSG_LEN` 不能混用
+///
+/// `CMSG_SPACE` 是「含对齐填充」的总长，`CMSG_LEN` 是头 + 数据的实际长度。
+/// 缓冲区必须按 `CMSG_SPACE` 给，否则内核按 `cmsg_len` 校验会 EINVAL。
+///
+/// # SAFETY
+///
+/// `sa` / `pi` / `payload` 必须指向调用期间存活的有效内存，`sa` 按 `sa_len`
+/// 声明的大小可读，`pi` 按 `pi_len` 可读；`level` / `type_` 需与 `pi` 的实际
+/// 类型匹配（`IPPROTO_IP` + `IP_PKTINFO` + `in_pktinfo`，或
+/// `IPPROTO_IPV6` + `IPV6_PKTINFO` + `in6_pktinfo`）。
+#[allow(clippy::too_many_arguments)]
+fn sendmsg_pktinfo(
+    fd: RawFd,
+    sa: *const libc::sockaddr,
+    sa_len: libc::socklen_t,
+    level: libc::c_int,
+    type_: libc::c_int,
+    pi: *const libc::c_void,
+    pi_len: usize,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    // SAFETY: 纯长度计算，无副作用。
+    let space = unsafe { libc::CMSG_SPACE(pi_len as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    // SAFETY: `msghdr` 全零是合法初值（指针为空、长度为零）。
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = sa as *mut libc::c_void;
+    msg.msg_namelen = sa_len;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+
+    // SAFETY: `msg` 的指针都指向本函数内的有效内存，`cbuf` 按 `CMSG_SPACE` 分配。
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cmsg 空间不足"));
+        }
+        (*cmsg).cmsg_level = level;
+        (*cmsg).cmsg_type = type_;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(pi_len as u32) as _;
+        std::ptr::copy_nonoverlapping(pi as *const u8, libc::CMSG_DATA(cmsg), pi_len);
+
+        if libc::sendmsg(fd, &msg, 0) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// 给 App 发回包，源地址由 `IP_PKTINFO` 指定为 token。
 ///
 /// # `ipi_spec_dst` 而不是 `ipi_addr`
@@ -633,43 +672,16 @@ fn send_udp_pktinfo4(
         s_addr: u32::from_ne_bytes([token[0], token[1], token[2], token[3]]),
     };
 
-    let mut iov = libc::iovec {
-        iov_base: payload.as_ptr() as *mut libc::c_void,
-        iov_len: payload.len(),
-    };
-    // `CMSG_SPACE` 是「含对齐填充」的总长，`CMSG_LEN` 是头 + 数据的实际长度。
-    // 缓冲区必须按 `CMSG_SPACE` 给，否则内核按 `cmsg_len` 校验会 EINVAL。
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = &sa as *const libc::sockaddr_in as *mut libc::c_void;
-    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = space as _;
-
-    // SAFETY: `msg` 的所有指针都指向本函数内的有效内存，`cbuf` 足够容纳一个 cmsg。
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cmsg 空间不足"));
-        }
-        (*cmsg).cmsg_level = libc::IPPROTO_IP;
-        (*cmsg).cmsg_type = libc::IP_PKTINFO;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
-        std::ptr::copy_nonoverlapping(
-            &pi as *const libc::in_pktinfo as *const u8,
-            libc::CMSG_DATA(cmsg),
-            std::mem::size_of::<libc::in_pktinfo>(),
-        );
-
-        let n = libc::sendmsg(fd, &msg, 0);
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    sendmsg_pktinfo(
+        fd,
+        &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        libc::IPPROTO_IP,
+        libc::IP_PKTINFO,
+        &pi as *const libc::in_pktinfo as *const libc::c_void,
+        std::mem::size_of::<libc::in_pktinfo>(),
+        payload,
+    )
 }
 
 /// 给 App 发回包，源地址由 `IPV6_PKTINFO` 指定为 token。
@@ -699,41 +711,16 @@ fn send_udp_pktinfo6(
     let mut pi: libc::in6_pktinfo = unsafe { std::mem::zeroed() };
     pi.ipi6_addr = libc::in6_addr { s6_addr: *token };
 
-    let mut iov = libc::iovec {
-        iov_base: payload.as_ptr() as *mut libc::c_void,
-        iov_len: payload.len(),
-    };
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = &sa as *const libc::sockaddr_in6 as *mut libc::c_void;
-    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = space as _;
-
-    // SAFETY: 同上。
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cmsg 空间不足"));
-        }
-        (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
-        (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
-        std::ptr::copy_nonoverlapping(
-            &pi as *const libc::in6_pktinfo as *const u8,
-            libc::CMSG_DATA(cmsg),
-            std::mem::size_of::<libc::in6_pktinfo>(),
-        );
-
-        let n = libc::sendmsg(fd, &msg, 0);
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    sendmsg_pktinfo(
+        fd,
+        &sa as *const libc::sockaddr_in6 as *const libc::sockaddr,
+        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        libc::IPPROTO_IPV6,
+        libc::IPV6_PKTINFO,
+        &pi as *const libc::in6_pktinfo as *const libc::c_void,
+        std::mem::size_of::<libc::in6_pktinfo>(),
+        payload,
+    )
 }
 
 /// 建上行收包 socket。
@@ -1014,9 +1001,6 @@ fn add_local_route_v6(prefix: &[u8; 16], plen: u8) -> io::Result<()> {
     }
     Ok(())
 }
-
-/// `UdpBridge` 的 `stats` 句柄别名，方便 main 引用。
-pub type UdpBridgeStatsHandle = Arc<UdpBridgeStats>;
 
 #[cfg(test)]
 mod tests {

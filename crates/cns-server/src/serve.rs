@@ -418,9 +418,6 @@ impl Drop for RunningServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cns_core::crypto::CuteBiCipher;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
     const PASSWORD: &str = "dualstack-keystream";
 
@@ -470,26 +467,6 @@ mod tests {
             Err(e) => e,
         };
         assert!(e.to_string().contains("happy_eyeballs_ms"), "{e}");
-    }
-
-    async fn connect_and_handshake(
-        server: SocketAddr,
-        target: &str,
-    ) -> anyhow::Result<(TcpStream, String)> {
-        let cipher = CuteBiCipher::new(PASSWORD.as_bytes());
-        let mut client = TcpStream::connect(server).await?;
-        let enc = cipher.encrypt_host(target);
-        client
-            .write_all(
-                format!("GET / HTTP/1.1\r\nHost: mclient.alipay.com\r\nMeng: {enc}\r\n\r\n")
-                    .as_bytes(),
-            )
-            .await?;
-        let mut buf = vec![0u8; 512];
-        let n = timeout(Duration::from_secs(3), client.read(&mut buf))
-            .await
-            .map_err(|_| anyhow::anyhow!("no reply at all"))??;
-        Ok((client, String::from_utf8_lossy(&buf[..n]).to_string()))
     }
 
     /// prefer_family=ipv4 时，域名候选里不该出现 v6（这里用字面量验证排序层，

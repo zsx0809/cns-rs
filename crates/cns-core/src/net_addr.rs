@@ -21,9 +21,6 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-/// 配置里没写端口时使用的 CNS 服务端默认端口。
-pub const DEFAULT_CNS_PORT: u16 = 1254;
-
 /// 归一化后的端点，`host` 永不含方括号（便于喂 `iptables -d` / 日志对齐）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
@@ -43,11 +40,6 @@ impl Endpoint {
         } else {
             format!("{}:{}", self.host, self.port)
         }
-    }
-
-    /// 拼 URL（IPv6 加方括号）。`scheme` 例："http"。
-    pub fn to_url(&self, scheme: &str) -> String {
-        format!("{scheme}://{}/", self.display())
     }
 }
 
@@ -254,7 +246,7 @@ mod tests {
     use super::*;
 
     fn ok(spec: &str, host: &str, port: u16, v6: bool) {
-        let ep = parse_endpoint(spec, DEFAULT_CNS_PORT)
+        let ep = parse_endpoint(spec, 1254)
             .unwrap_or_else(|e| panic!("{spec} 应解析成功，实际报错: {e}"));
         assert_eq!(ep.host, host, "{spec} host");
         assert_eq!(ep.port, port, "{spec} port");
@@ -262,15 +254,15 @@ mod tests {
     }
 
     fn bad(spec: &str) {
-        assert!(parse_endpoint(spec, DEFAULT_CNS_PORT).is_err(), "{spec} 应该报错");
+        assert!(parse_endpoint(spec, 1254).is_err(), "{spec} 应该报错");
     }
 
     #[test]
     fn parses_ipv4_and_domain() {
         ok("1.2.3.4:1254", "1.2.3.4", 1254, false);
-        ok("1.2.3.4", "1.2.3.4", DEFAULT_CNS_PORT, false);
+        ok("1.2.3.4", "1.2.3.4", 1254, false);
         ok("example.com:443", "example.com", 443, false);
-        ok("example.com", "example.com", DEFAULT_CNS_PORT, false);
+        ok("example.com", "example.com", 1254, false);
         ok("[1.2.3.4]:8080", "1.2.3.4", 8080, false);
         assert!(is_ipv4_literal("10.0.0.200"));
         assert!(!is_ipv4_literal("1.2.3"));
@@ -283,7 +275,7 @@ mod tests {
     #[test]
     fn parses_bracketed_ipv6() {
         ok("[2001:db8::1]:13872", "2001:db8::1", 13872, true);
-        ok("[2001:db8::1]", "2001:db8::1", DEFAULT_CNS_PORT, true);
+        ok("[2001:db8::1]", "2001:db8::1", 1254, true);
         ok("[::1]:13899", "::1", 13899, true);
         ok("http://[2a0c::12c]:13872/", "2a0c::12c", 13872, true);
     }
@@ -298,9 +290,9 @@ mod tests {
     /// 回归：完整 8 段裸地址。getaddrinfo 会拒绝它，这里必须补默认端口。
     #[test]
     fn full_eight_group_ipv6_gets_default_port() {
-        ok("2001:db8:0:1:2:3:4:5", "2001:db8:0:1:2:3:4:5", DEFAULT_CNS_PORT, true);
+        ok("2001:db8:0:1:2:3:4:5", "2001:db8:0:1:2:3:4:5", 1254, true);
         assert_eq!(
-            normalize_socket_str("2001:db8:0:1:2:3:4:5", DEFAULT_CNS_PORT).unwrap(),
+            normalize_socket_str("2001:db8:0:1:2:3:4:5", 1254).unwrap(),
             "[2001:db8:0:1:2:3:4:5]:1254"
         );
     }
@@ -327,21 +319,6 @@ mod tests {
         bad("1.2.3.4:1254:77");
         bad("not a host:1254");
         bad("..:1254");
-    }
-
-    /// 这是最初那个 bug 的守门测试：URL 里 IPv6 必须带方括号。
-    #[test]
-    fn ipv6_url_always_bracketed() {
-        let ep = parse_endpoint("2001:db8::1:13872", DEFAULT_CNS_PORT).unwrap();
-        assert_eq!(ep.to_url("http"), "http://[2001:db8::1]:13872/");
-        assert_eq!(
-            parse_endpoint("1.2.3.4:1254", DEFAULT_CNS_PORT).unwrap().to_url("http"),
-            "http://1.2.3.4:1254/"
-        );
-        assert_eq!(
-            parse_endpoint("example.com:80", DEFAULT_CNS_PORT).unwrap().to_url("http"),
-            "http://example.com:80/"
-        );
     }
 
     #[test]

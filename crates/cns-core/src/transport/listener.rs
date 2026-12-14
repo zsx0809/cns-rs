@@ -312,11 +312,8 @@ pub async fn connect_tfo_mss(
 }
 
 /// 解析 `host:port` 并对所有候选地址做快速回退连接（IPv6 优先，失败立即试 IPv4）。
-pub async fn connect_any(target: &str, enable_tfo: bool) -> io::Result<TcpStream> {
-    connect_any_mss(target, enable_tfo, 0).await
-}
-
-/// `connect_any` 的带 MSS 版：`tun_mtu` 非 0 时对每个候选地址都在 connect 前钳制。
+///
+/// `tun_mtu` 非 0 时对每个候选地址都在 connect 前钳制 MSS。
 pub async fn connect_any_mss(
     target: &str,
     enable_tfo: bool,

@@ -245,15 +245,6 @@ impl FamilyPreference {
         }
     }
 
-    /// 该偏好下，`addr` 属于候选族吗
-    pub fn accepts(self, addr: IpAddr) -> bool {
-        match self {
-            Self::Auto => true,
-            Self::Ipv4 => addr.is_ipv4(),
-            Self::Ipv6 => addr.is_ipv6(),
-        }
-    }
-
     /// 该偏好下的首发族（`None` = 无显式族偏好，由竞速顺序决定：v6 首发）。
     /// 这是 `resolve_for_dial` 与 dial 共用的一处真源，避免两边各写一套规则。
     pub fn first_family(self) -> Option<bool> {
@@ -262,10 +253,6 @@ impl FamilyPreference {
             Self::Ipv4 => Some(false),
             Self::Ipv6 => Some(true),
         }
-    }
-
-    pub fn is_auto(self) -> bool {
-        matches!(self, Self::Auto)
     }
 }
 
@@ -636,15 +623,10 @@ mod tests {
         assert_eq!(FamilyPreference::parse("AUTO").unwrap(), FamilyPreference::Auto);
         assert_eq!(FamilyPreference::parse("v6").unwrap(), FamilyPreference::Ipv6);
         assert_eq!(FamilyPreference::parse("V4").unwrap(), FamilyPreference::Ipv4);
-        assert!(FamilyPreference::parse("").unwrap().is_auto());
-        assert!(FamilyPreference::parse("  ").unwrap().is_auto());
+        assert_eq!(FamilyPreference::parse("").unwrap(), FamilyPreference::Auto);
+        assert_eq!(FamilyPreference::parse("  ").unwrap(), FamilyPreference::Auto);
         assert!(FamilyPreference::parse("both").is_err());
 
-        let v4: IpAddr = "1.1.1.1".parse().unwrap();
-        let v6: IpAddr = "2001:4860::8888".parse().unwrap();
-        assert!(FamilyPreference::Auto.accepts(v4) && FamilyPreference::Auto.accepts(v6));
-        assert!(FamilyPreference::Ipv4.accepts(v4) && !FamilyPreference::Ipv4.accepts(v6));
-        assert!(FamilyPreference::Ipv6.accepts(v6) && !FamilyPreference::Ipv6.accepts(v4));
         // auto 不指定首发族（由 v6 首发的竞速顺序决定）
         assert_eq!(FamilyPreference::Auto.first_family(), None);
         assert_eq!(FamilyPreference::Ipv4.first_family(), Some(false));

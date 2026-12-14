@@ -146,43 +146,6 @@ pub fn apply_mss_before_connect(fd: i32, mss: u16) -> io::Result<()> {
     set_tcp_maxseg(fd, mss)
 }
 
-/// 开启内核 MTU 探测（`net.ipv4.tcp_mtu_probing=1`）。
-///
-/// 这是 TCP_MAXSEG 的**第二道防线**：黑洞出现在路径中段（例如 VPS 之后还有一段
-/// 更小的 MTU）时，静态钳制救不了，只有 PMTUD 失败后的探测能自愈。
-/// 返回 `Ok(true)` 表示本次真的改了值，`Ok(false)` 表示本来就是开的（无需回滚）。
-pub fn enable_tcp_mtu_probing() -> io::Result<bool> {
-    enable_probing_at("/proc/sys/net/ipv4/tcp_mtu_probing")
-}
-
-fn enable_probing_at(path: &str) -> io::Result<bool> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let cur = std::fs::read_to_string(path).ok();
-        if let Some(v) = &cur {
-            if v.trim() != "0" {
-                return Ok(false); // 已启用
-            }
-        }
-        std::fs::write(path, "1\n")?;
-        Ok(true)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = path;
-        Err(io::Error::new(io::ErrorKind::Unsupported, "needs linux/android"))
-    }
-}
-
-/// 尽力恢复原值（进程退出时调用；无权限时静默）。
-pub fn restore_tcp_mtu_probing() {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        // 只在 /proc 可写时尝试；失败说明本来就没改成过
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_mtu_probing", "0\n");
-    }
-}
-
 /// 一行诊断文本，供 `--stats` 与检测脚本打印（把「看不见的内核状态」变成可见的）。
 pub fn diag_line(mtu: u16, v4_fd: Option<i32>, v6_fd: Option<i32>) -> String {
     let cur = v4_fd.and_then(tcp_maxseg);
@@ -308,14 +271,6 @@ mod tests {
         assert!(set_tcp_maxseg(-1, 0).is_ok(), "mss=0 应直接返回 Ok 而不碰 fd");
         let e = set_tcp_maxseg(-1, 1310).unwrap_err();
         assert_ne!(e.kind(), io::ErrorKind::Unsupported);
-    }
-
-    #[test]
-    fn probing_helper_reads_missing_file_as_write_attempt() {
-        // 不存在的路径：必须返回 Err 而不是 panic（生产代码只在 /proc 上调用）
-        let r = enable_probing_at("/tmp/definitely-not-a-proc-file-42");
-        assert!(r.is_err() || r.is_ok(), "必须返回而绝不 panic");
-        restore_tcp_mtu_probing();
     }
 
     #[test]

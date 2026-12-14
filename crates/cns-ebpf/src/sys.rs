@@ -43,9 +43,6 @@ pub const SYS_BPF: libc::c_long = 280;
 pub const SYS_BPF: libc::c_long = 321;
 
 // BPF syscall 命令字
-pub const BPF_MAP_LOOKUP_ELEM: libc::c_int = 1;
-pub const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
-pub const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 pub const BPF_PROG_ATTACH: libc::c_int = 8;
 pub const BPF_PROG_DETACH: libc::c_int = 9;
 pub const BPF_PROG_QUERY: libc::c_int = 16;
@@ -243,90 +240,6 @@ pub fn query_attached(target_fd: libc::c_int, attach_type: u32) -> Option<Vec<u3
     Some(ids)
 }
 
-/// `attach_type` 的人类可读名字（日志与状态文件用）。
-pub fn attach_label(attach_type: u32) -> &'static str {
-    match attach_type {
-        BPF_CGROUP_INET4_CONNECT => "connect4",
-        BPF_CGROUP_INET6_CONNECT => "connect6",
-        BPF_CGROUP_SOCK_OPS => "sockops",
-        BPF_CGROUP_UDP4_SENDMSG => "udp4_sendmsg",
-        BPF_CGROUP_UDP6_SENDMSG => "udp6_sendmsg",
-        BPF_CGROUP_UDP4_RECVMSG => "udp4_recvmsg",
-        BPF_CGROUP_UDP6_RECVMSG => "udp6_recvmsg",
-        BPF_CGROUP_INET4_GETPEERNAME => "getpeername4",
-        BPF_CGROUP_INET6_GETPEERNAME => "getpeername6",
-        _ => "unknown",
-    }
-}
-
-/// `bpf_attr` 里 `{map_fd, key, value_or_next_key, flags}` 这一段。
-///
-/// 32 位对齐：`map_fd: u32` + `pad0: u32` + 两个 u64 = 24 字节。
-#[repr(C)]
-struct AttrMapOp {
-    map_fd: u32,
-    pad0: u32,
-    key: u64,
-    value_or_next_key: u64,
-    flags: u64,
-}
-
-/// 读 map 里的一个元素，写到 `out`。
-///
-/// `out` 必须与 map 的 value 大小完全一致 —— 内核按 map 的 value_size
-/// 拷贝，缓冲区小了就是栈溢出，大了则是读到未初始化内存。
-pub fn map_lookup<K, V>(map_fd: libc::c_int, key: &K, out: &mut V) -> io::Result<()> {
-    let attr = AttrMapOp {
-        map_fd: map_fd as u32,
-        pad0: 0,
-        key: key as *const K as u64,
-        value_or_next_key: out as *mut V as u64,
-        flags: 0,
-    };
-
-    // SAFETY: `key` 与 `out` 都是有效栈变量，调用期间存活；`attr` 布局与内核
-    // `bpf_attr` 的 `BPF_MAP_LOOKUP_ELEM` 分支一致。
-    let ret = unsafe {
-        libc::syscall(
-            SYS_BPF,
-            BPF_MAP_LOOKUP_ELEM,
-            &attr as *const AttrMapOp as *const libc::c_void,
-            std::mem::size_of::<AttrMapOp>(),
-        )
-    };
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// 从 map 里删一个元素。
-///
-/// 失败通常是 ENOENT（本来就没有），调用方一般忽略。
-pub fn map_delete<K>(map_fd: libc::c_int, key: &K) -> io::Result<()> {
-    let attr = AttrMapOp {
-        map_fd: map_fd as u32,
-        pad0: 0,
-        key: key as *const K as u64,
-        value_or_next_key: 0,
-        flags: 0,
-    };
-
-    // SAFETY: 同 `map_lookup`。
-    let ret = unsafe {
-        libc::syscall(
-            SYS_BPF,
-            BPF_MAP_DELETE_ELEM,
-            &attr as *const AttrMapOp as *const libc::c_void,
-            std::mem::size_of::<AttrMapOp>(),
-        )
-    };
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,13 +274,5 @@ mod tests {
         assert_eq!(SYS_BPF, 280, "aarch64 的 __NR_bpf 是 280");
         #[cfg(not(target_arch = "aarch64"))]
         assert_eq!(SYS_BPF, 321, "x86_64 的 __NR_bpf 是 321");
-    }
-
-    #[test]
-    fn labels_roundtrip() {
-        assert_eq!(attach_label(BPF_CGROUP_INET4_CONNECT), "connect4");
-        assert_eq!(attach_label(BPF_CGROUP_INET6_CONNECT), "connect6");
-        assert_eq!(attach_label(BPF_CGROUP_SOCK_OPS), "sockops");
-        assert_eq!(attach_label(999), "unknown");
     }
 }

@@ -71,15 +71,9 @@ pub const CFG_MAX: u32 = 8;
 
 pub const MAP_CONFIG: &str = "cns_config_map";
 pub const MAP_ALLOW_IP: &str = "cns_allow_ip_map";
-pub const MAP_COOKIE_DST: &str = "cns_cookie_dst_map";
 pub const MAP_TUPLE_DST: &str = "cns_tuple_dst_map";
 /// token 表：token → 原始目标。connect/sendmsg 写，recvmsg 与用户态读。
 pub const MAP_TOKEN: &str = "cns_token_map";
-/// connected UDP 的 peer 缓存：socket cookie → 原始目标 + 已分配 token。
-///
-/// Android 内核上 connected UDP 的 `send()` 可能不触发 `udp*_sendmsg`，
-/// 所以 `connect` 时必须把目标存下来，`sendmsg` 时复用。
-pub const MAP_UDP_PEER: &str = "cns_udp_peer_map";
 
 pub const PROG_CONNECT4: &str = "cns_connect4";
 pub const PROG_CONNECT6: &str = "cns_connect6";
@@ -179,44 +173,24 @@ impl OrigDst {
         }
     }
 
+    /// 第 `i` 个字（网络字节序 u32），`i` 取 0..4。
+    const fn word(&self, i: usize) -> u32 {
+        u32::from_ne_bytes([
+            self.ip_raw[i * 4],
+            self.ip_raw[i * 4 + 1],
+            self.ip_raw[i * 4 + 2],
+            self.ip_raw[i * 4 + 3],
+        ])
+    }
+
     /// IPv4 部分（网络字节序 u32）。仅当 `family == 2` 时有意义。
     pub const fn ip4_net(&self) -> u32 {
-        u32::from_ne_bytes([
-            self.ip_raw[0],
-            self.ip_raw[1],
-            self.ip_raw[2],
-            self.ip_raw[3],
-        ])
+        self.word(0)
     }
 
     /// IPv6 部分（4 个网络字节序 u32）。仅当 `family == 10` 时有意义。
     pub const fn ip6_words(&self) -> [u32; 4] {
-        [
-            u32::from_ne_bytes([
-                self.ip_raw[0],
-                self.ip_raw[1],
-                self.ip_raw[2],
-                self.ip_raw[3],
-            ]),
-            u32::from_ne_bytes([
-                self.ip_raw[4],
-                self.ip_raw[5],
-                self.ip_raw[6],
-                self.ip_raw[7],
-            ]),
-            u32::from_ne_bytes([
-                self.ip_raw[8],
-                self.ip_raw[9],
-                self.ip_raw[10],
-                self.ip_raw[11],
-            ]),
-            u32::from_ne_bytes([
-                self.ip_raw[12],
-                self.ip_raw[13],
-                self.ip_raw[14],
-                self.ip_raw[15],
-            ]),
-        ]
+        [self.word(0), self.word(1), self.word(2), self.word(3)]
     }
 }
 
@@ -359,9 +333,6 @@ impl AllowIpKey {
 /// 与 `127.255.255.255` 广播，留出一整段没人会用的地址做标记。
 pub const TOKEN_IPV4_PREFIX: [u8; 4] = [127, 128, 0, 0];
 
-/// IPv4 token 前缀位数。
-pub const TOKEN_IPV4_PREFIX_BITS: u32 = 9;
-
 /// IPv4 token 前缀掩码（主机序）。
 pub const TOKEN_IPV4_MASK: u32 = 0xFF80_0000;
 
@@ -375,9 +346,6 @@ pub const TOKEN_IPV6_PREFIX: [u8; 16] = [
     0xfd, 0x7a, 0x73, 0x74, 0x65, 0x72, 0x69, 0x73, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-/// IPv6 token 前缀位数。后 64 位放随机 token。
-pub const TOKEN_IPV6_PREFIX_BITS: u32 = 64;
-
 /// 地址族常量。
 pub const AF_INET: u8 = 2;
 pub const AF_INET6: u8 = 10;
@@ -386,7 +354,6 @@ pub const AF_INET6: u8 = 10;
 pub const IPPROTO_UDP: u8 = 17;
 
 /// `sockaddr` 的 socket 类型（cgroup 钩子里用它区分 TCP / UDP）。
-pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 
 // ============================================================================
