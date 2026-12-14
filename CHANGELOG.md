@@ -2,6 +2,74 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## 1.1.0
+
+> 自 v1.0.0 起的 70 个提交。主线是**把 UDP 从 TC 整体搬到 cgroup**，以及
+> 让 :53 真正走隧道。这一版之前，UDP 路径长期处于「钩子挂上了但不生效」的状态。
+
+### 新增
+
+- **UDP 改由 cgroup 接管**（`cns-ebpf-kern`、`cns-client`）：
+  TC（`classifier/ingress` + `classifier/egress`）方案全部拆除，改为
+  `udp4/6_sendmsg` + `udp4/6_recvmsg` + `connect4/6` 的 cgroup 双向钩子。
+  TC 的致命缺陷是**执行时机在路由决策之后** —— 改完 `dst` 的包照旧从原出接口
+  发出去，必然被丢。cgroup 侧改写发生在路由之前，改完再 `bpf_redirect` 到 `lo`
+  即可正确投递。token 机制沿用 bpf2socks 的 `127.128.0.0/9` 与
+  `fd7a:7374:6572:6973::/64` 两段地址。
+- **DNS :53 走服务端 `DnsTcpOverUdp` 会话**（`cns-client`）：
+  免流场景下 UDP 只有 53 端口在网关侧通，且 53 还有严格网关限制，因此 DNS
+  只能与隧道一起走。此前该路径在客户端侧不通。
+- **DNS 上游优先 v6、v4 让后兜底**（`cns-server`）：首选组立即发出，备用组
+  让后一个 RTT（20ms）。首选健康时备用组形同不存在。
+- **`config.ini` 增加日志开关**（`android-module`）：默认只留启动信息与告警，
+  高频明细需显式开启。
+
+### 修复
+
+- **六个 UDP attach type 常量值全错**，导致 UDP 钩子挂不上（`cns-ebpf`）：
+  照 `include/uapi/linux/bpf.h` 逐个核对。该枚举中间夹着大量无关类型，序号
+  完全不连续，按「从 1 起数」推算必然错位。
+- **回包源地址必须是 token 而非原始目标**（`cns-client`）：connected UDP
+  socket 收包先做严格匹配（IP 与端口都必须相等，差一项就丢）。早期实现
+  bind 到原始目标再 sendto，回包在到达 `recvmsg` 钩子**之前**就被内核丢掉 ——
+  `to_app` 照涨但 App 一个包都收不到，这就是「DNS 解析失败」的直接原因。
+- **DNS 长度前缀必须与报文共用同一条 cipher 游标**（`cns-client`）：
+  两处各用一条游标会导致加密错位。
+- **不能丢弃响应头后的粘包字节**（`cns-server`）：粘包残余此前被直接丢掉，
+  表现为「目标先推的数据随机丢失」。
+- **`bpf_get_prandom_u32` / `bpf_get_socket_cookie` 需要 unsafe**（内核侧）。
+- **宏改用 `sendmsg4`/`recvmsg4`**（aya 不认 `udp4_sendmsg` 这种写法）。
+- **`SYS_BPF` 按架构分开**：arm64 是 280，不是 x86_64 的 321。写错报
+  `ENOSYS`，而错误信息「Function not implemented」完全指不到 syscall 号。
+- **netlink 不等 ACK**（`cns-client`）：路由加成功时内核不回报 ACK（只有出错
+  才回 `NLMSG_ERROR`），在此阻塞 `recv` 会让进程卡死在启动路径上。
+- **`bpf_redirect` 到 `lo` 必须显式做**，否则改写后的包从物理网卡发出去被丢。
+- 修掉一批 verifier 拒绝：`R11 is invalid`、`invalid zero-sized read`、
+  动态栈索引、`BPF-to-BPF` 超出 5 参、`memset` 变量偏移写栈等。
+- **`install.sh` 探测已安装路径与服务名**，避免 `update` 装到服务不读的位置。
+
+### 性能
+
+- **`PEEK_TIMEOUT` 2s → 200ms**（`sniff`）：死连接不再白等两秒。
+- **未知协议零延迟 + 覆盖 TLS record 上限 + 输出合法性校验**（`sniff`）。
+
+### 变更
+
+- **`cns_rules.sh` 删除全部 iptables 残留**：eBPF 接管后这些规则既冗余又会
+  与 cgroup 钩子互相干扰。
+- **eBPF 加载器迁移到 aya**，弃用手写 ELF 解析。
+- **死代码清理与重复实现精简**：净减 398 行。删除生产代码零引用的遗留项
+  （TC 时代的放行判据、手写 `BPF_MAP_*` 封装、`connect_any`、
+  `enable/restore_tcp_mtu_probing` 等），并合并 `send_udp_pktinfo4/6` 里
+  逐行重复的 `sendmsg` 骨架。
+
+### 已知问题
+
+- 旧版 TC 过滤器挂在 qdisc 上**不随进程退出解绑**。升级上来的机器上可能还
+  留着一份（指向已释放的 map，会把 UDP 改写到没人监听的端口）。启动/退出时
+  按 `cns_tc_ingress` / `cns_tc_egress` 两个名字各摘一遍；新内核对象里已无
+  这两个程序。
+
 ## 0.3.2
 
 ### 架构演进与优化

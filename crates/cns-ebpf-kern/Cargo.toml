@@ -4,7 +4,7 @@
 #   failed to find a workspace root
 # 所以字段全部写死，改的时候与根 Cargo.toml 手动对齐。
 name = "cns-ebpf-kern"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
