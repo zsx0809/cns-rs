@@ -732,7 +732,7 @@ ebpf_hijack_ready() {
     _hits=0
     _want=0
     # TCP 三个是硬要求；UDP 六个只在 enable_udp 时挂，状态文件里没出现就跳过。
-    for _k in connect4 connect6 sock_ops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
+    for _k in connect4 connect6 sockops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
         _id=$(ebpf_state_get "$_k")
         [ -z "$_id" ] && continue
         [ "$_id" = "?" ] && continue
@@ -779,7 +779,7 @@ ebpf_missing_hooks() {
     [ "$_raw" = "unknown" ] && { echo "（缺少 python3，无法核对）"; return 0; }
 
     _miss=""
-    for _k in connect4 connect6 sock_ops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
+    for _k in connect4 connect6 sockops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
         _id=$(ebpf_state_get "$_k")
         # 状态文件里没有这个键 = 本次没挂它（UDP 未启用时正常），不算缺失
         [ -z "$_id" ] && continue
@@ -814,7 +814,7 @@ status_check() {
         _hijack=$(ebpf_hijack_ready)
         _c4id=$(ebpf_state_get connect4)
         _c6id=$(ebpf_state_get connect6)
-        _soid=$(ebpf_state_get sock_ops)
+        _soid=$(ebpf_state_get sockops)
 
         case "$_hijack" in
             ready)
@@ -854,7 +854,7 @@ status_check() {
         # 我们自己的程序名本来就是 cgroup_connect4 这类，不含 cns。
         if [ "$_hijack" != "unknown" ]; then
             _mine=""
-            for _k in connect4 connect6 sock_ops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
+            for _k in connect4 connect6 sockops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
                 _id=$(ebpf_state_get "$_k")
                 [ -n "$_id" ] && [ "$_id" != "?" ] && _mine="$_mine $_id"
             done
@@ -1020,7 +1020,7 @@ ebpf_residue() {
     esac
 
     _left=0
-    for _k in connect4 connect6 sock_ops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
+    for _k in connect4 connect6 sockops udp4_sendmsg udp6_sendmsg udp4_recvmsg udp6_recvmsg getpeername4 getpeername6; do
         _id=$(ebpf_state_get "$_k")
         [ -z "$_id" ] && continue
         [ "$_id" = "?" ] && continue
@@ -1060,7 +1060,7 @@ ebpf_residue() {
 ebpf_report() {
     _c4id=$(ebpf_state_get connect4)
     _c6id=$(ebpf_state_get connect6)
-    _soid=$(ebpf_state_get sock_ops)
+    _soid=$(ebpf_state_get sockops)
     echo "──── 内核 eBPF 挂载 ────"
     _raw=$(ebpf_mount_status)
     case "$_raw" in

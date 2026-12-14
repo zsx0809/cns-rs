@@ -490,7 +490,7 @@ impl EbpfManager {
     /// cgroup=<cgroup v2 路径>
     /// connect4=<内核分配的 prog id>
     /// connect6=<...>
-    /// sock_ops=<...>
+    /// sockops=<...>
     /// tc_egress=<prog id>  或 missing
     /// udp_hijack=1|0
     /// ```

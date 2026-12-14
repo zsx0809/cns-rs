@@ -2,6 +2,25 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## 1.1.1
+
+### 修复
+
+- **`status` 把本模块的 sockops 钩子误报成「别人的程序」**（`cns_rules.sh`）：
+  状态文件里客户端写的键是 `sockops`（`cns-ebpf` 的 `label`），脚本却按
+  `sock_ops` 去查 —— 六个查询点全部落空。后果有三：
+  - `prog id` 行第三个位置恒显示 `?`；
+  - 「同槽位上还有别的 eBPF 程序（非本模块）」恒误报，把 sockops 自己的
+    prog id 当成第三方透明代理的残留；
+  - `ebpf_hijack_ready` / `ebpf_missing_hooks` / 残留检测里 sockops 这一项
+    被当作「状态文件里没有这个键 = 本次没挂它」，从而跳过核对。
+
+  正确行为是键名与客户端写入侧严格一致：`sockops`。内核 attach type 的枚举名
+  仍是 `sock_ops`（`cgroup/sock_ops`），注释与显示标签保留原样不受影响。
+
+- 同步修正 `cns-ebpf` 里 `write_state` 的文档注释：它写的是 `sock_ops=<...>`，
+  与代码实际写入的 `sockops` 不符 —— 正是这处文档与实现的不一致埋下了上述 bug。
+
 ## 1.1.0
 
 > 自 v1.0.0 起的 70 个提交。主线是**把 UDP 从 TC 整体搬到 cgroup**，以及
