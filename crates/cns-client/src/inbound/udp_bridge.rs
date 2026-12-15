@@ -67,7 +67,7 @@
 //! 用 `IP_PKTINFO` 伪造 v4 源地址，`sendmsg` 返回成功但内核静默丢包。
 //! 本模块按族分开建 socket，各自用自己的 pktinfo —— 这是唯一稳的组合。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 use cns_core::protocol::UdpPacket;
 use cns_ebpf::EbpfManager;
 use cns_ebpf_common::{is_token_addr_v4, is_token_addr_v6};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
@@ -217,6 +218,134 @@ pub struct DnsCfg {
     pub cipher: Arc<cns_core::crypto::CuteBiCipher>,
 }
 
+/// 一条复用的 DNS 会话。
+///
+/// 服务端 `handle_dns_tcp_over_udp` 本来就是**单连接多查询**（一问一答循环，
+/// 满 `MAX_QUERIES_PER_SESSION` 条才关），双向密钥流游标跨查询连续推进。
+/// 客户端以前每条查询都新开一条 TCP —— 每次多花一个建连 RTT + 一个握手 RTT。
+struct DnsConn {
+    stream: tokio::net::TcpStream,
+    /// 客户端 → 服务端方向的累计密钥流游标（与服务端 `in_sub` 对称）
+    out_sub: usize,
+    /// 服务端 → 客户端方向的累计密钥流游标（与服务端 `out_sub` 对称）
+    in_sub: usize,
+    /// 已读出但尚未消费的字节（握手响应后的粘包）
+    pending: VecDeque<u8>,
+}
+
+impl DnsConn {
+    async fn connect(dns: &DnsCfg) -> io::Result<Self> {
+        let (stream, sticky) = crate::outbound::tunnel::CnsClientTunnel::open_dns_session(
+            &dns.upstream,
+            &dns.config,
+            &dns.cipher,
+        )
+        .await?;
+        Ok(Self { stream, out_sub: 0, in_sub: 0, pending: VecDeque::from(sticky) })
+    }
+
+    /// 读满 `out`：先吃 `pending`，剩下的从流里一次性补齐。
+    ///
+    /// 不能逐字节 `read_exact(1)` —— 一条应答几百字节就是几百次 syscall。
+    async fn read_exact_from(&mut self, out: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0usize;
+        while filled < out.len() {
+            let Some(b) = self.pending.pop_front() else { break };
+            out[filled] = b;
+            filled += 1;
+        }
+        if filled < out.len() {
+            self.stream.read_exact(&mut out[filled..]).await?;
+        }
+        Ok(())
+    }
+
+    /// 一次完整往返：`[len][query]` → `[len][answer]`，游标跨查询连续。
+    async fn exchange(&mut self, dns: &DnsCfg, query: &[u8]) -> io::Result<Vec<u8>> {
+        // 【必须按服务端相反的顺序做 cipher】
+        //
+        // 服务端 `handle_dns_tcp_over_udp` 先用 `in_sub` 解密 2 字节长度前缀，
+        // 再用同一个游标继续解密报文 —— 两段共用一条连续密钥流。所以客户端
+        // 也必须把 `[长度][报文]` 当成**一整段连续数据**混淆。
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(query);
+        self.out_sub = dns.cipher.crypt_in_place(&mut framed, self.out_sub);
+        self.stream.write_all(&framed).await?;
+        self.stream.flush().await?;
+
+        let mut len_buf = [0u8; 2];
+        self.read_exact_from(&mut len_buf).await?;
+
+        // 【先解密长度前缀，再据此读报文】
+        // 顺序写反会拿密文长度去分配缓冲区，得到天文数字或截断。
+        self.in_sub = dns.cipher.crypt_in_place(&mut len_buf, self.in_sub);
+        let answer_len = u16::from_be_bytes(len_buf) as usize;
+        if answer_len == 0 || answer_len > MAX_DNS_MSG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("DNS 应答长度非法：{answer_len}"),
+            ));
+        }
+        let mut answer = vec![0u8; answer_len];
+        self.read_exact_from(&mut answer).await?;
+        self.in_sub = dns.cipher.crypt_in_place(&mut answer, self.in_sub);
+        Ok(answer)
+    }
+}
+
+/// DNS 会话复用器：一问一答串行，游标严格连续。
+///
+/// # 为什么串行
+///
+/// 服务端那条连接是**顺序**处理查询的（读一条 → 查上游 → 回一条）。客户端
+/// 若并发写多条，应答按顺序回来，就必须按 DNS ID 做多路复用；串行化后
+/// 「写一条、读一条」天然对齐，不需要任何应答匹配逻辑。
+struct DnsSession {
+    conn: tokio::sync::Mutex<Option<DnsConn>>,
+}
+
+impl DnsSession {
+    fn new() -> Self {
+        Self { conn: tokio::sync::Mutex::new(None) }
+    }
+
+    async fn query(&self, dns: &DnsCfg, query: &[u8]) -> io::Result<Vec<u8>> {
+        if query.is_empty() || query.len() > MAX_DNS_MSG {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS 报文长度非法"));
+        }
+        let mut guard = self.conn.lock().await;
+
+        // 复用已有连接；没有就新建。
+        let reused = guard.is_some();
+        if !reused {
+            *guard = Some(DnsConn::connect(dns).await?);
+        }
+        // 借用范围收在块内：出错分支要整体替换 `*guard`，不能与 `conn` 的
+        // 可变借用重叠。
+        let result = {
+            let conn = guard.as_mut().expect("刚建好连接");
+            conn.exchange(dns, query).await
+        };
+        match result {
+            Ok(answer) => Ok(answer),
+            Err(e) => {
+                // 游标可能已错位，这条连接不可再信 —— 丢弃，下次重建。
+                *guard = None;
+                if !reused {
+                    return Err(e);
+                }
+                // 复用连接失败最常见的原因是服务端满 `MAX_QUERIES_PER_SESSION`
+                // 条后主动关闭。重建一条再试一次，避免每 64 条查询丢一个包。
+                let mut fresh = DnsConn::connect(dns).await?;
+                let answer = fresh.exchange(dns, query).await?;
+                *guard = Some(fresh);
+                Ok(answer)
+            }
+        }
+    }
+}
+
 /// 中继本体。
 pub struct UdpBridge {
     /// v4 收发共用 socket：`0.0.0.0:bridge_port`。
@@ -237,6 +366,8 @@ pub struct UdpBridge {
     /// `None` = 不接管 DNS（配置里没给 dns_upstream），此时 :53 仍走
     /// httpUDP 通道 —— 服务端会把包原样发给原始 DNS 地址，境外大概率不可达。
     dns: Option<DnsCfg>,
+    /// DNS 会话复用器：所有 :53 查询共用一条长连接（一问一答串行）。
+    dns_session: Arc<DnsSession>,
 }
 
 impl UdpBridge {
@@ -267,6 +398,7 @@ impl UdpBridge {
             tunnel_tx,
             stats: Arc::new(UdpBridgeStats::default()),
             dns,
+            dns_session: Arc::new(DnsSession::new()),
         })
     }
 
@@ -365,16 +497,16 @@ impl UdpBridge {
         }
     }
 
-    /// 把一条 DNS 查询送进独立 TCP 会话，收到应答后投回原 token。
+    /// 把一条 DNS 查询送进复用会话，收到应答后投回原 token。
     ///
-    /// # 一问一答，一条 TCP
+    /// # 一条长连接，一问一答
     ///
-    /// DNS 是严格的一问一答协议，且单条查询量很小。每条查询开一条 TCP
-    /// （`enable_tfo` 默认开启，首写即建连）比维护长连接 + 长度分帧状态机
-    /// 简单得多，也不会出现「响应错配」—— 一条连接上只可能有一个应答。
+    /// 服务端 `handle_dns_tcp_over_udp` 原生就是「一条连接多查询」：循环读
+    /// `[len][query]`、查上游、回 `[len][answer]`，满 64 条才关。所以客户端
+    /// 只需维护一条长连接（`DnsSession`），查询之间复用，游标连续推进。
     ///
-    /// 代价是每次查询多一次 TCP 握手。实测在移动网络下 `tfo=true` 时
-    /// 首次往返约 300–600 ms，与直连公网 DNS 同量级。
+    /// 以前每条查询新开一条 TCP：每次多花建连 + 握手两个 RTT（实测约
+    /// 560 ms/条），而一条长连接上后续查询只需 1 个 RTT。
     async fn forward_dns(&self, token: [u8; 16], query: &[u8]) -> io::Result<()> {
         let Some(dns) = self.dns.clone() else {
             return Ok(());
@@ -388,9 +520,10 @@ impl UdpBridge {
         let fd6 = self.up6.as_raw_fd();
         // `query` 是借用，必须拷成 owned 才能 move 进 spawn 的任务。
         let query = query.to_vec();
+        let session = Arc::clone(&self.dns_session);
 
         tokio::spawn(async move {
-            match Self::dns_roundtrip(&dns, &query).await {
+            match session.query(&dns, &query).await {
                 Ok(answer) => {
                     stats.to_tunnel.fetch_add(1, Ordering::Relaxed);
                     let Some(app) = app else { return };
@@ -417,86 +550,6 @@ impl UdpBridge {
             }
         });
         Ok(())
-    }
-
-    /// 一次 DNS 往返：建 TCP → 发 `[len][query]` → 读 `[len][answer]`。
-    async fn dns_roundtrip(dns: &DnsCfg, query: &[u8]) -> io::Result<Vec<u8>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        if query.is_empty() || query.len() > MAX_DNS_MSG {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS 报文长度非法"));
-        }
-        let (mut stream, sticky) = crate::outbound::tunnel::CnsClientTunnel::open_dns_session(
-            &dns.upstream,
-            &dns.config,
-            &dns.cipher,
-        )
-        .await?;
-
-        // 【必须按服务端相反的顺序做 cipher】
-        //
-        // 服务端 `handle_dns_tcp_over_udp` 先用 `in_sub` 解密 2 字节长度前缀，
-        // 再用同一个游标继续解密报文 —— 两段共用一条连续密钥流：
-        //
-        //   let mut len_bytes = [in_buf[0], in_buf[1]];
-        //   if !cipher.is_empty() { in_sub = cipher.crypt_in_place(&mut len_bytes, in_sub); }
-        //   ...
-        //   if !cipher.is_empty() { in_sub = cipher.crypt_in_place(&mut query, in_sub); }
-        //
-        // 所以客户端也必须把 `[长度][报文]` 当成**一整段连续数据**混淆，
-        // 不能只混淆报文。只混淆报文会让服务端把明文的前两字节当成长度，
-        // 读出 `invalid DNS message length 12319`（= 0x301F：高字节 0x30 正是
-        // 密文首字节，证明服务端读的是未解密的线上字节）。
-        let mut framed = Vec::with_capacity(2 + query.len());
-        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
-        framed.extend_from_slice(query);
-        // 单向流游标从 0 起：这条 TCP 只承载一次往返。
-        let _ = dns.cipher.crypt_in_place(&mut framed, 0);
-        stream.write_all(&framed).await?;
-        stream.flush().await?;
-
-        // 响应头之后的粘包字节要先消费掉，否则长度前缀会从错误位置开始。
-        //
-        // 顺序是「先吃 pending，不够再从流里补」—— 写反了会永久错位两字节，
-        // 表现为每次查询都拿到一个天文数字的 answer_len。
-        let mut pending = std::collections::VecDeque::from(sticky);
-        let mut len_buf = [0u8; 2];
-        for slot in len_buf.iter_mut() {
-            *slot = match pending.pop_front() {
-                Some(b) => b,
-                None => {
-                    let mut one = [0u8; 1];
-                    stream.read_exact(&mut one).await?;
-                    one[0]
-                }
-            };
-        }
-
-        // 【先解密长度前缀，再据此读报文】
-        // 应答方向与服务端 `out_sub` 对称：`[长度][报文]` 共用一条连续游标。
-        // 顺序写反会拿密文长度去分配缓冲区，得到天文数字或截断。
-        let out_sub = dns.cipher.crypt_in_place(&mut len_buf, 0);
-        let answer_len = u16::from_be_bytes(len_buf) as usize;
-        if answer_len == 0 || answer_len > MAX_DNS_MSG {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("DNS 应答长度非法：{answer_len}"),
-            ));
-        }
-        let mut answer = vec![0u8; answer_len];
-        let mut filled = 0usize;
-        while filled < answer_len {
-            if let Some(b) = pending.pop_front() {
-                answer[filled] = b;
-                filled += 1;
-            } else {
-                stream.read_exact(&mut answer[filled..]).await?;
-                break;
-            }
-        }
-        let _ = stream.shutdown().await;
-        let _ = dns.cipher.crypt_in_place(&mut answer, out_sub);
-        Ok(answer)
     }
 
     /// 查内核 token 表：token → 原始目标。
@@ -1189,5 +1242,65 @@ mod tests {
         write_rtattr_hdr(&mut buf, 0, 20, 1);
         assert_eq!(&buf[0..2], &20u16.to_ne_bytes());
         assert_eq!(&buf[2..4], &1u16.to_ne_bytes());
+    }
+
+    /// 同一条 DNS 会话上连续两条查询，游标必须跨查询连续推进。
+    ///
+    /// 这是复用的全部正确性所在：服务端 `handle_dns_tcp_over_udp` 的
+    /// `in_sub` / `out_sub` 是**跨查询累加**的，客户端游标只要错一位，
+    /// 第二条的长度前缀就会解成天文数字。
+    ///
+    /// 用一个内存里的假服务端复刻同样的分帧与加密顺序，跑两条查询。
+    #[tokio::test]
+    async fn dns_conn_keeps_cursor_across_queries() {
+        use cns_core::crypto::CuteBiCipher;
+        use tokio::net::TcpListener;
+
+        let cipher = CuteBiCipher::new(b"cursor-test-key");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 假服务端：按服务端的顺序解密/加密，游标跨查询累加。
+        let server_cipher = cipher.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut in_sub = 0usize;
+            let mut out_sub = 0usize;
+            for _ in 0..2 {
+                let mut len_buf = [0u8; 2];
+                sock.read_exact(&mut len_buf).await.unwrap();
+                in_sub = server_cipher.crypt_in_place(&mut len_buf, in_sub);
+                let len = u16::from_be_bytes(len_buf) as usize;
+                let mut query = vec![0u8; len];
+                sock.read_exact(&mut query).await.unwrap();
+                in_sub = server_cipher.crypt_in_place(&mut query, in_sub);
+
+                // 应答 = 查询内容原样回显，前缀带一个标记字节
+                let mut answer = vec![b'A'];
+                answer.extend_from_slice(&query);
+                let mut framed = Vec::with_capacity(2 + answer.len());
+                framed.extend_from_slice(&(answer.len() as u16).to_be_bytes());
+                framed.extend_from_slice(&answer);
+                out_sub = server_cipher.crypt_in_place(&mut framed, out_sub);
+                sock.write_all(&framed).await.unwrap();
+            }
+        });
+
+        // 客户端：不经过真实握手，直接拿 TcpStream 建 DnsConn 验证游标逻辑。
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new() };
+        let dns = DnsCfg {
+            upstream: "8.8.8.8:53".to_string(),
+            config: crate::config::ClientConfig::default(),
+            cipher: Arc::new(cipher),
+        };
+
+        let a1 = conn.exchange(&dns, b"query-one").await.unwrap();
+        assert_eq!(a1, b"Aquery-one", "第一条应答错位");
+        let a2 = conn.exchange(&dns, b"query-two").await.unwrap();
+        assert_eq!(a2, b"Aquery-two", "第二条应答错位 —— 游标没跨查询推进");
+
+        server.await.unwrap();
     }
 }
