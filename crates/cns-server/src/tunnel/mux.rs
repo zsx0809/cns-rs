@@ -22,7 +22,7 @@ use crate::config::DialPolicy;
 use crate::outbound::{DirectOutbound, Guard, Resolver};
 use cns_core::crypto::CuteBiCipher;
 use cns_core::protocol::tcp_mux::code;
-use cns_core::protocol::{MuxSessionHandle, MuxStream};
+use cns_core::protocol::MuxSessionHandle;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;

@@ -40,6 +40,7 @@
 //! 而收益集中在「多流竞争同一条慢链路」这个特定场景。先要的是「多条流共享
 //! 一个拥塞窗口」，不是「精确公平」。真出现快流挤死慢流再补窗口。
 
+use crate::crypto::CuteBiCipher;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::HashMap;
 use std::io;
