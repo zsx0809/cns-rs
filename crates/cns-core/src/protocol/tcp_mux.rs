@@ -785,7 +785,6 @@ async fn run_driver(
     }
 
     // 退出：让所有等待者立刻看到会话已死
-    // 退出：让所有等待者立刻看到会话已死
     shared.alive.store(false, Ordering::Release);
     // 【必须清掉新流通知的 sender】`opens.recv()` 要靠所有 sender 释放才
     // 返回 None；不清掉的话服务端 `handle_mux` 的循环会永远挂住。
