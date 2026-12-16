@@ -6,7 +6,7 @@ use cns_client::inbound::{
     Socks5Handshake, UdpAssociates, UdpBridge, UdpRelay,
 };
 use cns_client::logutil::info_throttled;
-use cns_client::outbound::{CnsClientTunnel, MuxTunnel};
+use cns_client::outbound::{CnsClientTunnel, MuxPool, MuxTunnel};
 use cns_core::crypto::CuteBiCipher;
 use cns_core::transport::{create_tcp_listener, tune_tcp_stream, BufferPool, ListenOptions};
 use std::fs;
@@ -137,6 +137,11 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(config);
     let pool = BufferPool::with_cap(config.buffer_pool_cap);
     let stats = Arc::new(Stats::default());
+    // TCP mux 会话池：所有 TCP 会话共享一条隧道。
+    //
+    // 只有 cns 模式启用 —— cx / bd 是逐请求的 HTTP 宏改写，一条连接的目标
+    // 写死在首包里，换不了目标，无法复用。非 cns 模式仍走逐连接握手。
+    let tcp_mux = Arc::new(MuxPool::new(Arc::clone(&config), Arc::clone(&cipher)));
     // TC 侧计数器：在 3c 段被填入。`None` = UDP 未接管（配置关闭或 TC 挂载失败）。
     let mut udp_stats: Option<Arc<cns_client::inbound::UdpBridgeStats>> = None;
     let semaphore = Arc::new(Semaphore::new(CLIENT_MAX_CONCURRENCY));
@@ -404,6 +409,7 @@ async fn main() -> anyhow::Result<()> {
             cipher: Arc::clone(&cipher),
             stats: Arc::clone(&st),
             pool: pool.clone(),
+            tcp_mux: Arc::clone(&tcp_mux),
         };
 
         // UDP relay 独立任务：与 SOCKS5 共享 allowlist
@@ -435,6 +441,7 @@ async fn main() -> anyhow::Result<()> {
             stats: st,
             // 每个监听器共享同一个底层池（BufferPool 内部是 Arc）
             pool: pool.clone(),
+            tcp_mux: Arc::clone(&tcp_mux),
         };
         handles.push(tokio::spawn(run_tproxy_listener(
             listener,
@@ -590,14 +597,8 @@ async fn handle_socks5(
         Ok(Socks5Command::Connect { target }) => {
             rt.stats.socks_tcp.fetch_add(1, Ordering::Relaxed);
             let logged = target.clone();
-            if let Err(e) = CnsClientTunnel::handle_tcp_proxy(
-                stream,
-                target,
-                (*rt.config).clone(),
-                (*rt.cipher).clone(),
-                rt.pool,
-            )
-            .await
+            if let Err(e) =
+                proxy_tcp_session(stream, target, &rt, Vec::new()).await
             {
                 debug!("SOCKS5 CONNECT {logged} ended: {e}");
             }
@@ -803,15 +804,8 @@ async fn run_tproxy_listener(
                             };
 
                             let logged = target.clone();
-                            if let Err(e) = CnsClientTunnel::handle_tcp_proxy_with_prefill(
-                                stream,
-                                target,
-                                (*session_rt.config).clone(),
-                                (*session_rt.cipher).clone(),
-                                session_rt.pool,
-                                peek_buf,
-                            )
-                            .await
+                            if let Err(e) =
+                                proxy_tcp_session(stream, target, &session_rt, peek_buf).await
                             {
                                 // 会话异常结束（隧道中途失败）属故障，简略模式保留。
                                 cns_client::logutil::warn_throttled(
@@ -845,6 +839,39 @@ async fn run_tproxy_listener(
     }
 }
 
+/// 一条本地 TCP 会话的统一出口：cns 模式走 mux 隧道，其余走逐连接握手。
+///
+/// # 为什么在这里分流而不是在各 inbound 里
+///
+/// tproxy 与 SOCKS5 两条入站都要做同样的判断，散在两处就会出现「一条改了
+/// 另一条忘了」。分流的唯一判据是 `outbound_mode`：`cx` / `bd` 的目标地址
+/// 写死在每连接的 HTTP 宏首包里，无法复用同一条隧道。
+async fn proxy_tcp_session<S>(
+    local_stream: S,
+    target: String,
+    rt: &Runtime,
+    client_prefill: Vec<u8>,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    if rt.config.outbound_mode.eq_ignore_ascii_case("cns") {
+        return rt
+            .tcp_mux
+            .proxy_tcp(local_stream, &target, rt.config.timeout(), &rt.pool, client_prefill)
+            .await;
+    }
+    CnsClientTunnel::handle_tcp_proxy_with_prefill(
+        local_stream,
+        target,
+        (*rt.config).clone(),
+        (*rt.cipher).clone(),
+        rt.pool.clone(),
+        client_prefill,
+    )
+    .await
+}
+
 /// 每个入站会话共享的运行时上下文（避免 handler 参数爆炸）
 #[derive(Clone)]
 struct Runtime {
@@ -852,6 +879,8 @@ struct Runtime {
     cipher: Arc<CuteBiCipher>,
     stats: Arc<Stats>,
     pool: BufferPool,
+    /// TCP 侧的 mux 会话池（共享一条隧道，只有 cns 模式有效）
+    tcp_mux: Arc<MuxPool>,
 }
 
 /// 活跃会话计数守卫（持有 Arc 克隆，避免与闭包内的其它使用冲突）

@@ -314,6 +314,24 @@ async fn dispatch(
             .map_err(|_| anyhow::anyhow!("dial {target_host} timed out"))??;
             pump_tcp_stream_with_pool(stream, target, ctx.cipher.clone(), idle, &ctx.pool).await?;
         }
+        SessionType::TcpMux => {
+            debug!("TCP mux tunnel [{peer_addr}]");
+            crate::tunnel::handle_mux(
+                stream,
+                handshake.remaining_data,
+                crate::tunnel::MuxCtx {
+                    cipher: ctx.cipher.clone(),
+                    guard: ctx.guard,
+                    resolver: Arc::clone(&ctx.resolver),
+                    dial: Arc::clone(&ctx.dial),
+                    enable_tfo: ctx.config.enable_tfo,
+                    idle,
+                    conn_sem: Arc::clone(&ctx.conn_sem),
+                    pool: ctx.pool.clone(),
+                },
+            )
+            .await?;
+        }
         SessionType::Udp => {
             debug!("httpUDP tunnel [{peer_addr}]");
             let socket = DirectOutbound::bind_udp(true).await?;

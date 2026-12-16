@@ -5,6 +5,8 @@ use std::io;
 pub enum SessionType {
     /// 普通 TCP 隧道代理，附带解析出的规范化目标 host (如 "example.com:443" 或 "[2001:db8::1]:22")
     Tcp { target_host: String },
+    /// TCP 多路复用会话：这条连接本身承载多条流，目标写在每条的 `Open` 帧里
+    TcpMux,
     /// UDP 隧道会话 (httpUDP)
     Udp,
     /// DNS 优化查询 (:53 端口)
@@ -313,6 +315,13 @@ impl HandshakeParser {
         if self.enable_dns_tcp_over_udp && formatted_host.ends_with(":53") {
             Ok(HandshakeResult {
                 session_type: SessionType::DnsTcpOverUdp { target_host: formatted_host },
+                response_header: Some(resp),
+                remaining_data: remaining.to_vec(),
+            })
+        } else if formatted_host == crate::protocol::MUX_TARGET {
+            // 保留目标地址 = 这条连接承载多条流，目标写在各自的 Open 帧里
+            Ok(HandshakeResult {
+                session_type: SessionType::TcpMux,
                 response_header: Some(resp),
                 remaining_data: remaining.to_vec(),
             })

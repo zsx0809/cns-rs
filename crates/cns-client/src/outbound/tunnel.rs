@@ -18,6 +18,70 @@ use tracing::warn;
 
 pub struct CnsClientTunnel;
 
+/// 拨号到服务端并完成伪装头握手，返回 `(已握手的流, 响应头之后的粘包)`。
+///
+/// # 抽出来的理由
+///
+/// 普通 TCP 会话、DNS 会话、mux 会话三处都要做「拨号 → 写伪装头 → 读响应头
+/// → 校验状态行」。以前 DNS 那条自己复制了一份，mux 再复制一份就是三份 ——
+/// 同一个握手 bug 要修三遍（本仓库历史上正是这样漏过粘包问题的）。
+///
+/// 返回的 `sticky` 是**密文**：它属于该方向密钥流的开头，调用方必须按游标 0
+/// 解密后再用，绝不能丢弃或另起游标。
+pub async fn open_handshake(
+    target_host: &str,
+    config: &ClientConfig,
+    cipher: &CuteBiCipher,
+) -> io::Result<(tokio::net::TcpStream, Vec<u8>)> {
+    let mut server_stream =
+        connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu).await?;
+
+    let handshake_bytes = match config.outbound_mode.to_ascii_lowercase().as_str() {
+        "cx" => format!(
+            "CONNECT {target_host} HTTP/1.1\r\n\
+             Host: {target_host}\r\n\
+             Proxy-Connection: Keep-Alive\r\n\r\n"
+        )
+        .into_bytes(),
+        "bd" => {
+            let whitelist = config.get_bd_whitelist();
+            format!(
+                "CONNECT {target_host}@{whitelist}:443 HTTP/1.1\r\n\
+                 Host: 153.3.236.22:443\r\n\
+                 User-Agent: baiduboxapp\r\n\
+                 With-At: {whitelist}\r\n\
+                 X-T5-Auth: 683556433\r\n\
+                 Proxy-Connection: Keep-Alive\r\n\r\n"
+            )
+            .into_bytes()
+        }
+        _ => {
+            let encrypted = if cipher.is_empty() {
+                target_host.to_string()
+            } else {
+                cipher.encrypt_host(target_host)
+            };
+            config.render_fake_header(&encrypted)
+        }
+    };
+
+    timeout(config.timeout(), server_stream.write_all(&handshake_bytes))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake write timed out"))??;
+
+    let (head, sticky) =
+        read_response_head(&mut server_stream, config.timeout(), config.max_handshake_response())
+            .await?;
+    if !response_is_ok(&head) {
+        let text = String::from_utf8_lossy(&head).to_string();
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("CNS handshake rejected by {}: {}", config.cns_server, text.trim()),
+        ));
+    }
+    Ok((server_stream, sticky.to_vec()))
+}
+
 impl CnsClientTunnel {
     /// 与 CNS 服务端握手，然后建立双向代理泵。
     ///
@@ -229,65 +293,12 @@ impl CnsClientTunnel {
         config: &ClientConfig,
         cipher: &CuteBiCipher,
     ) -> io::Result<(tokio::net::TcpStream, Vec<u8>)> {
-        let mut server_stream =
-            connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu).await?;
-
-        let handshake_bytes = match config.outbound_mode.to_ascii_lowercase().as_str() {
-            "cx" => format!(
-                "CONNECT {dns_upstream} HTTP/1.1\r\n\
-                 Host: {dns_upstream}\r\n\
-                 Proxy-Connection: Keep-Alive\r\n\r\n"
-            )
-            .into_bytes(),
-            "bd" => {
-                let whitelist = config.get_bd_whitelist();
-                format!(
-                    "CONNECT {dns_upstream}@{whitelist}:443 HTTP/1.1\r\n\
-                     Host: 153.3.236.22:443\r\n\
-                     User-Agent: baiduboxapp\r\n\
-                     With-At: {whitelist}\r\n\
-                     X-T5-Auth: 683556433\r\n\
-                     Proxy-Connection: Keep-Alive\r\n\r\n"
-                )
-                .into_bytes()
-            }
-            _ => {
-                let encrypted = if cipher.is_empty() {
-                    dns_upstream.to_string()
-                } else {
-                    cipher.encrypt_host(dns_upstream)
-                };
-                config.render_fake_header(&encrypted)
-            }
-        };
-
-        timeout(config.timeout(), server_stream.write_all(&handshake_bytes))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS handshake write timed out"))??;
-
-        let (head, sticky) = read_response_head(
-            &mut server_stream,
-            config.timeout(),
-            config.max_handshake_response(),
-        )
-        .await?;
-        if !response_is_ok(&head) {
-            let text = String::from_utf8_lossy(&head).to_string();
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("DNS handshake rejected: {}", text.trim()),
-            ));
-        }
         // 服务端在 `build_response` 里对非 CONNECT 请求会回
         // `Transfer-Encoding: chunked`，但那只是握手响应的装饰 ——
         // `handle_dns_tcp_over_udp` 之后直接按 `[2字节长度][DNS报文]` 读写裸流，
         // 不会真的做 chunked 编码。所以响应头之后若粘了字节，那**就是**
         // 第一个应答的开头，不能丢，交给调用方按帧解析。
-        if !sticky.is_empty() {
-            // 暂存到返回值里：`open_dns_session` 的调用方需要它才能正确分帧。
-            return Ok((server_stream, sticky.to_vec()));
-        }
-        Ok((server_stream, Vec::new()))
+        open_handshake(dns_upstream, config, cipher).await
     }
 }
 
