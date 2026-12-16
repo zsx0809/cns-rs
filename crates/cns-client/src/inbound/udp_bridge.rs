@@ -1371,8 +1371,11 @@ mod tests {
     /// 重启即恢复。这条钉住「有界」这个不变量。
     ///
     /// 用一个只收不回的假服务端模拟半开：它读走查询但永不写应答。
+    ///
+    /// 注意测的是 `DnsSession::query` 而不是裸 `exchange` —— 超时是在
+    /// query 层施加的（连接槽归 query 管，超时后要负责把坏连接清掉）。
     #[tokio::test]
-    async fn dns_exchange_times_out_on_half_open_connection() {
+    async fn dns_query_times_out_on_half_open_connection() {
         use cns_core::crypto::CuteBiCipher;
         use tokio::net::TcpListener;
 
@@ -1388,23 +1391,33 @@ mod tests {
         });
 
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let mut conn = DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new() };
+        let conn = DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new() };
+        // cns_server 指向一个必然被拒的端口：超时后会走「重建再试一次」那条
+        // 路径，这里让它立刻失败，测试耗时就只剩一次 DNS_OP_TIMEOUT。
+        let mut cfg = crate::config::ClientConfig::default();
+        cfg.cns_server = "127.0.0.1:1".to_string();
         let dns = DnsCfg {
             upstream: "8.8.8.8:53".to_string(),
-            config: crate::config::ClientConfig::default(),
+            config: cfg,
             cipher: Arc::new(CuteBiCipher::new(b"k")),
         };
 
-        // 用与生产同一个上界：必须在 DNS_OP_TIMEOUT 内返回，不能挂 30 秒
+        // 预置一条已建立的连接，模拟「复用到半开连接」的真实路径
+        let session = DnsSession { conn: tokio::sync::Mutex::new(Some(conn)) };
+
         let started = Instant::now();
-        let res = timeout(DNS_OP_TIMEOUT, conn.exchange(&dns, b"query")).await;
+        let res = session.query(&dns, b"query").await;
         let elapsed = started.elapsed();
 
-        let inner = res.expect("exchange 必须在 DNS_OP_TIMEOUT 内返回，不能永久挂住");
-        assert!(inner.is_err(), "半开连接必须报错，而不是返回应答");
+        assert!(res.is_err(), "半开连接必须报错，而不是返回应答");
         assert!(
             elapsed < Duration::from_secs(10),
-            "超时保护没生效：花了 {elapsed:?}"
+            "超时保护没生效：花了 {elapsed:?}（应在上界内返回）"
+        );
+        // 坏连接必须已被清掉，否则下一条查询还会复用它、继续卡住
+        assert!(
+            session.conn.lock().await.is_none(),
+            "超时后必须丢弃那条半开连接"
         );
     }
 }
