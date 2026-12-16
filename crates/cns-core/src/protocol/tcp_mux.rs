@@ -334,8 +334,13 @@ struct SessionShared {
     pending_rx: Mutex<HashMap<u32, mpsc::UnboundedReceiver<StreamEvent>>>,
     /// 等待 `OpenOk` / `OpenFail` 的客户端建流请求
     pending_opens: Mutex<HashMap<u32, oneshot::Sender<Result<(), (u8, String)>>>>,
-    /// 服务端：新流通知（客户端为 None）
-    accept_tx: Option<mpsc::UnboundedSender<OpenRequest>>,
+    /// 服务端：新流通知（客户端为 None）。
+    ///
+    /// 包 `Mutex<Option<..>>` 是为了 driver 退出时能把它 `take()` 掉：
+    /// `opens.recv()` 要靠所有 sender 释放才返回 `None`，而这个 sender 又
+    /// 被 `SessionShared` 持有 —— 不主动清掉，服务端的 `handle_mux` 循环会
+    /// 永远挂住，跟着泄漏一个会话名额。
+    accept_tx: Mutex<Option<mpsc::UnboundedSender<OpenRequest>>>,
     next_id: AtomicU32,
     alive: AtomicBool,
 }
@@ -360,7 +365,7 @@ impl MuxSessionHandle {
             streams: Mutex::new(HashMap::new()),
             pending_rx: Mutex::new(HashMap::new()),
             pending_opens: Mutex::new(HashMap::new()),
-            accept_tx,
+            accept_tx: Mutex::new(accept_tx),
             next_id: AtomicU32::new(1),
             alive: AtomicBool::new(true),
         });
@@ -780,7 +785,13 @@ async fn run_driver(
     }
 
     // 退出：让所有等待者立刻看到会话已死
+    // 退出：让所有等待者立刻看到会话已死
     shared.alive.store(false, Ordering::Release);
+    // 【必须清掉新流通知的 sender】`opens.recv()` 要靠所有 sender 释放才
+    // 返回 None；不清掉的话服务端 `handle_mux` 的循环会永远挂住。
+    if let Ok(mut g) = shared.accept_tx.lock() {
+        *g = None;
+    }
     let waiting: Vec<(u32, oneshot::Sender<Result<(), (u8, String)>>)> = shared
         .pending_opens
         .lock()
@@ -867,16 +878,20 @@ fn handle_frame(frame: MuxFrame, shared: &SessionShared) {
             if let Ok(mut p) = shared.pending_rx.lock() {
                 p.insert(id, ev_rx);
             }
-            match &shared.accept_tx {
-                Some(tx) => {
-                    if tx.send(OpenRequest { stream_id: id, target }).is_err() {
-                        // 上层已经走了，没人会处理这条流
-                        if let Ok(mut m) = shared.streams.lock() {
-                            m.remove(&id);
-                        }
-                        if let Ok(mut p) = shared.pending_rx.lock() {
-                            p.remove(&id);
-                        }
+            let accepted = shared
+                .accept_tx
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|tx| tx.send(OpenRequest { stream_id: id, target }).is_ok()));
+            match accepted {
+                Some(true) => {}
+                Some(false) => {
+                    // 上层已经走了，没人会处理这条流
+                    if let Ok(mut m) = shared.streams.lock() {
+                        m.remove(&id);
+                    }
+                    if let Ok(mut p) = shared.pending_rx.lock() {
+                        p.remove(&id);
                     }
                 }
                 None => {
