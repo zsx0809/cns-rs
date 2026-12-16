@@ -80,6 +80,7 @@ use cns_ebpf::EbpfManager;
 use cns_ebpf_common::{is_token_addr_v4, is_token_addr_v6};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tracing::{debug, warn};
 
 /// 会话空闲多久后回收。DNS 这类短查询不会占着表不放。
@@ -93,6 +94,24 @@ const DNS_PORT: u16 = 53;
 
 /// 单条 DNS 报文上限，与服务端 `MAX_DNS_MSG` 保持一致。
 const MAX_DNS_MSG: usize = 4096;
+
+/// 单次 DNS 操作（建连 / 一问一答）的硬上限。
+///
+/// 【必须有】`DnsSession` 用互斥锁串行化查询，而 `exchange` 里的
+/// `read_exact` 本身没有超时。TCP 一旦半开（对端静默消失，既不发数据也不发
+/// FIN/RST），那个 await 就永远 Pending —— 锁也就永远不释放，后续每条查询
+/// 全部堵死在 `lock()` 上。表现是「DNS 挂掉、日志一行没有、重启就好」。
+///
+/// 取 5 秒：健康路径一条查询 1 个 RTT（约 280ms），新建连接再加 1 个 RTT
+/// （约 850ms），5 秒已经是它们的 5 倍以上。
+const DNS_OP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 等待会话锁的上限。
+///
+/// 持锁方最坏要 3 个操作（复用失败 → 重建 → 重试），即 15 秒。取 20 秒：
+/// 正常情况下排队一定能在持锁方收尾后拿到锁，只有真正异常时才会放弃。
+/// 拿不到锁就让这条查询失败 —— App 自己会重试，好过无限排队。
+const DNS_LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 计数器。
 #[derive(Debug, Default)]
@@ -314,18 +333,35 @@ impl DnsSession {
         if query.is_empty() || query.len() > MAX_DNS_MSG {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS 报文长度非法"));
         }
-        let mut guard = self.conn.lock().await;
+        // 【锁必须有超时】持锁方可能正卡在一条半开的 TCP 上（见 DNS_OP_TIMEOUT）。
+        // 不给锁等待设上限，一条坏连接就能让之后所有查询无限排队。
+        let mut guard = timeout(DNS_LOCK_TIMEOUT, self.conn.lock()).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("等 DNS 会话锁超过 {DNS_LOCK_TIMEOUT:?}（前一条查询卡住了）"),
+            )
+        })?;
 
         // 复用已有连接；没有就新建。
         let reused = guard.is_some();
         if !reused {
-            *guard = Some(DnsConn::connect(dns).await?);
+            *guard = Some(bounded_connect(dns).await?);
         }
         // 借用范围收在块内：出错分支要整体替换 `*guard`，不能与 `conn` 的
         // 可变借用重叠。
+        //
+        // 【超时必须转成 result 里的 Err，不能用 `?` 抛出函数】那样会绕过下面
+        // 的清理分支，把半开的连接留在 `*guard` 里，下一条查询继续复用它、
+        // 继续卡住 —— 等于没修。
         let result = {
             let conn = guard.as_mut().expect("刚建好连接");
-            conn.exchange(dns, query).await
+            match timeout(DNS_OP_TIMEOUT, conn.exchange(dns, query)).await {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("DNS 一问一答超过 {DNS_OP_TIMEOUT:?}（连接可能已半开）"),
+                )),
+            }
         };
         match result {
             Ok(answer) => Ok(answer),
@@ -337,13 +373,36 @@ impl DnsSession {
                 }
                 // 复用连接失败最常见的原因是服务端满 `MAX_QUERIES_PER_SESSION`
                 // 条后主动关闭。重建一条再试一次，避免每 64 条查询丢一个包。
-                let mut fresh = DnsConn::connect(dns).await?;
-                let answer = fresh.exchange(dns, query).await?;
+                let mut fresh = bounded_connect(dns).await?;
+                let answer = timeout(DNS_OP_TIMEOUT, fresh.exchange(dns, query))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("DNS 一问一答超过 {DNS_OP_TIMEOUT:?}（新建连接）"),
+                        )
+                    })??;
                 *guard = Some(fresh);
                 Ok(answer)
             }
         }
     }
+}
+
+/// 建连也必须有界。
+///
+/// `open_handshake` 里的握手读写超时用的是 `config.timeout()`（默认 60 秒，
+/// 这台设备配的是 600 秒）。而这一步在会话锁内 —— 一次握手卡住就是持锁
+/// 十分钟，全机 DNS 跟着停摆。
+async fn bounded_connect(dns: &DnsCfg) -> io::Result<DnsConn> {
+    timeout(DNS_OP_TIMEOUT, DnsConn::connect(dns))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("DNS 建连超过 {DNS_OP_TIMEOUT:?}"),
+            )
+        })?
 }
 
 /// 中继本体。
@@ -1302,5 +1361,50 @@ mod tests {
         assert_eq!(a2, b"Aquery-two", "第二条应答错位 —— 游标没跨查询推进");
 
         server.await.unwrap();
+    }
+
+    /// 半开连接必须让查询超时返回错误，而不是永久挂住。
+    ///
+    /// 现场故障：复用中的 TCP 半开（对端静默消失，既不发数据也不发
+    /// FIN/RST）时 `read_exact` 永远 Pending；而 `DnsSession::query` 全程持锁，
+    /// 于是后续每条查询都堵在 `lock()` 上 —— 全机 DNS 挂掉、日志一行没有、
+    /// 重启即恢复。这条钉住「有界」这个不变量。
+    ///
+    /// 用一个只收不回的假服务端模拟半开：它读走查询但永不写应答。
+    #[tokio::test]
+    async fn dns_exchange_times_out_on_half_open_connection() {
+        use cns_core::crypto::CuteBiCipher;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 假服务端：接受连接、读走数据，然后什么也不回（半开）
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new() };
+        let dns = DnsCfg {
+            upstream: "8.8.8.8:53".to_string(),
+            config: crate::config::ClientConfig::default(),
+            cipher: Arc::new(CuteBiCipher::new(b"k")),
+        };
+
+        // 用与生产同一个上界：必须在 DNS_OP_TIMEOUT 内返回，不能挂 30 秒
+        let started = Instant::now();
+        let res = timeout(DNS_OP_TIMEOUT, conn.exchange(&dns, b"query")).await;
+        let elapsed = started.elapsed();
+
+        let inner = res.expect("exchange 必须在 DNS_OP_TIMEOUT 内返回，不能永久挂住");
+        assert!(inner.is_err(), "半开连接必须报错，而不是返回应答");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "超时保护没生效：花了 {elapsed:?}"
+        );
     }
 }

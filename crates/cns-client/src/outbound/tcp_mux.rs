@@ -55,8 +55,22 @@ impl MuxPool {
     }
 
     /// 取得一条可用的会话（没有就建）。
+    ///
+    /// # 为什么要给锁等待设上限
+    ///
+    /// `build_session` 在锁内做（互斥是必需的：流量突发时几十个任务同时发现
+    /// 会话死了，不互斥就会建出几十条隧道）。但锁内只要有 await，持锁方一卡
+    /// 住，其余全部堵在 `lock()` 上。所以锁等待与锁内的建连各自都有上界。
     async fn ensure_session(&self) -> io::Result<MuxSessionHandle> {
-        let mut guard = self.session.lock().await;
+        // 持锁方最坏要走完一次建连（10 秒），等 15 秒足够。
+        let mut guard = tokio::time::timeout(Duration::from_secs(15), self.session.lock())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "等 mux 会话锁超时（前一次建连卡住了）",
+                )
+            })?;
         if let Some(s) = guard.as_ref() {
             if s.is_alive() {
                 return Ok(s.clone());
@@ -70,8 +84,27 @@ impl MuxPool {
 
     async fn build_session(&self) -> io::Result<MuxSessionHandle> {
         let started = std::time::Instant::now();
-        info!("mux session: dialing {} (tfo={}, mtu={})", self.config.cns_server, self.config.enable_tfo, self.config.tun_mtu);
-        let (stream, prefill) = open_handshake(MUX_TARGET, &self.config, &self.cipher).await?;
+        info!(
+            "mux session: dialing {} (tfo={}, mtu={})",
+            self.config.cns_server, self.config.enable_tfo, self.config.tun_mtu
+        );
+        // 【必须有界】本函数在会话锁内被调用，而 `open_handshake` 的读写超时
+        // 用的是 `config.timeout()`（这台设备是 600 秒）。握手一旦卡住就是
+        // 持锁十分钟 —— 期间所有新建 TCP 连接全部堵在 `ensure_session` 上，
+        // 表现成「突然全站连不上、日志一行没有」。
+        //
+        // 取 10 秒：健康路径建连 + 握手共 2 个 RTT（约 570ms），10 秒是它的
+        // 17 倍，足够覆盖跨境链路的正常抖动。
+        const SESSION_BUILD_TIMEOUT: Duration = Duration::from_secs(10);
+        let (stream, prefill) =
+            tokio::time::timeout(SESSION_BUILD_TIMEOUT, open_handshake(MUX_TARGET, &self.config, &self.cipher))
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("mux 握手超过 {SESSION_BUILD_TIMEOUT:?}"),
+                    )
+                })??;
         info!("mux session ready in {:?}", started.elapsed());
         Ok(MuxSessionHandle::client(
             stream,
@@ -95,7 +128,16 @@ impl MuxPool {
                     debug!("mux open {target} failed on dead session ({e}), rebuilding");
                     session.close();
                     let fresh = {
-                        let mut guard = self.session.lock().await;
+                        // 与 `ensure_session` 同一把锁、同一套超时口径
+                        let mut guard =
+                            tokio::time::timeout(Duration::from_secs(15), self.session.lock())
+                                .await
+                                .map_err(|_| {
+                                    io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "等 mux 会话锁超时（前一次建连卡住了）",
+                                    )
+                                })?;
                         let s = self.build_session().await?;
                         *guard = Some(s.clone());
                         s
