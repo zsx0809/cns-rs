@@ -7,8 +7,8 @@ pub use handshake::{
     HandshakeResult, SessionType, MAX_HANDSHAKE_BYTES, MIN_HTTP_PROBE_LEN,
 };
 pub use tcp_mux::{
-    code, FrameKind, MuxCodec, MuxFrame, MuxSessionHandle, MuxStream, FRAME_HEADER_LEN,
-    MAX_FRAME_PAYLOAD, MUX_TARGET, OPEN_TIMEOUT,
+    code, read_preamble, read_status, write_preamble, write_status, MuxSessionHandle, MuxStream,
+    MUX_TARGET, OPEN_TIMEOUT,
 };
 pub use udp_frame::{
     canonicalize_addr, canonicalize_ip, HttpUdpCodec, UdpPacket, HEADER_LEN_V4, HEADER_LEN_V6,

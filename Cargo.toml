@@ -42,8 +42,15 @@ tokio = { version = "1", default-features = false, features = [
     "io-util",
     "signal",
 ] }
-tokio-util = { version = "0.7", features = ["codec"] }
+tokio-util = { version = "0.7", features = ["codec", "compat"] }
 bytes = "1"
+# 成熟的流多路复用实现（HashiCorp yamux 规范）。
+# 自研 mux 的流控是有界 channel + 溢出 Rst，属于错误恢复而非背压；
+# yamux 用每流接收窗口做真背压，接收方不读时发送方窗口耗尽自动停。
+yamux = "0.14"
+# yamux 的 Stream/Connection 走 futures::io；我们只需要 trait 名来做适配器，
+# 不引整个 futures（它的默认 feature 会带进一堆用不到的 executor）。
+futures-io = "0.3"
 socket2 = { version = "0.6", features = ["all"] }
 # base64 0.23 默认开 simd-unsafe：本仓库只用它编解码几十字节的 host 串，
 # 拿不到 SIMD 的收益，没必要把 unsafe 路径编进静态二进制。

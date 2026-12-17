@@ -1,28 +1,28 @@
-//! TCP 多路复用会话（服务端）。
+//! TCP 多路复用会话（服务端，基于 yamux）。
 //!
 //! # 为什么
 //!
-//! 一条隧道承载多条流，每条流通过 `Open` 帧带自己的目标地址。客户端不再
-//! 为每个本地连接各付一次「拨号 + HTTP 伪装头握手」的 2 个 RTT，所有流共享
-//! 同一条 TCP 的拥塞窗口。
+//! 一条隧道承载多条流，每条流通过开头的**目标前言**带自己的目标地址。
+//! 客户端不再为每个本地连接各付一次「拨号 + HTTP 伪装头握手」的 2 个 RTT，
+//! 所有流共享同一条 TCP 的拥塞窗口。
 //!
 //! # 接线
 //!
 //! `serve.rs` 的 `dispatch` 看到 `SessionType::TcpMux` 就调 [`handle_mux`]。
-//! 本模块只负责「收 `Open` → 连目标 → 把流交给 pump」，拨号策略、SSRF 守卫、
-//! 并发上限全部沿用调用方传进来的 `ServerCtx`，与普通 TCP 会话完全一致。
+//! 本模块只负责「收流 → 读目标 → 连目标 → 回状态 → 把流交给 pump」，
+//! 拨号策略、SSRF 守卫、并发上限全部沿用调用方传进来的 `MuxCtx`。
 //!
 //! # 并发上限
 //!
 //! 一条 mux 隧道里可以有任意多条流，所以每条流也要占一个并发名额 —— 否则
 //! 一条隧道就能绕过 `max_connections`。这里用 `conn_sem` 的 permit 做闸门，
-//! 拿不到就回 `OpenFail(LIMIT_EXCEEDED)` 而不是静默丢弃。
+//! 拿不到就回 `LIMIT_EXCEEDED` 而不是静默丢弃。
 
 use crate::config::DialPolicy;
 use crate::outbound::{DirectOutbound, Guard, Resolver};
 use cns_core::crypto::CuteBiCipher;
 use cns_core::protocol::tcp_mux::code;
-use cns_core::protocol::MuxSessionHandle;
+use cns_core::protocol::{read_preamble, write_status, MuxSessionHandle, MuxStream};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -32,14 +32,13 @@ use tracing::{debug, warn};
 /// 一条 mux 隧道允许的并发流上限。
 ///
 /// 256：单条隧道里同时开着 256 条 TCP 流已经远超手机端真实需求（客户端
-/// 全局并发保护就是 2048，跨多条隧道分摊）。超限的流回 `OpenFail`，
-/// 客户端会立刻收到明确拒绝而不是无限等待。
+/// 全局并发保护就是 2048，跨多条隧道分摊）。
 const MAX_STREAMS_PER_TUNNEL: usize = 256;
 
 /// 单条流连目标的上限。
 ///
-/// 必须小于客户端 `OPEN_TIMEOUT`（15 s）：服务端先超时并回 `OpenFail`，
-/// 客户端拿到的是「目标连不上」这个准确原因，而不是笼统的「开流超时」。
+/// 必须小于客户端 `OPEN_TIMEOUT`（15 s）：服务端先超时并回状态，客户端拿到
+/// 的是「目标连不上」这个准确原因，而不是笼统的「开流超时」。
 const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一条 mux 隧道需要的服务端依赖。
@@ -65,19 +64,24 @@ pub async fn handle_mux(
     prefill: Vec<u8>,
     ctx: MuxCtx,
 ) -> anyhow::Result<()> {
-    let (session, mut opens) =
-        MuxSessionHandle::server(stream, ctx.cipher.clone(), prefill, ctx.idle);
+    let session = MuxSessionHandle::server(stream, ctx.cipher.clone(), prefill);
 
     let ctx = Arc::new(ctx);
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    while let Some(req) = opens.recv().await {
-        let id = req.stream_id;
-        let target = req.target;
+    while let Some(accepted) = session.accept().await {
+        let stream = match accepted {
+            Ok(s) => s,
+            Err(e) => {
+                debug!("mux accept 失败: {e}");
+                continue;
+            }
+        };
 
         if active.load(std::sync::atomic::Ordering::Acquire) >= MAX_STREAMS_PER_TUNNEL {
-            warn!("mux 隧道并发流已达上限 {MAX_STREAMS_PER_TUNNEL}，拒绝流 {id}（{target}）");
-            let _ = session.open_fail(id, code::LIMIT_EXCEEDED, "too many streams").await;
+            warn!("mux 隧道并发流已达上限 {MAX_STREAMS_PER_TUNNEL}，拒绝新流");
+            // 这条流还没读前言，直接丢弃 —— yamux 会向对端发 RST。
+            drop(stream);
             continue;
         }
 
@@ -86,22 +90,21 @@ pub async fn handle_mux(
         let permit = match Arc::clone(&ctx.conn_sem).try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                // `slot` 在这里 drop，名额自动归还
-                let _ = session.open_fail(id, code::LIMIT_EXCEEDED, "server busy").await;
+                drop(slot);
+                drop(stream);
                 continue;
             }
         };
 
-        // 【必须立刻 spawn】连目标最慢要 10 秒。若在这个循环里 await，
-        // 一个卡住的目标会把后面所有 Open 一起堵死 —— 客户端所有流同时
-        // 超时，体感就是「突然断网」。这里只做取流 + 占名额 + spawn。
-        let session = session.clone();
+        // 【必须立刻 spawn】读前言 + 连目标最慢要 10 秒。若在这个循环里 await，
+        // 一个卡住的目标会把后面所有流一起堵死 —— 客户端所有流同时超时，
+        // 体感就是「突然断网」。这里只做取流 + 占名额 + spawn。
         let ctx = Arc::clone(&ctx);
         tokio::spawn(async move {
             let _slot = slot;
             let _permit = permit;
-            if let Err(e) = run_stream(&session, &ctx, id, &target).await {
-                debug!("mux 流 {id}（{target}）结束: {e}");
+            if let Err(e) = run_stream(stream, &ctx).await {
+                debug!("mux 流结束: {e}");
             }
         });
     }
@@ -109,17 +112,24 @@ pub async fn handle_mux(
     Ok(())
 }
 
-/// 跑一条流：连目标 → 回 `OpenOk` → 双向搬运。
-async fn run_stream(
-    session: &MuxSessionHandle,
-    ctx: &MuxCtx,
-    id: u32,
-    target: &str,
-) -> anyhow::Result<()> {
+/// 跑一条流：读目标前言 → 连目标 → 回状态 → 双向搬运。
+async fn run_stream(mut stream: MuxStream, ctx: &MuxCtx) -> anyhow::Result<()> {
+    let target = match tokio::time::timeout(ctx.idle, read_preamble(&mut stream)).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            debug!("mux 流读目标前言失败: {e}");
+            return Ok(());
+        }
+        Err(_) => {
+            debug!("mux 流读目标前言超时");
+            return Ok(());
+        }
+    };
+
     let dial = tokio::time::timeout(
         STREAM_CONNECT_TIMEOUT,
         DirectOutbound::dial_tcp(
-            target,
+            &target,
             &ctx.guard,
             &ctx.resolver,
             &ctx.dial,
@@ -131,26 +141,21 @@ async fn run_stream(
     let target_stream = match dial {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            debug!("mux 流 {id} 连接 {target} 失败: {e}");
-            let _ = session.open_fail(id, code::CONNECT_REFUSED, &e.to_string()).await;
+            debug!("mux 流连接 {target} 失败: {e}");
+            let _ = write_status(&mut stream, false, code::CONNECT_REFUSED, &e.to_string()).await;
             return Ok(());
         }
         Err(_) => {
-            debug!("mux 流 {id} 连接 {target} 超时");
-            let _ = session.open_fail(id, code::CONNECT_TIMEOUT, "dial timed out").await;
+            debug!("mux 流连接 {target} 超时");
+            let _ = write_status(&mut stream, false, code::CONNECT_TIMEOUT, "dial timed out").await;
             return Ok(());
         }
     };
 
-    let Some(stream) = session.take_stream(id) else {
-        // 客户端已经放弃了这条流（收到 Open 后断开 / 超时）
-        debug!("mux 流 {id} 已被客户端取消");
-        return Ok(());
-    };
-    session.open_ok(id).await?;
+    write_status(&mut stream, true, 0, "").await?;
 
     // 流本身已按帧做过多路复用，这里**不能再加密** —— 加密是隧道级的一次性
-    // 操作，由 driver 独占完成。传空 cipher 走同一份 pump 实现。
+    // 操作，由 XorStream 独占完成。传空 cipher 走同一份 pump 实现。
     cns_core::transport::pump_bidirectional(
         stream,
         target_stream,
@@ -207,10 +212,10 @@ mod tests {
 
     #[test]
     fn stream_connect_timeout_is_below_client_open_timeout() {
-        // 服务端必须先于客户端超时并回 OpenFail，否则客户端只能拿到笼统的
+        // 服务端必须先于客户端超时并回状态，否则客户端只能拿到笼统的
         // 「开流超时」，分不清是目标连不上还是隧道坏了。
         assert!(
-            STREAM_CONNECT_TIMEOUT < cns_core::protocol::tcp_mux::OPEN_TIMEOUT,
+            STREAM_CONNECT_TIMEOUT < cns_core::protocol::OPEN_TIMEOUT,
             "服务端连目标超时必须小于客户端 OPEN_TIMEOUT"
         );
     }

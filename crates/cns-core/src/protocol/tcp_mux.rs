@@ -1,86 +1,69 @@
-//! TCP 隧道多路复用（mux）协议。
+//! TCP 隧道多路复用（基于 yamux）。
 //!
-//! # 为什么要有
+//! # 为什么换 yamux
 //!
-//! 现在每建一条 TCP 会话都要「拨号 + HTTP 伪装头握手」—— 到境外 VPS 是
-//! 1 个 RTT，握手再 1 个 RTT，固定 500ms 起步。一条网页连接本身只需要
-//! 几十毫秒，全被这两次往返吃掉。
+//! 自研 mux 的流控是「有界 channel + 满了就 Rst」，那是**错误恢复**不是
+//! **背压**。接收端不读时数据仍然堆在 channel 里，实测 4 小时堆到 malloc
+//! 失败、进程 abort（tombstone: SIGABRT）。
 //!
-//! 更要命的是短连接：一条流独占一条 TCP 连接，每条连接都要重新经历慢启动，
-//! cwnd 从 10 起步，永远涨不上去。实测 28 条存量连接里 25 条吞吐只有
-//! 100~120 Kbps，而持续传数据的连接能到 12 Mbps —— 两个数量级的差距
-//! 全部来自「每条流一条连接」这个设计。
+//! yamux（HashiCorp 规范，rust-libp2p 的成熟实现）用**每流接收窗口**做真背压：
+//! 接收方不读 → 窗口耗尽 → 发送方自动停。数据不会堆在任何地方。
 //!
-//! mux 把多条流复用进一条隧道，共享同一个拥塞窗口。
+//! # 我们只保留两件自己写的东西
+//!
+//! 1. **目标地址前置**：yamux 的流是「开流 → 传字节」，没有「开流时指定
+//!    目标」的概念。所以每条流开头加一段应用层前言。
+//! 2. **XOR 混淆适配器**：[`XorStream`] 把 `CuteBiCipher` 的连续密钥流包成
+//!    `futures_io::AsyncRead/AsyncWrite`，喂给 yamux 的 `Connection`。
+//!
+//! # 流内前置协议
+//!
+//! ```text
+//! 客户端 → 服务端： [u16 BE len][target utf8]              （host:port）
+//! 服务端 → 客户端： [u8 ok][u8 code][u16 BE len][msg utf8]
+//! ```
+//!
+//! 服务端拿到 target 才去拨号，拨通回 `ok=1`，失败回 `ok=0` + 错误码与说明 ——
+//! 客户端因此仍能拿到「目标连不上 / 被限制 / 超时」的准确原因，而不是笼统的
+//! 「流被重置」。
 //!
 //! # 帧格式
 //!
-//! ```text
-//!  0        1        2                3                4        5        6        7
-//! +--------+--------+----------------+----------------+--------+--------+--------+--------+
-//! |  type  | flags  |          stream_id (4B)          |        length (2B)        |
-//! +--------+--------+----------------+----------------+--------+--------+--------+--------+
-//! ```
-//!
-//! 全部大端序。`length` 是负载字节数，不含 8 字节帧头。
-//!
-//! # 与密钥流的关系
-//!
-//! 一条隧道上「客户端 → 服务端」方向所有字节共用一条 XOR 密钥流，反方向同理
-//! （见 [`crate::crypto::CuteBiCipher`]）。所以**帧必须被当成一条连续的字节流
-//! 加密**，不能逐帧独立加密 —— 那样游标立刻错位。
-//!
-//! 本模块只负责**明文帧**的编解码。加密由独占 socket 的那一个写任务完成，
-//! 这也是协议层不提供任何「多写者」入口的原因。
-//!
-//! # 没有流控
-//!
-//! 这里没有 per-stream 接收窗口，也没有拥塞控制。理由：隧道本身是一条 TCP，
-//! 底层已经在做窗口管理与拥塞控制；mux 层再叠一套只会引入几千行复杂度，
-//! 而收益集中在「多流竞争同一条慢链路」这个特定场景。先要的是「多条流共享
-//! 一个拥塞窗口」，不是「精确公平」。真出现快流挤死慢流再补窗口。
+//! 由 yamux 定义（12 字节帧头，Data/WindowUpdate/Ping/GoAway 四种帧），
+//! 不再是自研的 8 字节帧头。
 
 use crate::crypto::CuteBiCipher;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use std::collections::HashMap;
+use futures_io::{AsyncRead as FuturesAsyncRead, AsyncWrite as FuturesAsyncWrite};
+use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use tokio_util::codec::{Decoder, Encoder};
-use tokio_util::sync::PollSender;
-
-/// 帧头长度：`[type 1B][flags 1B][stream_id 4B][length 2B]`
-pub const FRAME_HEADER_LEN: usize = 8;
-
-/// 单帧负载上限。
-///
-/// 16 KiB：一帧能装下常见的 TLS 记录，又不会让单条流长时间霸占隧道写队列。
-/// 同时也是解码时的内存上限 —— 收到声称超过它的长度直接判坏帧，防内存炸弹。
-pub const MAX_FRAME_PAYLOAD: usize = 16 * 1024;
+use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 /// 客户端用来声明「这条隧道是 mux 会话」的保留目标地址。
 ///
-/// # 为什么用保留目标而不是「首字节 = 0x02」分流
+/// 用目标地址做标记而不是「首字节分流」：服务端已有完整的握手解析
+/// （读伪装头 → `HandshakeParser::parse` → 按 `SessionType` 分发），
+/// 老客户端照常工作，服务端只在 `parse` 里多一个判定。
 ///
-/// cns 服务端已经有一套完整的握手解析（读伪装头 → `HandshakeParser::parse`
-/// → 按 `SessionType` 分发）。用目标地址做标记，握手流程、`proxy_key`、
-/// 加密全都不用改，老客户端照常工作，服务端只在 `parse` 里多一个判定。
-///
-/// 用「首字节」分流则要求服务端在握手之前先偷看一个字节，会跟
-/// `read_until_header_end` 的缓冲逻辑打架。
-///
-/// `cns-mux` 不含点，不是合法的 DNS 名字，永远不可能被解析到真实主机 ——
-/// 不会跟任何真实目标撞车。
+/// `cns-mux` 不含点，不是合法 DNS 名字，永远不会跟真实目标撞车。
 pub const MUX_TARGET: &str = "cns-mux:1";
 
-/// `OpenFail` / `Rst` 的错误码。
+/// 开流（含服务端拨号）的等待上限。
+///
+/// 服务端的 `STREAM_CONNECT_TIMEOUT`（10 s）必须小于它，否则客户端只会拿到
+/// 笼统的「开流超时」，分不清是目标连不上还是隧道坏了。
+pub const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 服务端回给客户端的错误码。
 pub mod code {
     /// 连不上目标（DNS 失败 / 拒绝连接）
     pub const CONNECT_REFUSED: u8 = 1;
@@ -92,1007 +75,681 @@ pub mod code {
     pub const CANCELLED: u8 = 4;
 }
 
-/// 帧类型。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FrameKind {
-    /// 请求开流，负载为 UTF-8 目标地址（如 `example.com:443`）
-    Open = 0x01,
-    /// 服务端已连上目标
-    OpenOk = 0x02,
-    /// 服务端拒绝，负载 `[code 1B][可选说明]`
-    OpenFail = 0x03,
-    /// 流数据
-    Data = 0x04,
-    /// 本方向半关闭（不再发数据，仍可收）
-    Fin = 0x05,
-    /// 中止流，负载 `[code 1B][可选说明]`
-    Rst = 0x06,
-    /// 保活探测，负载 `[nonce 8B]`
-    Ping = 0x07,
-    /// 保活回显，负载 `[nonce 8B]`
-    Pong = 0x08,
-}
+/// 目标地址长度上限。`host:port` 撑死几十字节，512 足够且能挡住畸形输入。
+const MAX_TARGET_LEN: usize = 512;
 
-impl FrameKind {
-    fn from_u8(v: u8) -> io::Result<Self> {
-        Ok(match v {
-            0x01 => Self::Open,
-            0x02 => Self::OpenOk,
-            0x03 => Self::OpenFail,
-            0x04 => Self::Data,
-            0x05 => Self::Fin,
-            0x06 => Self::Rst,
-            0x07 => Self::Ping,
-            0x08 => Self::Pong,
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unknown mux frame type: {other:#04x}"),
-                ))
-            }
-        })
-    }
-}
+/// 一条隧道允许的并发流上限。
+///
+/// 与 `cns-server` 的 `MAX_STREAMS_PER_TUNNEL` 一致；这里同时是 yamux 的
+/// `max_num_streams`，超出的开流会被 yamux 直接拒绝。
+const MAX_STREAMS: usize = 256;
 
-/// 一帧。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MuxFrame {
-    pub kind: FrameKind,
-    pub stream_id: u32,
-    pub payload: Bytes,
-}
-
-impl MuxFrame {
-    pub fn new(kind: FrameKind, stream_id: u32, payload: impl Into<Bytes>) -> Self {
-        Self { kind, stream_id, payload: payload.into() }
-    }
-
-    pub fn open(stream_id: u32, target: &str) -> Self {
-        Self::new(FrameKind::Open, stream_id, target.as_bytes().to_vec())
-    }
-
-    pub fn open_ok(stream_id: u32) -> Self {
-        Self::new(FrameKind::OpenOk, stream_id, Vec::new())
-    }
-
-    pub fn open_fail(stream_id: u32, code: u8, msg: &str) -> Self {
-        Self::new(FrameKind::OpenFail, stream_id, pack_code_msg(code, msg))
-    }
-
-    pub fn data(stream_id: u32, payload: impl Into<Bytes>) -> Self {
-        Self::new(FrameKind::Data, stream_id, payload)
-    }
-
-    pub fn fin(stream_id: u32) -> Self {
-        Self::new(FrameKind::Fin, stream_id, Vec::new())
-    }
-
-    pub fn rst(stream_id: u32, code: u8, msg: &str) -> Self {
-        Self::new(FrameKind::Rst, stream_id, pack_code_msg(code, msg))
-    }
-
-    pub fn ping(nonce: u64) -> Self {
-        Self::new(FrameKind::Ping, 0, nonce.to_be_bytes().to_vec())
-    }
-
-    pub fn pong(nonce: u64) -> Self {
-        Self::new(FrameKind::Pong, 0, nonce.to_be_bytes().to_vec())
-    }
-
-    /// `Open` 帧的目标地址。
-    pub fn open_target(&self) -> io::Result<&str> {
-        std::str::from_utf8(&self.payload)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mux Open target is not UTF-8"))
-    }
-
-    /// `OpenFail` / `Rst` 的错误码；负载为空时返回 0。
-    pub fn fail_code(&self) -> u8 {
-        self.payload.first().copied().unwrap_or(0)
-    }
-
-    /// `OpenFail` / `Rst` 的说明文字（可能为空）。
-    pub fn fail_msg(&self) -> &str {
-        if self.payload.len() <= 1 {
-            return "";
-        }
-        std::str::from_utf8(&self.payload[1..]).unwrap_or("")
-    }
-
-    /// `Ping` / `Pong` 的 nonce。
-    pub fn nonce(&self) -> u64 {
-        if self.payload.len() < 8 {
-            return 0;
-        }
-        u64::from_be_bytes([
-            self.payload[0],
-            self.payload[1],
-            self.payload[2],
-            self.payload[3],
-            self.payload[4],
-            self.payload[5],
-            self.payload[6],
-            self.payload[7],
-        ])
-    }
-}
-
-fn pack_code_msg(code: u8, msg: &str) -> Vec<u8> {
-    let mut v = Vec::with_capacity(1 + msg.len());
-    v.push(code);
-    v.extend_from_slice(msg.as_bytes());
-    v
-}
-
-/// 帧编解码器。
-#[derive(Default, Debug)]
-pub struct MuxCodec {
-    /// 已丢弃的坏帧计数，便于上层观测（不刷日志）
-    pub error_count: u64,
-}
-
-impl MuxCodec {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl Decoder for MuxCodec {
-    type Item = MuxFrame;
-    type Error = io::Error;
-
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < FRAME_HEADER_LEN {
-            return Ok(None);
-        }
-        let kind = FrameKind::from_u8(src[0])?;
-        // src[1] 是 flags，当前保留恒 0
-        let stream_id = u32::from_be_bytes([src[2], src[3], src[4], src[5]]);
-        let len = u16::from_be_bytes([src[6], src[7]]) as usize;
-
-        // 【必须校验上限】长度字段是 2 字节，对端声称 65535 时如果不拦，
-        // 一次 reserve 就能把内存推高。协议错乱后无法重新同步，直接判坏帧。
-        if len > MAX_FRAME_PAYLOAD {
-            self.error_count += 1;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("mux frame payload {len} exceeds {MAX_FRAME_PAYLOAD}"),
-            ));
-        }
-
-        let total = FRAME_HEADER_LEN + len;
-        if src.len() < total {
-            src.reserve(total - src.len());
-            return Ok(None);
-        }
-
-        src.advance(FRAME_HEADER_LEN);
-        let payload = src.split_to(len).freeze();
-        Ok(Some(MuxFrame { kind, stream_id, payload }))
-    }
-}
-
-impl Encoder<MuxFrame> for MuxCodec {
-    type Error = io::Error;
-
-    fn encode(&mut self, item: MuxFrame, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        // 超长必须报错而不是 `as u16` 静默截断 —— 截断会污染整条字节流
-        if item.payload.len() > MAX_FRAME_PAYLOAD {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "mux frame payload {} exceeds {MAX_FRAME_PAYLOAD}",
-                    item.payload.len()
-                ),
-            ));
-        }
-        dst.reserve(FRAME_HEADER_LEN + item.payload.len());
-        dst.put_u8(item.kind as u8);
-        dst.put_u8(0); // flags，保留
-        dst.put_u32(item.stream_id);
-        dst.put_u16(item.payload.len() as u16);
-        dst.put_slice(&item.payload);
-        Ok(())
-    }
-}
+/// 会话级接收窗口上限。
+///
+/// yamux 要求 `>= 256 KiB * max_num_streams`（256 × 256 KiB = 64 MiB）。
+/// 这是**上限**不是预分配：每流窗口从 256 KiB 起步、按 BDP 自动增长，
+/// 只有真的在读的流才会把窗口撑大。
+const MAX_CONNECTION_WINDOW: usize = 64 * 1024 * 1024;
 
 // ============================================================================
-//  会话：driver / handle / stream
+//  XOR 适配器
 // ============================================================================
 
-/// 发往 driver 的帧队列容量（帧数）。64 × 16 KiB ≈ 1 MiB 上限。
+/// 把 `CuteBiCipher` 的连续密钥流包成 `futures_io::AsyncRead/AsyncWrite`。
 ///
-/// 【必须是有界队列】无界队列没有背压：本地 socket 读得比隧道写得快时，
-/// 上层 pump 会把整份数据塞进队列，隧道侧还没写完，内存已经涨上去了。
-/// 有界队列让 `poll_write` 在队列满时返回 `Pending`，背压自然传回本地 socket。
-const FRAME_QUEUE: usize = 64;
-
-/// 建流等待服务端 `OpenOk` / `OpenFail` 的上限。
-pub const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// 每条流的入向事件队列容量（帧数）。64 × 16 KiB ≈ 1 MiB 上限。
+/// # 为什么必须唯一读写者
 ///
-/// 【必须是有界的】以前这里是 `unbounded_channel`：driver 收到 `Data` 帧
-/// 就无条件 `send`，永不阻塞。而消费端（`pump_one` 的写方向）在本地 App
-/// 不读数据时会卡在 `write_all` 上最多 `idle`（这台设备 600 秒）。于是
-/// 隧道持续灌入的帧全堆在 channel 里 —— 600 秒 × 隧道吞吐 ≈ 几百 MB，
-/// 最终 malloc 返回 NULL，进程 abort（实测 4 小时后 OOM）。
-///
-/// 有界队列把「本端消费不动」变成显式失败：满了就 Rst 掉这条流，
-/// 让对端立刻回收，而不是无声地吃内存。
-const STREAM_EVENT_QUEUE: usize = 64;
-
-/// 流事件：driver 投给流的数据/控制。
-#[derive(Debug)]
-enum StreamEvent {
-    Data(Bytes),
-    Fin,
-    Rst { code: u8, msg: String },
+/// 一条隧道上「客户端 → 服务端」方向所有字节共用一条 XOR 密钥流，游标按
+/// **字节位置**连续推进。所以读写各自只能有一个游标持有者 —— yamux 的
+/// `Connection` 独占整个 `T`，正好满足这个约束。
+struct XorStream {
+    inner: TcpStream,
+    cipher: CuteBiCipher,
+    /// 入向密钥流游标（对端 → 本端 方向）
+    read_sub: usize,
+    /// 出向密钥流游标（本端 → 对端 方向）
+    write_sub: usize,
+    /// 握手响应之后粘在同一 TCP 段里的密文，已按游标 0 解密，先于 socket 读出
+    prefill: Vec<u8>,
+    prefill_pos: usize,
+    /// `poll_write` 的加密暂存区（避免每次写都分配）
+    scratch: Vec<u8>,
 }
 
-/// 服务端收到 `Open` 帧后交给上层的请求。
-pub struct OpenRequest {
-    pub stream_id: u32,
-    pub target: String,
-}
-
-/// driver 与上层句柄共享的状态。
-struct SessionShared {
-    /// 发帧给 driver（有界 → 背压）
-    tx: mpsc::Sender<MuxFrame>,
-    /// 流表：stream_id → 事件发送端。driver 按它分发入向帧。
-    streams: Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>,
-    /// 尚未被上层取走的流接收端（服务端 `take_stream` 消费）
-    pending_rx: Mutex<HashMap<u32, mpsc::Receiver<StreamEvent>>>,
-    /// 等待 `OpenOk` / `OpenFail` 的客户端建流请求
-    pending_opens: Mutex<HashMap<u32, oneshot::Sender<Result<(), (u8, String)>>>>,
-    /// 服务端：新流通知（客户端为 None）。
-    ///
-    /// 包 `Mutex<Option<..>>` 是为了 driver 退出时能把它 `take()` 掉：
-    /// `opens.recv()` 要靠所有 sender 释放才返回 `None`，而这个 sender 又
-    /// 被 `SessionShared` 持有 —— 不主动清掉，服务端的 `handle_mux` 循环会
-    /// 永远挂住，跟着泄漏一个会话名额。
-    accept_tx: Mutex<Option<mpsc::UnboundedSender<OpenRequest>>>,
-    next_id: AtomicU32,
-    alive: AtomicBool,
-}
-
-/// 会话句柄。克隆廉价，内部全 `Arc`。
-#[derive(Clone)]
-pub struct MuxSessionHandle {
-    shared: Arc<SessionShared>,
-}
-
-impl MuxSessionHandle {
-    fn new(
-        stream: TcpStream,
-        cipher: CuteBiCipher,
-        prefill: Vec<u8>,
-        idle: Duration,
-        accept_tx: Option<mpsc::UnboundedSender<OpenRequest>>,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel::<MuxFrame>(FRAME_QUEUE);
-        let shared = Arc::new(SessionShared {
-            tx,
-            streams: Mutex::new(HashMap::new()),
-            pending_rx: Mutex::new(HashMap::new()),
-            pending_opens: Mutex::new(HashMap::new()),
-            accept_tx: Mutex::new(accept_tx),
-            next_id: AtomicU32::new(1),
-            alive: AtomicBool::new(true),
-        });
-        tokio::spawn(run_driver(stream, cipher, prefill, idle, Arc::clone(&shared), rx));
-        Self { shared }
-    }
-
-    /// 客户端：发起一条承载多条流的隧道。
-    pub fn client(stream: TcpStream, cipher: CuteBiCipher, prefill: Vec<u8>, idle: Duration) -> Self {
-        Self::new(stream, cipher, prefill, idle, None)
-    }
-
-    /// 服务端：接受一条 mux 隧道，返回句柄与 `Open` 请求流。
-    pub fn server(
-        stream: TcpStream,
-        cipher: CuteBiCipher,
-        prefill: Vec<u8>,
-        idle: Duration,
-    ) -> (Self, mpsc::UnboundedReceiver<OpenRequest>) {
-        let (tx, rx) = mpsc::unbounded_channel::<OpenRequest>();
-        (Self::new(stream, cipher, prefill, idle, Some(tx)), rx)
-    }
-
-    pub fn is_alive(&self) -> bool {
-        self.shared.alive.load(Ordering::Acquire)
-    }
-
-    /// 主动作废会话：driver 会随发送端释放而收尾。
-    pub fn close(&self) {
-        self.shared.alive.store(false, Ordering::Release);
-    }
-
-    /// 客户端：开一条流并等对端确认。
-    ///
-    /// 失败（`OpenFail`）返回 `ConnectionRefused`，负载里带上对端给的错误码与说明。
-    pub async fn open_stream(&self, target: &str) -> io::Result<MuxStream> {
-        if !self.is_alive() {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "mux session is dead"));
+impl XorStream {
+    fn new(stream: TcpStream, cipher: CuteBiCipher, prefill: Vec<u8>) -> Self {
+        let mut p = prefill;
+        let mut read_sub = 0usize;
+        if !cipher.is_empty() && !p.is_empty() {
+            read_sub = cipher.crypt_in_place(&mut p, 0);
         }
-        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        // stream_id 0 保留给控制帧；回绕到 0 时跳过。
-        let id = if id == 0 {
-            self.shared.next_id.fetch_add(1, Ordering::Relaxed)
-        } else {
-            id
-        };
-
-        let (ev_tx, ev_rx) = mpsc::channel::<StreamEvent>(STREAM_EVENT_QUEUE);
-        let (ack_tx, ack_rx) = oneshot::channel();
-        {
-            let Ok(mut s) = self.shared.streams.lock() else {
-                return Err(io::Error::other("mux stream table poisoned"));
-            };
-            s.insert(id, ev_tx);
-        }
-        {
-            let Ok(mut p) = self.shared.pending_opens.lock() else {
-                return Err(io::Error::other("mux open table poisoned"));
-            };
-            p.insert(id, ack_tx);
-        }
-
-        // 先把帧发出去再等应答；发送失败要清理两张表
-        if let Err(e) = self.shared.tx.send(MuxFrame::open(id, target)).await {
-            self.forget_stream(id);
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, format!("mux session gone: {e}")));
-        }
-
-        match timeout(OPEN_TIMEOUT, ack_rx).await {
-            Ok(Ok(Ok(()))) => Ok(MuxStream::new(id, Arc::clone(&self.shared), ev_rx)),
-            Ok(Ok(Err((code, msg)))) => {
-                self.forget_stream(id);
-                Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("mux open {target} rejected (code={code}): {msg}"),
-                ))
-            }
-            Ok(Err(_)) => {
-                self.forget_stream(id);
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux session closed while opening"))
-            }
-            Err(_) => {
-                self.forget_stream(id);
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("mux open {target} timed out after {OPEN_TIMEOUT:?}"),
-                ))
-            }
-        }
-    }
-
-    /// 服务端：确认某条流已连上目标。
-    pub async fn open_ok(&self, stream_id: u32) -> io::Result<()> {
-        self.shared
-            .tx
-            .send(MuxFrame::open_ok(stream_id))
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("mux session gone: {e}")))
-    }
-
-    /// 服务端：拒绝某条流。
-    pub async fn open_fail(&self, stream_id: u32, code: u8, msg: &str) -> io::Result<()> {
-        self.forget_stream(stream_id);
-        self.shared
-            .tx
-            .send(MuxFrame::open_fail(stream_id, code, msg))
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("mux session gone: {e}")))
-    }
-
-    /// 服务端：把 driver 已建好的流交给上层。
-    pub fn take_stream(&self, stream_id: u32) -> Option<MuxStream> {
-        let rx = self.shared.pending_rx.lock().ok()?.remove(&stream_id)?;
-        Some(MuxStream::new(stream_id, Arc::clone(&self.shared), rx))
-    }
-
-    fn forget_stream(&self, id: u32) {
-        if let Ok(mut s) = self.shared.streams.lock() {
-            s.remove(&id);
-        }
-        if let Ok(mut p) = self.shared.pending_rx.lock() {
-            p.remove(&id);
-        }
-        if let Ok(mut o) = self.shared.pending_opens.lock() {
-            o.remove(&id);
-        }
-    }
-}
-
-/// 一条复用流，实现 `AsyncRead + AsyncWrite`，可直接交给 `pump_bidirectional`。
-pub struct MuxStream {
-    stream_id: u32,
-    shared: Arc<SessionShared>,
-    /// 写端：tokio 的 `Sender` 没有 `poll_reserve`，包一层 `PollSender` 才能
-    /// 在 `poll_write` 里做真正的背压等待。
-    ///
-    /// 外面再包一层 `Mutex` 是为了 `Sync`：`pump_bidirectional` 要求流是
-    /// `Send + Sync`，而 `PollSender` 内部含 `OwnedPermit`，不保证是 `Sync`。
-    /// 读写都在 `&mut self` 上做，用 `get_mut()` 取，不会真的上锁。
-    tx: Mutex<PollSender<MuxFrame>>,
-    /// 仅用于 Drop 时的「未正常关闭」通知（`PollSender` 拿不到同步 try_send）
-    drop_tx: mpsc::Sender<MuxFrame>,
-    /// `Receiver` 不是 `Sync`，而 `pump_bidirectional` 要求流是 `Send + Sync`。
-    /// 包一层 `Mutex` 即可满足 —— 读写都走 `&mut self`，用 `get_mut()` 拿，
-    /// 不会真的上锁。
-    rx: Mutex<mpsc::Receiver<StreamEvent>>,
-    pending: Bytes,
-    read_done: bool,
-    write_done: bool,
-}
-
-impl MuxStream {
-    fn new(
-        stream_id: u32,
-        shared: Arc<SessionShared>,
-        rx: mpsc::Receiver<StreamEvent>,
-    ) -> Self {
-        let sender = shared.tx.clone();
         Self {
-            stream_id,
-            shared,
-            tx: Mutex::new(PollSender::new(sender.clone())),
-            drop_tx: sender,
-            rx: Mutex::new(rx),
-            pending: Bytes::new(),
-            read_done: false,
-            write_done: false,
+            inner: stream,
+            cipher,
+            read_sub,
+            write_sub: 0,
+            prefill: p,
+            prefill_pos: 0,
+            scratch: Vec::new(),
         }
-    }
-
-    pub fn id(&self) -> u32 {
-        self.stream_id
     }
 }
 
-impl AsyncRead for MuxStream {
+impl FuturesAsyncRead for XorStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
-        loop {
-            if !me.pending.is_empty() {
-                let n = buf.remaining().min(me.pending.len());
-                buf.put_slice(&me.pending[..n]);
-                me.pending.advance(n);
-                return Poll::Ready(Ok(()));
+        // 握手粘包优先：它属于本方向密钥流的开头，必须先吐出去
+        if me.prefill_pos < me.prefill.len() {
+            let n = buf.len().min(me.prefill.len() - me.prefill_pos);
+            buf[..n].copy_from_slice(&me.prefill[me.prefill_pos..me.prefill_pos + n]);
+            me.prefill_pos += n;
+            return Poll::Ready(Ok(n));
+        }
+        let mut rb = ReadBuf::new(buf);
+        match Pin::new(&mut me.inner).poll_read(cx, &mut rb) {
+            Poll::Ready(Ok(())) => {
+                let n = rb.filled().len();
+                if n > 0 && !me.cipher.is_empty() {
+                    me.read_sub = me.cipher.crypt_in_place(&mut buf[..n], me.read_sub);
+                }
+                Poll::Ready(Ok(n))
             }
-            if me.read_done {
-                return Poll::Ready(Ok(())); // EOF
-            }
-            let Ok(rx) = me.rx.get_mut() else {
-                me.read_done = true;
-                return Poll::Ready(Err(io::Error::other("mux stream rx poisoned")));
-            };
-            match rx.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    // driver 已退出：本方向再不会有数据
-                    me.read_done = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Some(StreamEvent::Data(d))) => {
-                    if d.is_empty() {
-                        continue;
-                    }
-                    me.pending = d;
-                }
-                Poll::Ready(Some(StreamEvent::Fin)) => {
-                    me.read_done = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Some(StreamEvent::Rst { code, msg })) => {
-                    me.read_done = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        format!("mux stream reset (code={code}): {msg}"),
-                    )));
-                }
-            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
 
-impl AsyncWrite for MuxStream {
+impl FuturesAsyncWrite for XorStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
-        if me.write_done {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "mux stream write after shutdown",
-            )));
+        me.scratch.clear();
+        me.scratch.extend_from_slice(buf);
+        if !me.cipher.is_empty() {
+            me.cipher.crypt_in_place(&mut me.scratch, me.write_sub);
         }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        // 一帧最多 MAX_FRAME_PAYLOAD；剩下的由调用方（write_all）再来一轮。
-        let n = buf.len().min(MAX_FRAME_PAYLOAD);
-        let frame = MuxFrame::data(me.stream_id, Bytes::copy_from_slice(&buf[..n]));
-        let Ok(tx) = me.tx.get_mut() else {
-            me.write_done = true;
-            return Poll::Ready(Err(io::Error::other("mux stream tx poisoned")));
-        };
-        // 【必须先 reserve 再 send】tokio 的 `Sender` 只提供 async 版 reserve，
-        // 在 `poll_write` 里等不了；`PollSender` 就是为此存在的。
-        match tx.poll_reserve(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(_)) => {
-                me.write_done = true;
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux session gone")))
-            }
-            Poll::Ready(Ok(())) => match tx.send_item(frame) {
-                Ok(()) => Poll::Ready(Ok(n)),
-                Err(_) => {
-                    me.write_done = true;
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "mux session gone",
-                    )))
+        match Pin::new(&mut me.inner).poll_write(cx, &me.scratch) {
+            Poll::Ready(Ok(n)) => {
+                // 只按**实际写出的字节数**推进游标：没写出去的字节下一次
+                // 会从更新后的游标重新加密，不会错位。
+                if n > 0 && !me.cipher.is_empty() {
+                    me.write_sub = (me.write_sub + n) % me.cipher.key_len();
                 }
-            },
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // 帧一进队列就由 driver 负责写出，本层没有待刷缓冲。
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
-        if me.write_done {
-            return Poll::Ready(Ok(()));
-        }
-        let Ok(tx) = me.tx.get_mut() else {
-            me.write_done = true;
-            return Poll::Ready(Ok(()));
-        };
-        match tx.poll_reserve(cx) {
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(_)) => {
-                me.write_done = true;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Ok(())) => {
-                let _ = tx.send_item(MuxFrame::fin(me.stream_id));
-                me.write_done = true;
-                Poll::Ready(Ok(()))
-            }
         }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
-impl Drop for MuxStream {
-    fn drop(&mut self) {
-        // 没正常 shutdown 就被丢弃 = 上层中断了这条流，必须让对端立刻回收，
-        // 否则对端的 pump 要等 idle 超时才释放 fd。
-        if !self.write_done {
-            let _ = self.drop_tx.try_send(MuxFrame::rst(
-                self.stream_id,
-                code::CANCELLED,
-                "dropped",
-            ));
-        }
-        if let Ok(mut s) = self.shared.streams.lock() {
-            s.remove(&self.stream_id);
-        }
-        if let Ok(mut p) = self.shared.pending_rx.lock() {
-            p.remove(&self.stream_id);
-        }
+// ============================================================================
+//  流内前置协议
+// ============================================================================
+
+/// 客户端：在流开头写上目标地址。
+pub async fn write_preamble<S>(stream: &mut S, target: &str) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin + ?Sized,
+{
+    if target.is_empty() || target.len() > MAX_TARGET_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("mux target length {} out of range", target.len()),
+        ));
+    }
+    let mut buf = Vec::with_capacity(2 + target.len());
+    buf.extend_from_slice(&(target.len() as u16).to_be_bytes());
+    buf.extend_from_slice(target.as_bytes());
+    stream.write_all(&buf).await
+}
+
+/// 服务端：读客户端写在流开头的目标地址。
+pub async fn read_preamble<S>(stream: &mut S) -> io::Result<String>
+where
+    S: AsyncRead + Unpin + ?Sized,
+{
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u16::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_TARGET_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("mux target length {len} out of range"),
+        ));
+    }
+    let mut t = vec![0u8; len];
+    stream.read_exact(&mut t).await?;
+    String::from_utf8(t)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mux target is not UTF-8"))
+}
+
+/// 服务端：回开流结果。`ok=false` 时带上错误码与说明。
+pub async fn write_status<S>(
+    stream: &mut S,
+    ok: bool,
+    code: u8,
+    msg: &str,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin + ?Sized,
+{
+    let msg = &msg.as_bytes()[..msg.len().min(u16::MAX as usize)];
+    let mut buf = Vec::with_capacity(4 + msg.len());
+    buf.push(u8::from(ok));
+    buf.push(code);
+    buf.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    buf.extend_from_slice(msg);
+    stream.write_all(&buf).await
+}
+
+/// 客户端：读服务端回的开流结果。
+pub async fn read_status<S>(stream: &mut S) -> io::Result<Result<(), (u8, String)>>
+where
+    S: AsyncRead + Unpin + ?Sized,
+{
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    let ok = head[0] != 0;
+    let code = head[1];
+    let len = u16::from_be_bytes([head[2], head[3]]) as usize;
+    let mut msg = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut msg).await?;
+    }
+    if ok {
+        return Ok(Ok(()));
+    }
+    Ok(Err((code, String::from_utf8_lossy(&msg).to_string())))
+}
+
+// ============================================================================
+//  会话
+// ============================================================================
+
+/// 一条复用流，实现 tokio 的 `AsyncRead + AsyncWrite`，可直接交给
+/// `pump_bidirectional`。
+pub struct MuxStream {
+    inner: Compat<yamux::Stream>,
+}
+
+impl MuxStream {
+    fn new(stream: yamux::Stream) -> Self {
+        Self { inner: stream.compat() }
     }
 }
 
-/// 独占 socket 的读写任务。
-///
-/// 一条隧道上两个方向各有一条 XOR 密钥流，游标按**字节位置**连续推进。
-/// 所以这里必须是唯一读者、唯一写者 —— 上层只通过 channel 交帧，
-/// 绝不直接碰 socket。
-async fn run_driver(
-    stream: TcpStream,
-    cipher: CuteBiCipher,
-    prefill: Vec<u8>,
-    idle: Duration,
-    shared: Arc<SessionShared>,
-    mut req_rx: mpsc::Receiver<MuxFrame>,
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+enum Command {
+    Open { reply: oneshot::Sender<io::Result<yamux::Stream>> },
+    Shutdown,
+}
+
+struct SessionInner {
+    cmd_tx: mpsc::Sender<Command>,
+    alive: AtomicBool,
+    /// 服务端专用：driver 收到的入向流。客户端为 `None`。
+    inbound: Option<tokio::sync::Mutex<mpsc::Receiver<io::Result<yamux::Stream>>>>,
+}
+
+/// 会话句柄。克隆廉价，内部全 `Arc`。
+#[derive(Clone)]
+pub struct MuxSessionHandle {
+    inner: Arc<SessionInner>,
+}
+
+impl MuxSessionHandle {
+    fn config() -> yamux::Config {
+        let mut cfg = yamux::Config::default();
+        cfg.set_max_num_streams(MAX_STREAMS);
+        cfg.set_max_connection_receive_window(Some(MAX_CONNECTION_WINDOW));
+        cfg
+    }
+
+    /// 客户端：发起一条承载多条流的隧道。
+    pub fn client(stream: TcpStream, cipher: CuteBiCipher, prefill: Vec<u8>) -> Self {
+        let io = XorStream::new(stream, cipher, prefill);
+        let conn = yamux::Connection::new(io, Self::config(), yamux::Mode::Client);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(8);
+        let alive = Arc::new(AtomicBool::new(true));
+        tokio::spawn(client_driver(conn, cmd_rx, Arc::clone(&alive)));
+        Self {
+            inner: Arc::new(SessionInner { cmd_tx, alive, inbound: None }),
+        }
+    }
+
+    /// 服务端：接受一条 mux 隧道。
+    pub fn server(stream: TcpStream, cipher: CuteBiCipher, prefill: Vec<u8>) -> Self {
+        let io = XorStream::new(stream, cipher, prefill);
+        let conn = yamux::Connection::new(io, Self::config(), yamux::Mode::Server);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(8);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<io::Result<yamux::Stream>>(64);
+        let alive = Arc::new(AtomicBool::new(true));
+        tokio::spawn(server_driver(conn, inbound_tx, cmd_rx, Arc::clone(&alive)));
+        Self {
+            inner: Arc::new(SessionInner {
+                cmd_tx,
+                alive,
+                inbound: Some(tokio::sync::Mutex::new(inbound_rx)),
+            }),
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.inner.alive.load(Ordering::Acquire)
+    }
+
+    /// 主动作废会话。
+    pub fn close(&self) {
+        self.inner.alive.store(false, Ordering::Release);
+        let _ = self.inner.cmd_tx.try_send(Command::Shutdown);
+    }
+
+    /// 客户端：开一条流到 `target`（`host:port`）。
+    ///
+    /// 开流 → 写目标前言 → 等对端回状态。状态为拒绝时返回
+    /// `ConnectionRefused`，负载里带上对端给的错误码与说明。
+    pub async fn open_stream(&self, target: &str) -> io::Result<MuxStream> {
+        if !self.is_alive() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "mux session is dead"));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .cmd_tx
+            .send(Command::Open { reply: reply_tx })
+            .await
+            .map_err(|e| {
+                io::Error::new(io::ErrorKind::BrokenPipe, format!("mux session gone: {e}"))
+            })?;
+
+        let raw = match timeout(OPEN_TIMEOUT, reply_rx).await {
+            Ok(Ok(Ok(s))) => s,
+            Ok(Ok(Err(e))) => return Err(e),
+            Ok(Err(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "mux session closed while opening",
+                ))
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("mux open {target} timed out after {OPEN_TIMEOUT:?}"),
+                ))
+            }
+        };
+
+        let mut stream = MuxStream::new(raw);
+        // 写前言 + 等状态共用一个超时窗口：两段各算 15 秒的话最坏要等 30 秒，
+        // 而服务端连目标的上限本来就是 10 秒，没必要给双倍。
+        let wait_status = async {
+            write_preamble(&mut stream, target).await?;
+            read_status(&mut stream).await
+        };
+        match timeout(OPEN_TIMEOUT, wait_status).await {
+            Ok(Ok(Ok(()))) => Ok(stream),
+            Ok(Ok(Err((code, msg)))) => Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("mux open {target} rejected (code={code}): {msg}"),
+            )),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("mux open {target} status timed out after {OPEN_TIMEOUT:?}"),
+            )),
+        }
+    }
+
+    /// 服务端：取一条客户端开进来的流。隧道关闭时返回 `None`。
+    ///
+    /// 返回的流尚未读目标前言 —— 调用方用 [`read_preamble`] 取目标，拨号后
+    /// 用 [`write_status`] 回结果。
+    pub async fn accept(&self) -> Option<io::Result<MuxStream>> {
+        let guard = self.inner.inbound.as_ref()?;
+        let mut rx = guard.lock().await;
+        rx.recv().await.map(|r| r.map(MuxStream::new))
+    }
+}
+
+// ============================================================================
+//  driver
+// ============================================================================
+
+enum DriverEvent {
+    Stream(yamux::Stream),
+    Closed,
+    Failed,
+}
+
+/// 客户端 driver：响应开流命令，并持续驱动连接。
+async fn client_driver(
+    mut conn: yamux::Connection<XorStream>,
+    mut cmd_rx: mpsc::Receiver<Command>,
+    alive: Arc<AtomicBool>,
 ) {
-    let (mut reader, mut writer) = stream.into_split();
-    let mut out_sub = 0usize;
-    let mut in_sub = 0usize;
-    let mut decode_buf = BytesMut::with_capacity(MAX_FRAME_PAYLOAD * 2);
-    let mut tmp = vec![0u8; MAX_FRAME_PAYLOAD];
-
-    // 握手响应之后的粘包是密文，按本方向游标 0 解密后直接进解码缓冲。
-    if !prefill.is_empty() {
-        let mut chunk = prefill;
-        if !cipher.is_empty() {
-            in_sub = cipher.crypt_in_place(&mut chunk, in_sub);
-        }
-        decode_buf.extend_from_slice(&chunk);
-    }
+    let mut pending: VecDeque<oneshot::Sender<io::Result<yamux::Stream>>> = VecDeque::new();
 
     loop {
-        // 1. 先把缓冲里已完整的帧分发干净
-        if !dispatch_frames(&mut decode_buf, &shared) {
+        if !alive.load(Ordering::Acquire) {
             break;
         }
+        let ev = poll_fn(|cx| {
+            loop {
+                // 1. 先把排队的开流请求满足掉
+                while !pending.is_empty() {
+                    match conn.poll_new_outbound(cx) {
+                        Poll::Ready(Ok(s)) => {
+                            if let Some(tx) = pending.pop_front() {
+                                let _ = tx.send(Ok(s));
+                            }
+                        }
+                        Poll::Ready(Err(e)) => {
+                            // 单个开流被拒（如 TooManyStreams）不该杀掉整条会话：
+                            // 把错误回给该请求，继续处理后面的。
+                            if let Some(tx) = pending.pop_front() {
+                                let _ = tx.send(Err(io::Error::other(e)));
+                            }
+                        }
+                        Poll::Pending => break,
+                    }
+                }
+                // 2. 新命令
+                match cmd_rx.poll_recv(cx) {
+                    Poll::Ready(Some(Command::Open { reply })) => {
+                        pending.push_back(reply);
+                        continue;
+                    }
+                    Poll::Ready(Some(Command::Shutdown)) | Poll::Ready(None) => {
+                        return Poll::Ready(DriverEvent::Closed);
+                    }
+                    Poll::Pending => {}
+                }
+                // 3. 入向流：客户端不该收到，但要驱动连接（顺带 drop 即 RST）
+                match conn.poll_next_inbound(cx) {
+                    Poll::Ready(Some(Ok(_))) => continue,
+                    Poll::Ready(Some(Err(_))) => return Poll::Ready(DriverEvent::Failed),
+                    Poll::Ready(None) => {
+                        return Poll::Ready(DriverEvent::Failed)
+                    }
+                    Poll::Pending => {}
+                }
+                return Poll::Pending;
+            }
+        })
+        .await;
 
-        // 2. 读写并行推进
-        tokio::select! {
-            maybe = req_rx.recv() => {
-                let Some(first) = maybe else {
-                    break; // 所有发送端都已释放
-                };
-                // 批量打包：把队列里已有的帧一起编码成一块再写。
-                // 每帧一次 write_all 会把 syscall 放大到每帧一次，批量后
-                // 一帧的边际成本只剩编码。
-                let mut out = BytesMut::with_capacity(MAX_FRAME_PAYLOAD * 2);
-                let mut codec = MuxCodec::new();
-                if codec.encode(first, &mut out).is_err() {
+        match ev {
+            DriverEvent::Closed | DriverEvent::Failed => break,
+            DriverEvent::Stream(_) => continue,
+        }
+    }
+
+    alive.store(false, Ordering::Release);
+    // 让还在等开流的调用方立刻看到会话已死
+    for tx in pending.drain(..) {
+        let _ = tx.send(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "mux session closed",
+        )));
+    }
+}
+
+/// 服务端 driver：把入向流交给上层，并持续驱动连接。
+async fn server_driver(
+    mut conn: yamux::Connection<XorStream>,
+    inbound_tx: mpsc::Sender<io::Result<yamux::Stream>>,
+    mut cmd_rx: mpsc::Receiver<Command>,
+    alive: Arc<AtomicBool>,
+) {
+    loop {
+        if !alive.load(Ordering::Acquire) {
+            break;
+        }
+        let ev = poll_fn(|cx| {
+            match cmd_rx.poll_recv(cx) {
+                Poll::Ready(Some(Command::Shutdown)) | Poll::Ready(None) => {
+                    return Poll::Ready(DriverEvent::Closed)
+                }
+                Poll::Ready(Some(Command::Open { .. })) => {}
+                Poll::Pending => {}
+            }
+            match conn.poll_next_inbound(cx) {
+                Poll::Ready(Some(Ok(s))) => Poll::Ready(DriverEvent::Stream(s)),
+                Poll::Ready(Some(Err(_))) => Poll::Ready(DriverEvent::Failed),
+                Poll::Ready(None) => Poll::Ready(DriverEvent::Closed),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+
+        match ev {
+            DriverEvent::Stream(s) => {
+                // 背压：上层不取就等它取。accept 循环只做限额检查 + spawn，
+                // 不会长时间阻塞。
+                if inbound_tx.send(Ok(s)).await.is_err() {
                     break;
                 }
-                while let Ok(f) = req_rx.try_recv() {
-                    if codec.encode(f, &mut out).is_err() {
-                        break;
-                    }
-                    if out.len() >= MAX_FRAME_PAYLOAD * 4 {
-                        break;
-                    }
-                }
-                if !cipher.is_empty() {
-                    out_sub = cipher.crypt_in_place(&mut out[..], out_sub);
-                }
-                match timeout(idle, async {
-                    writer.write_all(&out).await?;
-                    writer.flush().await
-                })
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::debug!("mux driver write failed: {e}");
-                        break;
-                    }
-                    Err(_) => {
-                        tracing::debug!("mux driver write timed out");
-                        break;
-                    }
-                }
             }
-
-            res = timeout(idle, reader.read(&mut tmp)) => {
-                match res {
-                    Ok(Ok(0)) => break, // 对端关闭
-                    Ok(Ok(n)) => {
-                        let mut chunk = tmp[..n].to_vec();
-                        if !cipher.is_empty() {
-                            in_sub = cipher.crypt_in_place(&mut chunk, in_sub);
-                        }
-                        decode_buf.extend_from_slice(&chunk);
-                    }
-                    Ok(Err(e)) => {
-                        tracing::debug!("mux driver read failed: {e}");
-                        break;
-                    }
-                    Err(_) => {
-                        tracing::debug!("mux driver idle > {idle:?}, closing");
-                        break;
-                    }
-                }
-            }
+            DriverEvent::Closed | DriverEvent::Failed => break,
         }
     }
 
-    // 退出：让所有等待者立刻看到会话已死
-    shared.alive.store(false, Ordering::Release);
-    // 【必须清掉新流通知的 sender】`opens.recv()` 要靠所有 sender 释放才
-    // 返回 None；不清掉的话服务端 `handle_mux` 的循环会永远挂住。
-    if let Ok(mut g) = shared.accept_tx.lock() {
-        *g = None;
-    }
-    let waiting: Vec<(u32, oneshot::Sender<Result<(), (u8, String)>>)> = shared
-        .pending_opens
-        .lock()
-        .map(|mut m| m.drain().collect())
-        .unwrap_or_default();
-    for (_, tx) in waiting {
-        let _ = tx.send(Err((code::CANCELLED, "session closed".to_string())));
-    }
-}
-
-/// 分发解码缓冲里已完整的帧；返回 `false` 表示遇到坏帧、会话该终止。
-fn dispatch_frames(buf: &mut BytesMut, shared: &SessionShared) -> bool {
-    let mut codec = MuxCodec::new();
-    loop {
-        match codec.decode(buf) {
-            Ok(Some(frame)) => handle_frame(frame, shared),
-            Ok(None) => return true,
-            Err(e) => {
-                tracing::debug!("mux frame corrupt ({e}), ending session");
-                return false;
-            }
-        }
-    }
-}
-
-fn handle_frame(frame: MuxFrame, shared: &SessionShared) {
-    match frame.kind {
-        FrameKind::Data | FrameKind::Fin | FrameKind::Rst => {
-            let id = frame.stream_id;
-            let ev = match frame.kind {
-                FrameKind::Data => StreamEvent::Data(frame.payload),
-                FrameKind::Fin => StreamEvent::Fin,
-                _ => StreamEvent::Rst {
-                    code: frame.fail_code(),
-                    msg: frame.fail_msg().to_string(),
-                },
-            };
-            let removed = matches!(frame.kind, FrameKind::Rst);
-            let mut overflow = false;
-            let sent = match shared.streams.lock() {
-                Ok(m) => match m.get(&id) {
-                    Some(tx) => match tx.try_send(ev) {
-                        Ok(()) => true,
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            overflow = true;
-                            false
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => false,
-                    },
-                    None => false,
-                },
-                Err(_) => false,
-            };
-            if overflow {
-                // 本端消费不动（App 不读 / 目标端不写），继续堆就是 OOM。
-                // 通知对端立刻回收这条流，本端随后从表里摘掉（接收端随之 EOF）。
-                let _ = shared.tx.try_send(MuxFrame::rst(
-                    id,
-                    code::LIMIT_EXCEEDED,
-                    "stream queue overflow",
-                ));
-            }
-            if removed || !sent {
-                // 对端已经不要这条流了（或本地表里没有），清理掉避免表无限增长
-                if let Ok(mut m) = shared.streams.lock() {
-                    m.remove(&id);
-                }
-                if let Ok(mut p) = shared.pending_rx.lock() {
-                    p.remove(&id);
-                }
-            }
-        }
-        FrameKind::OpenOk => {
-            if let Some(tx) = shared.pending_opens.lock().ok().and_then(|mut m| m.remove(&frame.stream_id))
-            {
-                let _ = tx.send(Ok(()));
-            }
-        }
-        FrameKind::OpenFail => {
-            let code = frame.fail_code();
-            let msg = frame.fail_msg().to_string();
-            if let Some(tx) = shared.pending_opens.lock().ok().and_then(|mut m| m.remove(&frame.stream_id))
-            {
-                let _ = tx.send(Err((code, msg)));
-            }
-            if let Ok(mut m) = shared.streams.lock() {
-                m.remove(&frame.stream_id);
-            }
-            if let Ok(mut p) = shared.pending_rx.lock() {
-                p.remove(&frame.stream_id);
-            }
-        }
-        FrameKind::Open => {
-            let id = frame.stream_id;
-            let Ok(target) = frame.open_target() else {
-                let _ = shared.tx.try_send(MuxFrame::open_fail(id, code::CONNECT_REFUSED, "bad target"));
-                return;
-            };
-            let target = target.to_string();
-            let (ev_tx, ev_rx) = mpsc::channel::<StreamEvent>(STREAM_EVENT_QUEUE);
-            if let Ok(mut m) = shared.streams.lock() {
-                m.insert(id, ev_tx);
-            }
-            if let Ok(mut p) = shared.pending_rx.lock() {
-                p.insert(id, ev_rx);
-            }
-            let accepted = shared
-                .accept_tx
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|tx| tx.send(OpenRequest { stream_id: id, target }).is_ok()));
-            match accepted {
-                Some(true) => {}
-                Some(false) => {
-                    // 上层已经走了，没人会处理这条流
-                    if let Ok(mut m) = shared.streams.lock() {
-                        m.remove(&id);
-                    }
-                    if let Ok(mut p) = shared.pending_rx.lock() {
-                        p.remove(&id);
-                    }
-                }
-                None => {
-                    // 客户端不该收到 Open 帧
-                    tracing::debug!("mux client received Open frame, ignoring");
-                }
-            }
-        }
-        FrameKind::Ping => {
-            let _ = shared.tx.try_send(MuxFrame::pong(frame.nonce()));
-        }
-        FrameKind::Pong => {}
-    }
+    alive.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
-    #[test]
-    fn roundtrip_every_kind() {
-        let mut codec = MuxCodec::new();
-        let frames = vec![
-            MuxFrame::open(1, "example.com:443"),
-            MuxFrame::open_ok(1),
-            MuxFrame::open_fail(1, code::CONNECT_REFUSED, "no route"),
-            MuxFrame::data(7, Bytes::from_static(b"hello")),
-            MuxFrame::fin(7),
-            MuxFrame::rst(7, code::CANCELLED, "dropped"),
-            MuxFrame::ping(0x0102030405060708),
-            MuxFrame::pong(0x0102030405060708),
-        ];
-        let mut buf = BytesMut::new();
-        for f in &frames {
-            codec.encode(f.clone(), &mut buf).unwrap();
+    /// 前置协议：写进去的目标地址必须原样读出来。
+    #[tokio::test]
+    async fn preamble_roundtrip() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            write_preamble(&mut a, "example.com:443").await.unwrap();
+        });
+        assert_eq!(read_preamble(&mut b).await.unwrap(), "example.com:443");
+    }
+
+    /// 状态协议：拒绝时必须带回错误码与说明。
+    #[tokio::test]
+    async fn status_roundtrip_reject_carries_code() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            write_status(&mut a, false, code::CONNECT_REFUSED, "no route").await.unwrap();
+        });
+        let got = read_status(&mut b).await.unwrap();
+        assert_eq!(got, Err((code::CONNECT_REFUSED, "no route".to_string())));
+    }
+
+    /// 状态协议：成功时不带说明。
+    #[tokio::test]
+    async fn status_roundtrip_ok() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            write_status(&mut a, true, 0, "").await.unwrap();
+        });
+        assert_eq!(read_status(&mut b).await.unwrap(), Ok(()));
+    }
+
+    /// 目标地址超长必须被拒，不能把畸形长度喂给对端。
+    #[tokio::test]
+    async fn preamble_rejects_oversized_target() {
+        let (mut a, _b) = tokio::io::duplex(4096);
+        let long = "x".repeat(MAX_TARGET_LEN + 1);
+        assert!(write_preamble(&mut a, &long).await.is_err());
+    }
+
+    /// 端到端：客户端开流 → 服务端取流 → 双向各传一段。
+    #[tokio::test]
+    async fn client_server_stream_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let sess = MuxSessionHandle::server(s, CuteBiCipher::empty(), Vec::new());
+            let mut st = sess.accept().await.unwrap().unwrap();
+            let target = read_preamble(&mut st).await.unwrap();
+            write_status(&mut st, true, 0, "").await.unwrap();
+            let mut buf = [0u8; 4];
+            st.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            st.write_all(b"pong").await.unwrap();
+            st.shutdown().await.unwrap();
+            target
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let sess = MuxSessionHandle::client(stream, CuteBiCipher::empty(), Vec::new());
+        let mut st = sess.open_stream("example.com:443").await.unwrap();
+        st.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        st.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pong");
+
+        assert_eq!(server.await.unwrap(), "example.com:443");
+    }
+
+    /// 多条流复用同一条隧道，互不干扰。
+    #[tokio::test]
+    async fn multiple_streams_share_one_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let sess = MuxSessionHandle::server(s, CuteBiCipher::empty(), Vec::new());
+            let mut targets = Vec::new();
+            for _ in 0..3 {
+                let mut st = sess.accept().await.unwrap().unwrap();
+                let t = read_preamble(&mut st).await.unwrap();
+                write_status(&mut st, true, 0, "").await.unwrap();
+                targets.push(t);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8];
+                    if st.read_exact(&mut buf).await.is_ok() {
+                        let _ = st.write_all(&buf).await;
+                    }
+                });
+            }
+            targets
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let sess = MuxSessionHandle::client(stream, CuteBiCipher::empty(), Vec::new());
+
+        let mut handles = Vec::new();
+        for i in 0..3u8 {
+            let sess = sess.clone();
+            handles.push(tokio::spawn(async move {
+                let mut st = sess.open_stream(&format!("host{i}.example:443")).await.unwrap();
+                let msg = [i; 8];
+                st.write_all(&msg).await.unwrap();
+                let mut got = [0u8; 8];
+                st.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, msg);
+            }));
         }
-        for f in &frames {
-            let got = codec.decode(&mut buf).unwrap().unwrap();
-            assert_eq!(&got, f);
+        for h in handles {
+            h.await.unwrap();
         }
-        assert!(buf.is_empty());
+
+        let targets = server.await.unwrap();
+        assert_eq!(targets.len(), 3);
     }
 
-    #[test]
-    fn decode_waits_for_complete_frame() {
-        let mut codec = MuxCodec::new();
-        let mut buf = BytesMut::new();
-        codec.encode(MuxFrame::data(3, Bytes::from_static(b"abcdef")), &mut buf).unwrap();
-        let full = buf.clone();
-        // 逐字节喂入：除最后一个字节外都应判「还没收齐」
-        for keep in 0..full.len() {
-            let mut partial = BytesMut::from(&full[..keep]);
-            assert!(
-                codec.decode(&mut partial).unwrap().is_none(),
-                "keep={keep} 应判为不完整"
-            );
-        }
+    /// 服务端拒绝时，客户端要能拿到错误码而不是笼统的「连接被重置」。
+    #[tokio::test]
+    async fn open_stream_surfaces_server_reject_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let sess = MuxSessionHandle::server(s, CuteBiCipher::empty(), Vec::new());
+            let mut st = sess.accept().await.unwrap().unwrap();
+            let _ = read_preamble(&mut st).await;
+            write_status(&mut st, false, code::CONNECT_TIMEOUT, "dial timed out").await.unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let sess = MuxSessionHandle::client(stream, CuteBiCipher::empty(), Vec::new());
+        let err = sess.open_stream("slow.example:443").await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(err.to_string().contains("dial timed out"), "{err}");
     }
 
-    #[test]
-    fn decode_rejects_oversized_payload() {
-        let mut codec = MuxCodec::new();
-        // 声称 60000 字节负载（超过 MAX_FRAME_PAYLOAD）
-        let mut buf = BytesMut::new();
-        buf.put_u8(FrameKind::Data as u8);
-        buf.put_u8(0);
-        buf.put_u32(1);
-        buf.put_u16(60000);
-        let err = codec.decode(&mut buf).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(codec.error_count, 1);
-    }
+    /// XOR 适配器必须保持密钥流连续：跨多次读写都不能错位。
+    #[tokio::test]
+    async fn xor_adapter_keeps_cipher_stream_aligned() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cipher = CuteBiCipher::new(b"test-key");
 
-    #[test]
-    fn decode_rejects_unknown_type() {
-        let mut codec = MuxCodec::new();
-        let mut buf = BytesMut::from(&[0x7f, 0, 0, 0, 0, 1, 0, 0][..]);
-        let err = codec.decode(&mut buf).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
+        let server_cipher = cipher.clone();
+        let server = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let sess = MuxSessionHandle::server(s, server_cipher, Vec::new());
+            let mut st = sess.accept().await.unwrap().unwrap();
+            let _ = read_preamble(&mut st).await.unwrap();
+            write_status(&mut st, true, 0, "").await.unwrap();
+            let mut buf = [0u8; 10];
+            st.read_exact(&mut buf).await.unwrap();
+            st.write_all(b"0123456789").await.unwrap();
+        });
 
-    #[test]
-    fn encode_rejects_oversized_payload() {
-        let mut codec = MuxCodec::new();
-        let mut buf = BytesMut::new();
-        let big = Bytes::from(vec![0u8; MAX_FRAME_PAYLOAD + 1]);
-        assert!(codec.encode(MuxFrame::data(1, big), &mut buf).is_err());
-
-        // 边界内必须成功
-        let ok = Bytes::from(vec![0u8; MAX_FRAME_PAYLOAD]);
-        codec.encode(MuxFrame::data(1, ok), &mut buf).unwrap();
-        assert_eq!(buf.len(), FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD);
-    }
-
-    #[test]
-    fn fail_code_and_msg_roundtrip() {
-        let f = MuxFrame::open_fail(9, code::CONNECT_TIMEOUT, "dial timed out");
-        assert_eq!(f.fail_code(), code::CONNECT_TIMEOUT);
-        assert_eq!(f.fail_msg(), "dial timed out");
-
-        // 只有 code 没有说明也必须能读
-        let bare = MuxFrame::open_fail(9, code::LIMIT_EXCEEDED, "");
-        assert_eq!(bare.fail_code(), code::LIMIT_EXCEEDED);
-        assert_eq!(bare.fail_msg(), "");
-    }
-
-    #[test]
-    fn open_target_is_utf8_checked() {
-        let ok = MuxFrame::open(1, "1.2.3.4:443");
-        assert_eq!(ok.open_target().unwrap(), "1.2.3.4:443");
-
-        let bad = MuxFrame::new(FrameKind::Open, 1, vec![0xff, 0xfe]);
-        assert!(bad.open_target().is_err());
-    }
-
-    #[test]
-    fn nonce_roundtrip() {
-        let n = 0xdeadbeefcafebabeu64;
-        assert_eq!(MuxFrame::ping(n).nonce(), n);
-        assert_eq!(MuxFrame::pong(n).nonce(), n);
-        // 负载不足 8 字节时返回 0 而不是 panic
-        assert_eq!(MuxFrame::new(FrameKind::Ping, 0, vec![1, 2]).nonce(), 0);
-    }
-
-    #[test]
-    fn multiple_frames_in_one_buffer() {
-        let mut codec = MuxCodec::new();
-        let mut buf = BytesMut::new();
-        codec.encode(MuxFrame::data(1, Bytes::from_static(b"a")), &mut buf).unwrap();
-        codec.encode(MuxFrame::data(2, Bytes::from_static(b"bb")), &mut buf).unwrap();
-        codec.encode(MuxFrame::fin(1), &mut buf).unwrap();
-
-        assert_eq!(codec.decode(&mut buf).unwrap().unwrap().payload.as_ref(), b"a");
-        assert_eq!(codec.decode(&mut buf).unwrap().unwrap().payload.as_ref(), b"bb");
-        assert_eq!(codec.decode(&mut buf).unwrap().unwrap().kind, FrameKind::Fin);
-        assert!(codec.decode(&mut buf).unwrap().is_none());
-    }
-
-    /// 流的事件队列满了必须 Rst 掉这条流，不能无声地无限堆积。
-    ///
-    /// 以前是 `unbounded_channel`：消费端卡在 `write_all`（最长 `idle`）
-    /// 时 driver 照旧往里塞，实测 4 小时堆到 malloc 失败、进程 abort。
-    #[test]
-    fn stream_queue_overflow_resets_instead_of_growing() {
-        let (tx, mut rx) = mpsc::channel::<MuxFrame>(8);
-        let shared = SessionShared {
-            tx,
-            streams: Mutex::new(HashMap::new()),
-            pending_rx: Mutex::new(HashMap::new()),
-            pending_opens: Mutex::new(HashMap::new()),
-            accept_tx: Mutex::new(None),
-            next_id: AtomicU32::new(1),
-            alive: AtomicBool::new(true),
-        };
-        let (ev_tx, _ev_rx) = mpsc::channel::<StreamEvent>(2);
-        shared.streams.lock().unwrap().insert(7, ev_tx);
-
-        // 前两帧刚好塞满队列
-        handle_frame(MuxFrame::data(7, Bytes::from_static(b"a")), &shared);
-        handle_frame(MuxFrame::data(7, Bytes::from_static(b"b")), &shared);
-        // 第三帧队列已满：必须 Rst 并摘掉这条流
-        handle_frame(MuxFrame::data(7, Bytes::from_static(b"c")), &shared);
-
-        let f = rx.try_recv().expect("队列溢出应发出 Rst");
-        assert_eq!(f.kind, FrameKind::Rst);
-        assert_eq!(f.stream_id, 7);
-        assert_eq!(f.fail_code(), code::LIMIT_EXCEEDED);
-        assert!(
-            shared.streams.lock().unwrap().get(&7).is_none(),
-            "溢出的流必须从表里摘掉，否则表会无限增长"
-        );
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let sess = MuxSessionHandle::client(stream, cipher, Vec::new());
+        let mut st = sess.open_stream("xor.example:443").await.unwrap();
+        st.write_all(b"abcdefghij").await.unwrap();
+        let mut got = [0u8; 10];
+        st.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"0123456789");
+        server.await.unwrap();
     }
 }

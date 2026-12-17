@@ -106,12 +106,7 @@ impl MuxPool {
                     )
                 })??;
         info!("mux session ready in {:?}", started.elapsed());
-        Ok(MuxSessionHandle::client(
-            stream,
-            (*self.cipher).clone(),
-            prefill,
-            self.config.timeout().max(Duration::from_secs(120)),
-        ))
+        Ok(MuxSessionHandle::client(stream, (*self.cipher).clone(), prefill))
     }
 
     /// 开一条流到 `target`（`host:port`），返回可直接当 `AsyncRead + AsyncWrite` 用的句柄。
@@ -194,4 +189,3 @@ mod tests {
         assert!(cfg.outbound_mode.eq_ignore_ascii_case("cns"));
     }
 }
-
