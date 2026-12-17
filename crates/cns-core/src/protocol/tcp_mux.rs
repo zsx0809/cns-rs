@@ -47,6 +47,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
+use tracing::debug;
 
 /// 客户端用来声明「这条隧道是 mux 会话」的保留目标地址。
 ///
@@ -465,12 +466,19 @@ enum DriverEvent {
 }
 
 /// 客户端 driver：响应开流命令，并持续驱动连接。
+///
+/// 【退出条件只有三个】`Shutdown` 命令、`alive=false`、连接本身断了。
+/// **`cmd_rx` 返回 `None` 不算退出** —— 它只表示「没人再发命令了」，
+/// 连接上可能还有数据没发完（实测：服务端写完最后一个帧后 handle 被 drop，
+/// 若此时 driver 退出，那个帧就永远留在 yamux 的内部缓冲里，对端只会看到
+/// `early eof`）。
 async fn client_driver(
     mut conn: yamux::Connection<XorStream>,
     mut cmd_rx: mpsc::Receiver<Command>,
     alive: Arc<AtomicBool>,
 ) {
     let mut pending: VecDeque<oneshot::Sender<io::Result<yamux::Stream>>> = VecDeque::new();
+    let mut cmd_closed = false;
 
     loop {
         if !alive.load(Ordering::Acquire) {
@@ -497,15 +505,18 @@ async fn client_driver(
                     }
                 }
                 // 2. 新命令
-                match cmd_rx.poll_recv(cx) {
-                    Poll::Ready(Some(Command::Open { reply })) => {
-                        pending.push_back(reply);
-                        continue;
+                if !cmd_closed {
+                    match cmd_rx.poll_recv(cx) {
+                        Poll::Ready(Some(Command::Open { reply })) => {
+                            pending.push_back(reply);
+                            continue;
+                        }
+                        Poll::Ready(Some(Command::Shutdown)) => {
+                            return Poll::Ready(DriverEvent::Closed);
+                        }
+                        Poll::Ready(None) => cmd_closed = true,
+                        Poll::Pending => {}
                     }
-                    Poll::Ready(Some(Command::Shutdown)) | Poll::Ready(None) => {
-                        return Poll::Ready(DriverEvent::Closed);
-                    }
-                    Poll::Pending => {}
                 }
                 // 3. 入向流：客户端不该收到，但要驱动连接（顺带 drop 即 RST）
                 match conn.poll_next_inbound(cx) {
@@ -538,23 +549,30 @@ async fn client_driver(
 }
 
 /// 服务端 driver：把入向流交给上层，并持续驱动连接。
+///
+/// 退出条件同客户端：`Shutdown` 命令、`alive=false`、连接断了。
+/// `cmd_rx` 返回 `None` 只是「没人再发命令」，连接要继续驱动到对端关闭。
 async fn server_driver(
     mut conn: yamux::Connection<XorStream>,
     inbound_tx: mpsc::Sender<io::Result<yamux::Stream>>,
     mut cmd_rx: mpsc::Receiver<Command>,
     alive: Arc<AtomicBool>,
 ) {
+    let mut cmd_closed = false;
     loop {
         if !alive.load(Ordering::Acquire) {
             break;
         }
         let ev = poll_fn(|cx| {
-            match cmd_rx.poll_recv(cx) {
-                Poll::Ready(Some(Command::Shutdown)) | Poll::Ready(None) => {
-                    return Poll::Ready(DriverEvent::Closed)
+            if !cmd_closed {
+                match cmd_rx.poll_recv(cx) {
+                    Poll::Ready(Some(Command::Shutdown)) => {
+                        return Poll::Ready(DriverEvent::Closed)
+                    }
+                    Poll::Ready(Some(Command::Open { .. })) => {}
+                    Poll::Ready(None) => cmd_closed = true,
+                    Poll::Pending => {}
                 }
-                Poll::Ready(Some(Command::Open { .. })) => {}
-                Poll::Pending => {}
             }
             match conn.poll_next_inbound(cx) {
                 Poll::Ready(Some(Ok(s))) => Poll::Ready(DriverEvent::Stream(s)),
@@ -567,10 +585,16 @@ async fn server_driver(
 
         match ev {
             DriverEvent::Stream(s) => {
-                // 背压：上层不取就等它取。accept 循环只做限额检查 + spawn，
-                // 不会长时间阻塞。
-                if inbound_tx.send(Ok(s)).await.is_err() {
-                    break;
+                // 【不能用 await send】那会把 driver 卡住 —— 上层取流慢时
+                // Connection 停止被 poll，连读都读不动，更不可能回窗口更新。
+                // 队列满就丢弃这条流（drop `yamux::Stream` 会向对端发 RST），
+                // 这是可接受的：64 条已排队的流远超真实需求。
+                if let Err(e) = inbound_tx.try_send(Ok(s)) {
+                    // 只有「接收端已关闭」才该结束会话；队列满只是这一条流放弃。
+                    if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                        break;
+                    }
+                    debug!("mux 入向流队列已满，丢弃一条新流");
                 }
             }
             DriverEvent::Closed | DriverEvent::Failed => break,
