@@ -310,6 +310,18 @@ const FRAME_QUEUE: usize = 64;
 /// 建流等待服务端 `OpenOk` / `OpenFail` 的上限。
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// 每条流的入向事件队列容量（帧数）。64 × 16 KiB ≈ 1 MiB 上限。
+///
+/// 【必须是有界的】以前这里是 `unbounded_channel`：driver 收到 `Data` 帧
+/// 就无条件 `send`，永不阻塞。而消费端（`pump_one` 的写方向）在本地 App
+/// 不读数据时会卡在 `write_all` 上最多 `idle`（这台设备 600 秒）。于是
+/// 隧道持续灌入的帧全堆在 channel 里 —— 600 秒 × 隧道吞吐 ≈ 几百 MB，
+/// 最终 malloc 返回 NULL，进程 abort（实测 4 小时后 OOM）。
+///
+/// 有界队列把「本端消费不动」变成显式失败：满了就 Rst 掉这条流，
+/// 让对端立刻回收，而不是无声地吃内存。
+const STREAM_EVENT_QUEUE: usize = 64;
+
 /// 流事件：driver 投给流的数据/控制。
 #[derive(Debug)]
 enum StreamEvent {
@@ -329,9 +341,9 @@ struct SessionShared {
     /// 发帧给 driver（有界 → 背压）
     tx: mpsc::Sender<MuxFrame>,
     /// 流表：stream_id → 事件发送端。driver 按它分发入向帧。
-    streams: Mutex<HashMap<u32, mpsc::UnboundedSender<StreamEvent>>>,
+    streams: Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>,
     /// 尚未被上层取走的流接收端（服务端 `take_stream` 消费）
-    pending_rx: Mutex<HashMap<u32, mpsc::UnboundedReceiver<StreamEvent>>>,
+    pending_rx: Mutex<HashMap<u32, mpsc::Receiver<StreamEvent>>>,
     /// 等待 `OpenOk` / `OpenFail` 的客户端建流请求
     pending_opens: Mutex<HashMap<u32, oneshot::Sender<Result<(), (u8, String)>>>>,
     /// 服务端：新流通知（客户端为 None）。
@@ -413,7 +425,7 @@ impl MuxSessionHandle {
             id
         };
 
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
+        let (ev_tx, ev_rx) = mpsc::channel::<StreamEvent>(STREAM_EVENT_QUEUE);
         let (ack_tx, ack_rx) = oneshot::channel();
         {
             let Ok(mut s) = self.shared.streams.lock() else {
@@ -508,10 +520,10 @@ pub struct MuxStream {
     tx: Mutex<PollSender<MuxFrame>>,
     /// 仅用于 Drop 时的「未正常关闭」通知（`PollSender` 拿不到同步 try_send）
     drop_tx: mpsc::Sender<MuxFrame>,
-    /// `UnboundedReceiver` 不是 `Sync`，而 `pump_bidirectional` 要求流是 `Send + Sync`。
+    /// `Receiver` 不是 `Sync`，而 `pump_bidirectional` 要求流是 `Send + Sync`。
     /// 包一层 `Mutex` 即可满足 —— 读写都走 `&mut self`，用 `get_mut()` 拿，
     /// 不会真的上锁。
-    rx: Mutex<mpsc::UnboundedReceiver<StreamEvent>>,
+    rx: Mutex<mpsc::Receiver<StreamEvent>>,
     pending: Bytes,
     read_done: bool,
     write_done: bool,
@@ -521,7 +533,7 @@ impl MuxStream {
     fn new(
         stream_id: u32,
         shared: Arc<SessionShared>,
-        rx: mpsc::UnboundedReceiver<StreamEvent>,
+        rx: mpsc::Receiver<StreamEvent>,
     ) -> Self {
         let sender = shared.tx.clone();
         Self {
@@ -829,10 +841,30 @@ fn handle_frame(frame: MuxFrame, shared: &SessionShared) {
                 },
             };
             let removed = matches!(frame.kind, FrameKind::Rst);
+            let mut overflow = false;
             let sent = match shared.streams.lock() {
-                Ok(m) => m.get(&id).map(|tx| tx.send(ev).is_ok()).unwrap_or(false),
+                Ok(m) => match m.get(&id) {
+                    Some(tx) => match tx.try_send(ev) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            overflow = true;
+                            false
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    },
+                    None => false,
+                },
                 Err(_) => false,
             };
+            if overflow {
+                // 本端消费不动（App 不读 / 目标端不写），继续堆就是 OOM。
+                // 通知对端立刻回收这条流，本端随后从表里摘掉（接收端随之 EOF）。
+                let _ = shared.tx.try_send(MuxFrame::rst(
+                    id,
+                    code::LIMIT_EXCEEDED,
+                    "stream queue overflow",
+                ));
+            }
             if removed || !sent {
                 // 对端已经不要这条流了（或本地表里没有），清理掉避免表无限增长
                 if let Ok(mut m) = shared.streams.lock() {
@@ -870,7 +902,7 @@ fn handle_frame(frame: MuxFrame, shared: &SessionShared) {
                 return;
             };
             let target = target.to_string();
-            let (ev_tx, ev_rx) = mpsc::unbounded_channel::<StreamEvent>();
+            let (ev_tx, ev_rx) = mpsc::channel::<StreamEvent>(STREAM_EVENT_QUEUE);
             if let Ok(mut m) = shared.streams.lock() {
                 m.insert(id, ev_tx);
             }
@@ -1027,5 +1059,40 @@ mod tests {
         assert_eq!(codec.decode(&mut buf).unwrap().unwrap().payload.as_ref(), b"bb");
         assert_eq!(codec.decode(&mut buf).unwrap().unwrap().kind, FrameKind::Fin);
         assert!(codec.decode(&mut buf).unwrap().is_none());
+    }
+
+    /// 流的事件队列满了必须 Rst 掉这条流，不能无声地无限堆积。
+    ///
+    /// 以前是 `unbounded_channel`：消费端卡在 `write_all`（最长 `idle`）
+    /// 时 driver 照旧往里塞，实测 4 小时堆到 malloc 失败、进程 abort。
+    #[test]
+    fn stream_queue_overflow_resets_instead_of_growing() {
+        let (tx, mut rx) = mpsc::channel::<MuxFrame>(8);
+        let shared = SessionShared {
+            tx,
+            streams: Mutex::new(HashMap::new()),
+            pending_rx: Mutex::new(HashMap::new()),
+            pending_opens: Mutex::new(HashMap::new()),
+            accept_tx: Mutex::new(None),
+            next_id: AtomicU32::new(1),
+            alive: AtomicBool::new(true),
+        };
+        let (ev_tx, _ev_rx) = mpsc::channel::<StreamEvent>(2);
+        shared.streams.lock().unwrap().insert(7, ev_tx);
+
+        // 前两帧刚好塞满队列
+        handle_frame(MuxFrame::data(7, Bytes::from_static(b"a")), &shared);
+        handle_frame(MuxFrame::data(7, Bytes::from_static(b"b")), &shared);
+        // 第三帧队列已满：必须 Rst 并摘掉这条流
+        handle_frame(MuxFrame::data(7, Bytes::from_static(b"c")), &shared);
+
+        let f = rx.try_recv().expect("队列溢出应发出 Rst");
+        assert_eq!(f.kind, FrameKind::Rst);
+        assert_eq!(f.stream_id, 7);
+        assert_eq!(f.fail_code(), code::LIMIT_EXCEEDED);
+        assert!(
+            shared.streams.lock().unwrap().get(&7).is_none(),
+            "溢出的流必须从表里摘掉，否则表会无限增长"
+        );
     }
 }
