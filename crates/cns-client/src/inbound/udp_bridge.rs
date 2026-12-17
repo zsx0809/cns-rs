@@ -97,21 +97,25 @@ const MAX_DNS_MSG: usize = 4096;
 
 /// 单次 DNS 操作（建连 / 一问一答）的硬上限。
 ///
-/// 【必须有】`DnsSession` 用互斥锁串行化查询，而 `exchange` 里的
-/// `read_exact` 本身没有超时。TCP 一旦半开（对端静默消失，既不发数据也不发
-/// FIN/RST），那个 await 就永远 Pending —— 锁也就永远不释放，后续每条查询
-/// 全部堵死在 `lock()` 上。表现是「DNS 挂掉、日志一行没有、重启就好」。
+/// 【必须有】`exchange` 里的 `read_exact` 本身没有超时。TCP 一旦半开
+/// （对端静默消失，既不发数据也不发 FIN/RST），那个 await 就永远 Pending，
+/// 这条查询的任务永久挂住、连接也无法回收。
 ///
 /// 取 5 秒：健康路径一条查询 1 个 RTT（约 280ms），新建连接再加 1 个 RTT
 /// （约 850ms），5 秒已经是它们的 5 倍以上。
 const DNS_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 等待会话锁的上限。
+/// 池里最多留几条空闲连接。
 ///
-/// 持锁方最坏要 3 个操作（复用失败 → 重建 → 重试），即 15 秒。取 20 秒：
-/// 正常情况下排队一定能在持锁方收尾后拿到锁，只有真正异常时才会放弃。
-/// 拿不到锁就让这条查询失败 —— App 自己会重试，好过无限排队。
-const DNS_LOCK_TIMEOUT: Duration = Duration::from_secs(20);
+/// 每条连接在服务端占一个并发名额（`conn_sem`）。8 条足够覆盖手机端的并发
+/// 突发（实测 2~3 qps，突发时几十条），又不会长期占着服务端名额。
+const DNS_POOL_MAX_IDLE: usize = 8;
+
+/// 服务端一条 DNS 会话最多服务这么多查询后主动关闭。
+///
+/// 必须与 `cns-server` 的 `MAX_QUERIES_PER_SESSION` 保持一致：客户端在这个
+/// 计数上主动退役，避免「第 65 条查询发到已关闭的连接上、白等一个 RTT」。
+const DNS_MAX_QUERIES_PER_CONN: u32 = 64;
 
 /// 计数器。
 #[derive(Debug, Default)]
@@ -250,6 +254,11 @@ struct DnsConn {
     in_sub: usize,
     /// 已读出但尚未消费的字节（握手响应后的粘包）
     pending: VecDeque<u8>,
+    /// 这条连接已经服务过多少条查询。
+    ///
+    /// 服务端满 `MAX_QUERIES_PER_SESSION` 条会主动关闭，客户端在同一个计数上
+    /// 提前退役这条连接，避免第 65 条查询打到已关闭的连接上白等一个 RTT。
+    served: u32,
 }
 
 impl DnsConn {
@@ -260,7 +269,7 @@ impl DnsConn {
             &dns.cipher,
         )
         .await?;
-        Ok(Self { stream, out_sub: 0, in_sub: 0, pending: VecDeque::from(sticky) })
+        Ok(Self { stream, out_sub: 0, in_sub: 0, pending: VecDeque::from(sticky), served: 0 })
     }
 
     /// 读满 `out`：先吃 `pending`，剩下的从流里一次性补齐。
@@ -313,66 +322,95 @@ impl DnsConn {
     }
 }
 
-/// DNS 会话复用器：一问一答串行，游标严格连续。
+/// DNS 连接池。
 ///
-/// # 为什么串行
+/// # 为什么不再用「一把锁 + 一条连接」
 ///
-/// 服务端那条连接是**顺序**处理查询的（读一条 → 查上游 → 回一条）。客户端
-/// 若并发写多条，应答按顺序回来，就必须按 DNS ID 做多路复用；串行化后
-/// 「写一条、读一条」天然对齐，不需要任何应答匹配逻辑。
-struct DnsSession {
-    conn: tokio::sync::Mutex<Option<DnsConn>>,
+/// 旧实现用 `Mutex<Option<DnsConn>>` 把**所有** DNS 查询串成一条线，理由是
+/// 服务端那条连接是顺序处理查询的（读一条 → 查上游 → 回一条），串行化后
+/// 「写一条、读一条」天然对齐，不需要应答匹配。
+///
+/// 但 DNS 是每设备每秒几十次的高频路径，串行化的代价是：**任何一条查询慢，
+/// 后面全部排队**。现场实测 608 条失败全部是「等 DNS 会话锁超过 20s」——
+/// 锁被一条半开连接长期占住，全机 DNS 停摆。加超时只是把排队变成失败，
+/// 没解决「串行」这个结构性缺陷。
+///
+/// 现在改成池：每条查询独占一条连接，池里没空闲就新建。并发度由池的大小
+/// 和查询速率决定，**任何一条慢查询只影响它自己**。
+///
+/// # 为什么每条连接只能串行用
+///
+/// 服务端那条连接仍然是顺序处理的，所以一条连接同一时刻只给一条查询用
+/// （`DnsConn` 不实现 `Sync` 的并发访问）。这正是「池」而不是「多路复用」
+/// 的原因 —— 并发靠多条连接，不靠一条连接上的多路复用。
+struct DnsPool {
+    idle: tokio::sync::Mutex<Vec<DnsConn>>,
 }
 
-impl DnsSession {
+impl DnsPool {
     fn new() -> Self {
-        Self { conn: tokio::sync::Mutex::new(None) }
+        Self { idle: tokio::sync::Mutex::new(Vec::new()) }
+    }
+
+    /// 取一条连接：优先用池里的空闲连接，没有就新建。
+    ///
+    /// 只在这个极短的临界区里持锁 —— 锁内不做任何 IO，所以不会出现
+    /// 「一条查询卡住把所有人堵死」的情况。
+    async fn take(&self, dns: &DnsCfg) -> io::Result<DnsConn> {
+        let reuse = {
+            let mut idle = self.idle.lock().await;
+            idle.pop()
+        };
+        match reuse {
+            Some(c) => Ok(c),
+            None => bounded_connect(dns).await,
+        }
+    }
+
+    /// 归还一条连接。已退役或池满就丢弃（drop 即关连接）。
+    async fn put(&self, conn: DnsConn) {
+        if conn.served >= DNS_MAX_QUERIES_PER_CONN {
+            return;
+        }
+        let mut idle = self.idle.lock().await;
+        if idle.len() < DNS_POOL_MAX_IDLE {
+            idle.push(conn);
+        }
     }
 
     async fn query(&self, dns: &DnsCfg, query: &[u8]) -> io::Result<Vec<u8>> {
         if query.is_empty() || query.len() > MAX_DNS_MSG {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS 报文长度非法"));
         }
-        // 【锁必须有超时】持锁方可能正卡在一条半开的 TCP 上（见 DNS_OP_TIMEOUT）。
-        // 不给锁等待设上限，一条坏连接就能让之后所有查询无限排队。
-        let mut guard = timeout(DNS_LOCK_TIMEOUT, self.conn.lock()).await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("等 DNS 会话锁超过 {DNS_LOCK_TIMEOUT:?}（前一条查询卡住了）"),
-            )
-        })?;
 
-        // 复用已有连接；没有就新建。
-        let reused = guard.is_some();
-        if !reused {
-            *guard = Some(bounded_connect(dns).await?);
-        }
-        // 借用范围收在块内：出错分支要整体替换 `*guard`，不能与 `conn` 的
-        // 可变借用重叠。
-        //
-        // 【超时必须转成 result 里的 Err，不能用 `?` 抛出函数】那样会绕过下面
-        // 的清理分支，把半开的连接留在 `*guard` 里，下一条查询继续复用它、
-        // 继续卡住 —— 等于没修。
-        let result = {
-            let conn = guard.as_mut().expect("刚建好连接");
-            match timeout(DNS_OP_TIMEOUT, conn.exchange(dns, query)).await {
-                Ok(r) => r,
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("DNS 一问一答超过 {DNS_OP_TIMEOUT:?}（连接可能已半开）"),
-                )),
-            }
+        let mut conn = self.take(dns).await?;
+        let reused = conn.served > 0;
+
+        // 【超时必须转成 result 里的 Err，不能用 `?` 抛出函数】那样会让这条
+        // 可能已半开的连接绕过下面的丢弃分支，被 `put` 回池里继续复用。
+        let result = match timeout(DNS_OP_TIMEOUT, conn.exchange(dns, query)).await {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("DNS 一问一答超过 {DNS_OP_TIMEOUT:?}（连接可能已半开）"),
+            )),
         };
+
         match result {
-            Ok(answer) => Ok(answer),
+            Ok(answer) => {
+                conn.served += 1;
+                self.put(conn).await;
+                Ok(answer)
+            }
             Err(e) => {
-                // 游标可能已错位，这条连接不可再信 —— 丢弃，下次重建。
-                *guard = None;
+                // 游标可能已错位，这条连接不可再信 —— 直接 drop，绝不回池。
+                drop(conn);
                 if !reused {
                     return Err(e);
                 }
-                // 复用连接失败最常见的原因是服务端满 `MAX_QUERIES_PER_SESSION`
-                // 条后主动关闭。重建一条再试一次，避免每 64 条查询丢一个包。
+                // 复用连接失败最常见的原因是服务端满
+                // `MAX_QUERIES_PER_SESSION` 条后主动关闭（或连接被回收）。
+                // 重建一条再试一次，避免丢包。
                 let mut fresh = bounded_connect(dns).await?;
                 let answer = timeout(DNS_OP_TIMEOUT, fresh.exchange(dns, query))
                     .await
@@ -382,7 +420,8 @@ impl DnsSession {
                             format!("DNS 一问一答超过 {DNS_OP_TIMEOUT:?}（新建连接）"),
                         )
                     })??;
-                *guard = Some(fresh);
+                fresh.served = 1;
+                self.put(fresh).await;
                 Ok(answer)
             }
         }
@@ -425,8 +464,8 @@ pub struct UdpBridge {
     /// `None` = 不接管 DNS（配置里没给 dns_upstream），此时 :53 仍走
     /// httpUDP 通道 —— 服务端会把包原样发给原始 DNS 地址，境外大概率不可达。
     dns: Option<DnsCfg>,
-    /// DNS 会话复用器：所有 :53 查询共用一条长连接（一问一答串行）。
-    dns_session: Arc<DnsSession>,
+    /// DNS 连接池：每条查询独占一条连接，池里没空闲就新建。
+    dns_pool: Arc<DnsPool>,
 }
 
 impl UdpBridge {
@@ -457,7 +496,7 @@ impl UdpBridge {
             tunnel_tx,
             stats: Arc::new(UdpBridgeStats::default()),
             dns,
-            dns_session: Arc::new(DnsSession::new()),
+            dns_pool: Arc::new(DnsPool::new()),
         })
     }
 
@@ -556,16 +595,17 @@ impl UdpBridge {
         }
     }
 
-    /// 把一条 DNS 查询送进复用会话，收到应答后投回原 token。
+    /// 把一条 DNS 查询送进连接池，收到应答后投回原 token。
     ///
-    /// # 一条长连接，一问一答
+    /// # 连接池，不是一条长连接
     ///
-    /// 服务端 `handle_dns_tcp_over_udp` 原生就是「一条连接多查询」：循环读
-    /// `[len][query]`、查上游、回 `[len][answer]`，满 64 条才关。所以客户端
-    /// 只需维护一条长连接（`DnsSession`），查询之间复用，游标连续推进。
+    /// 服务端 `handle_dns_tcp_over_udp` 是「一条连接多查询」：循环读
+    /// `[len][query]`、查上游、回 `[len][answer]`，满 64 条才关。所以连接
+    /// 可以复用，游标跨查询连续推进。
     ///
-    /// 以前每条查询新开一条 TCP：每次多花建连 + 握手两个 RTT（实测约
-    /// 560 ms/条），而一条长连接上后续查询只需 1 个 RTT。
+    /// 但**一条连接只能串行用**（服务端顺序处理）。以前全机共用一条连接，
+    /// 一条查询卡住就让后面全部排队 —— 现场 608 条「等锁超过 20s」。现在
+    /// 池里每条连接只服务一条查询，并发靠多条连接，慢查询只影响自己。
     async fn forward_dns(&self, token: [u8; 16], query: &[u8]) -> io::Result<()> {
         let Some(dns) = self.dns.clone() else {
             return Ok(());
@@ -579,10 +619,10 @@ impl UdpBridge {
         let fd6 = self.up6.as_raw_fd();
         // `query` 是借用，必须拷成 owned 才能 move 进 spawn 的任务。
         let query = query.to_vec();
-        let session = Arc::clone(&self.dns_session);
+        let pool = Arc::clone(&self.dns_pool);
 
         tokio::spawn(async move {
-            match session.query(&dns, &query).await {
+            match pool.query(&dns, &query).await {
                 Ok(answer) => {
                     stats.to_tunnel.fetch_add(1, Ordering::Relaxed);
                     let Some(app) = app else { return };
@@ -1348,7 +1388,8 @@ mod tests {
 
         // 客户端：不经过真实握手，直接拿 TcpStream 建 DnsConn 验证游标逻辑。
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let mut conn = DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new() };
+        let mut conn =
+            DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new(), served: 0 };
         let dns = DnsCfg {
             upstream: "8.8.8.8:53".to_string(),
             config: crate::config::ClientConfig::default(),
@@ -1363,17 +1404,14 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// 半开连接必须让查询超时返回错误，而不是永久挂住。
+    /// 半开连接必须让查询超时返回错误，且坏连接绝不能回到池里。
     ///
     /// 现场故障：复用中的 TCP 半开（对端静默消失，既不发数据也不发
-    /// FIN/RST）时 `read_exact` 永远 Pending；而 `DnsSession::query` 全程持锁，
-    /// 于是后续每条查询都堵在 `lock()` 上 —— 全机 DNS 挂掉、日志一行没有、
-    /// 重启即恢复。这条钉住「有界」这个不变量。
+    /// FIN/RST）时 `read_exact` 永远 Pending。旧实现还叠了一层「全程持锁」，
+    /// 于是后续每条查询都堵在 `lock()` 上 —— 全机 DNS 挂掉、重启即恢复。
     ///
+    /// 现在两层都要钉住：超时要在上界内返回，坏连接不能留在池里。
     /// 用一个只收不回的假服务端模拟半开：它读走查询但永不写应答。
-    ///
-    /// 注意测的是 `DnsSession::query` 而不是裸 `exchange` —— 超时是在
-    /// query 层施加的（连接槽归 query 管，超时后要负责把坏连接清掉）。
     #[tokio::test]
     async fn dns_query_times_out_on_half_open_connection() {
         use cns_core::crypto::CuteBiCipher;
@@ -1391,7 +1429,9 @@ mod tests {
         });
 
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let conn = DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new() };
+        // served=1 表示「这是一条复用来的连接」：失败后要触发重建重试路径。
+        let conn =
+            DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new(), served: 1 };
         // cns_server 指向一个必然被拒的端口：超时后会走「重建再试一次」那条
         // 路径，这里让它立刻失败，测试耗时就只剩一次 DNS_OP_TIMEOUT。
         let mut cfg = crate::config::ClientConfig::default();
@@ -1402,11 +1442,11 @@ mod tests {
             cipher: Arc::new(CuteBiCipher::new(b"k")),
         };
 
-        // 预置一条已建立的连接，模拟「复用到半开连接」的真实路径
-        let session = DnsSession { conn: tokio::sync::Mutex::new(Some(conn)) };
+        // 预置一条已建立的连接，模拟「取到半开连接」的真实路径
+        let pool = DnsPool { idle: tokio::sync::Mutex::new(vec![conn]) };
 
         let started = Instant::now();
-        let res = session.query(&dns, b"query").await;
+        let res = pool.query(&dns, b"query").await;
         let elapsed = started.elapsed();
 
         assert!(res.is_err(), "半开连接必须报错，而不是返回应答");
@@ -1414,10 +1454,10 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "超时保护没生效：花了 {elapsed:?}（应在上界内返回）"
         );
-        // 坏连接必须已被清掉，否则下一条查询还会复用它、继续卡住
+        // 坏连接必须已被丢弃，否则下一条查询还会复用它、继续卡住
         assert!(
-            session.conn.lock().await.is_none(),
-            "超时后必须丢弃那条半开连接"
+            pool.idle.lock().await.is_empty(),
+            "超时后必须丢弃那条半开连接，不能回池"
         );
     }
 }
