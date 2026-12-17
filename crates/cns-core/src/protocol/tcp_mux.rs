@@ -87,10 +87,18 @@ const MAX_STREAMS: usize = 256;
 
 /// 会话级接收窗口上限。
 ///
-/// yamux 要求 `>= 256 KiB * max_num_streams`（256 × 256 KiB = 64 MiB）。
 /// 这是**上限**不是预分配：每流窗口从 256 KiB 起步、按 BDP 自动增长，
 /// 只有真的在读的流才会把窗口撑大。
-const MAX_CONNECTION_WINDOW: usize = 64 * 1024 * 1024;
+///
+/// 【必须显著大于 `256 KiB * MAX_STREAMS`】yamux 的自动调优按
+/// `max_connection_receive_window - max_num_streams * DEFAULT_CREDIT` 算每流
+/// 可增长空间（`flow_control.rs` 的 `next_window_update`）。若两者相等，这个
+/// 差值就是 0，每流窗口被锁死在 256 KiB 永不增长 —— 实测 RTT 260ms 时单流
+/// 吞吐被钉在 128 KiB/RTT ≈ 500 KB/s，四并发能线性放大到 1.2 MB/s，正是
+/// 「速率上不去、只在几百 KB 徘徊」的原因。
+///
+/// 取 256 MiB：留出 192 MiB 增长空间，够 256 条流各自涨到约 768 KiB。
+const MAX_CONNECTION_WINDOW: usize = 256 * 1024 * 1024;
 
 // ============================================================================
 //  XOR 适配器
@@ -746,6 +754,23 @@ mod tests {
         let err = sess.open_stream("slow.example:443").await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
         assert!(err.to_string().contains("dial timed out"), "{err}");
+    }
+
+    /// 会话窗口上限必须留出每流增长空间，否则每流窗口被锁死在 256 KiB。
+    ///
+    /// yamux 自动调优按 `max_connection_receive_window - max_num_streams *
+    /// DEFAULT_CREDIT` 算可增长空间；相等时差值为 0，窗口永不翻倍。实测
+    /// RTT 260ms 下单流被钉在 ~500 KB/s。
+    #[test]
+    fn connection_window_leaves_room_for_stream_growth() {
+        const YAMUX_DEFAULT_CREDIT: usize = 256 * 1024;
+        assert!(
+            MAX_CONNECTION_WINDOW > MAX_STREAMS * YAMUX_DEFAULT_CREDIT,
+            "会话窗口上限 {} 必须大于 {} × 256 KiB = {}，否则每流窗口锁死在 256 KiB",
+            MAX_CONNECTION_WINDOW,
+            MAX_STREAMS,
+            MAX_STREAMS * YAMUX_DEFAULT_CREDIT
+        );
     }
 
     /// XOR 适配器必须保持密钥流连续：跨多次读写都不能错位。
