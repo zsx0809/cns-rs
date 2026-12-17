@@ -330,7 +330,7 @@ enum Command {
 
 struct SessionInner {
     cmd_tx: mpsc::Sender<Command>,
-    alive: AtomicBool,
+    alive: Arc<AtomicBool>,
     /// 服务端专用：driver 收到的入向流。客户端为 `None`。
     inbound: Option<tokio::sync::Mutex<mpsc::Receiver<io::Result<yamux::Stream>>>>,
 }
