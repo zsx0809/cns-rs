@@ -5,14 +5,18 @@
 #   3. 起真实 cns-client 二进制（SOCKS5 入口）
 #   4. curl --socks5-hostname 走完整隧道
 #   5. 断言拿到目标返回内容
-# 用法: bash crates/cns-server/tests/smoke_real_binary.sh [server_bin] [client_bin]
-#       （在仓库根执行；默认取 dist/cns-server-<arch> 与 dist/cns-client-<arch>）
+# 用法: bash crates/cns-server/tests/smoke_real_binary.sh [cns_bin]
+#       （在仓库根执行；默认取 dist/cns-<arch>）
+#
+# 单一二进制：同一个文件既是客户端也是服务端，角色由**调用名**决定。
+# 所以这里给它建两个符号链接（cns-server / cns-client），验证的正是这条
+# 分派路径本身 —— 部署时也是这么用的。
 set -uo pipefail
 
-# 裸文件名（如 cns-server-aarch64）会被当成 PATH 查找而报 command not found，
+# 裸文件名（如 cns-aarch64）会被当成 PATH 查找而报 command not found，
 # 这里统一解析成相对路径，保证按 README 抄的命令能直接跑。
 # 产物只存放在仓库的 dist/ 下（scripts/build.sh 的输出目录），所以裸名先看 dist/，
-# 再看当前目录 —— 旧文档里的 `... smoke_real_binary.sh cns-server-aarch64 ...` 依然可用。
+# 再看当前目录。
 # 含任意 "/" 即视为路径（绝对或相对），原样使用。
 resolve_bin() {
     case "$1" in
@@ -21,8 +25,7 @@ resolve_bin() {
              else printf './%s\n' "$1"; fi ;;
     esac
 }
-SERVER_BIN="$(resolve_bin "${1:-cns-server-$(uname -m)}")"
-CLIENT_BIN="$(resolve_bin "${2:-cns-client-$(uname -m)}")"
+CNS_BIN="$(resolve_bin "${1:-cns-$(uname -m)}")"
 PASS="cns-smoke-$(date +%s)"
 TMP="$(mktemp -d)"
 PIDS=()
@@ -36,10 +39,15 @@ trap cleanup EXIT INT TERM
 fail() { echo "✗ $*" >&2; exit 1; }
 step() { echo "── $*"; }
 
-[ -x "$SERVER_BIN" ] || fail "找不到可执行的服务端: $SERVER_BIN"
-[ -x "$CLIENT_BIN" ] || fail "找不到可执行的客户端: $CLIENT_BIN"
+[ -x "$CNS_BIN" ] || fail "找不到可执行的二进制: $CNS_BIN"
 
-PORT_S=12599; PORT_S5=10899; PORT_T=18099; DNS_PORT=16653
+# 改名即换角色：符号链接的名字决定 cns 以哪种身份运行。
+ln -sf "$(cd "$(dirname "$CNS_BIN")" && pwd)/$(basename "$CNS_BIN")" "$TMP/cns-server"
+ln -sf "$(cd "$(dirname "$CNS_BIN")" && pwd)/$(basename "$CNS_BIN")" "$TMP/cns-client"
+SERVER_BIN="$TMP/cns-server"
+CLIENT_BIN="$TMP/cns-client"
+
+PORT_S=12599; PORT_S5=10899; PORT_T=18099
 
 step "写入服务端配置（口令非空，关私网拦截以便测环回）"
 cat > "$TMP/server.json" <<JSON
@@ -63,7 +71,6 @@ JSON
 cat > "$TMP/client.json" <<JSON
 {
   "socks5_listen": "127.0.0.1:${PORT_S5}",
-  "dns_listen": "127.0.0.1:${DNS_PORT}",
   "cns_server": "127.0.0.1:${PORT_S}",
   "cns_password": "${PASS}",
   "proxy_key": "Meng",
@@ -71,8 +78,7 @@ cat > "$TMP/client.json" <<JSON
   "header_host": "mclient.alipay.com",
   "enable_tfo": false,
   "timeout_seconds": 10,
-  "dns_upstream": ["223.5.5.5:53"],
-  "block_ipv6": true,
+  "dns_upstream": "223.5.5.5:53",
   "enable_udp_tunnel": true
 }
 JSON
@@ -107,9 +113,8 @@ SP=$!; PIDS+=("$SP")
 
 step "启动 cns-client"
 # 不设 -g：非 root 下切 GID 会失败，测试只要 SOCKS5 路径
-# --no-dns：本用例只验证 TCP 隧道主链路；DNS 隧道路径需要占用 UDP 53，
-#           由 scripts/bench.sh（root 环境）覆盖
-"$CLIENT_BIN" -c "$TMP/client.json" --no-dns -t 17750 >"$TMP/client.log" 2>&1 &
+# -t 17750：透明代理端口写死，避免与宿主上正在跑的实例抢端口
+"$CLIENT_BIN" -c "$TMP/client.json" -t 17750 >"$TMP/client.log" 2>&1 &
 CP=$!; PIDS+=("$CP")
 
 for i in $(seq 1 30); do

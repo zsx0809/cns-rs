@@ -1,6 +1,6 @@
+use crate::config::Config;
+use crate::serve::{bind_listeners, run_listener, ServerCtx};
 use clap::Parser;
-use cns_server::config::Config;
-use cns_server::serve::{bind_listeners, run_listener, ServerCtx};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -27,8 +27,11 @@ struct Args {
     listen: Vec<String>,
 }
 
+/// 以服务端角色运行（由 `cns` 统一入口按文件名分派进来）。
+///
+/// `argv` 含程序名（`argv[0]`），语义同 `std::env::args_os()`。
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     // 生产环境安全日志：默认 warn 以上，避免热路径刷爆 VPS 磁盘。
     //
     // RUST_LOG 只解析**纯级别名**（error/warn/info/debug/trace/off，或 0..5）：
@@ -41,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN);
     tracing_subscriber::fmt().with_max_level(level).init();
 
-    let args = Args::parse();
+    let args = Args::parse_from(argv);
 
     // 关键修复：配置错误必须 fail-fast。
     // 旧实现解析失败后静默使用默认配置，而默认 encrypt_password 为空 = 明文开放代理。

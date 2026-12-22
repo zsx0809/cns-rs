@@ -12,6 +12,7 @@ members = [
     "crates/cns-core",
     "crates/cns-server",
     "crates/cns-client",
+    "crates/cns",
     "crates/cns-ebpf-common",
     "crates/cns-ebpf",
 ]
@@ -88,6 +89,7 @@ aya = "0.16"
 cns-core = { path = "crates/cns-core" }
 cns-server = { path = "crates/cns-server" }
 cns-client = { path = "crates/cns-client" }
+cns = { path = "crates/cns" }
 cns-ebpf-common = { path = "crates/cns-ebpf-common" }
 cns-ebpf = { path = "crates/cns-ebpf" }
 

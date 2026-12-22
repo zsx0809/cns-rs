@@ -6,6 +6,21 @@
 
 ### 变更
 
+- **合并为单一二进制（客户端 / 服务端同一个文件）**：新增 `crates/cns`，把
+  `cns-client` 与 `cns-server` 的 `main` 各自改成 `run(argv)` 库入口，由统一
+  入口按**调用名**（`argv[0]`）分派角色 —— 叫 `cns-client` 就是客户端，
+  叫 `cns-server` 就是服务端；没改名时可用 `cns run` / `cns serve` 显式指定。
+  部署时改个名字即可，模块脚本的 `pkill -x cns-client`、systemd unit 的
+  `ExecStart=`、OpenRC 的 `command=` 一行都不用动。
+- **产物从三个减到两个**：`cns-x86_64` 与 `cns-aarch64`，统一走 musl 静态。
+  不再有 Android 专用产物 —— musl 静态二进制在 Android 上用 root 本来就能
+  直接跑，NDK 交叉编译链（`aarch64-linux-android` / bionic / `linker64`）
+  整条链路删除，CI 的 `Setup Android NDK` 与 `Build cns-client` 两步一并去掉。
+  模块 zip 里的 `Core/cns-client` 改从 `dist/cns-aarch64` 注入。
+- **脚本跟上新命名**：`scripts/build.sh` 只构建两个架构（`--server-only` /
+  `--client-only` 两个开关随拆分一起删掉）、`install.sh` 下载 `cns-<arch>`、
+  `scripts/bench.sh` 改用 `cns serve` / `cns run`、
+  `smoke_real_binary.sh` 用符号链接验证「改名即换角色」这条分派路径。
 - **退役 `sniff` 模块（TLS SNI / HTTP Host 首包嗅探）**：该模块是早期 DNS 被投毒、
   拿不到正确解析结果时用来还原真实域名的。DNS 改走服务端 `DnsTcpOverUdp` 之后
   已无存在意义 —— 客户端现在直接用 eBPF 记下的原始目的地址，不再为每条 TCP

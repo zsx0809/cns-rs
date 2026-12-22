@@ -38,16 +38,15 @@ die() { printf '\033[31m ✗\033[0m %s\n' "$*" >&2; exit 1; }
 
 command -v python3 >/dev/null 2>&1 || die "需要 python3"
 
-SERVER_BIN="${SERVER_BIN:-target/release/cns-server}"
-CLIENT_BIN="${CLIENT_BIN:-target/release/cns-client}"
+# 单一二进制：`cns serve` = 服务端，`cns run` = 客户端（见 crates/cns/src/main.rs）。
+BIN="${BIN:-target/release/cns}"
 
 if [ "$SKIP_BUILD" = "0" ]; then
     say "构建 release"
-    cargo build --release -p cns-server -p cns-client >/dev/null 2>&1 || die "构建失败"
+    cargo build --release -p cns >/dev/null 2>&1 || die "构建失败"
 fi
-[ -x "$SERVER_BIN" ] || die "找不到 $SERVER_BIN（先跑 cargo build --release 或加 --build）"
-[ -x "$CLIENT_BIN" ] || die "找不到 $CLIENT_BIN"
-say "被测产物: $("$SERVER_BIN" --version 2>/dev/null) / $("$CLIENT_BIN" --version 2>/dev/null)"
+[ -x "$BIN" ] || die "找不到 $BIN（先跑 cargo build --release 或加 --build）"
+say "被测产物: $("$BIN" serve --version 2>/dev/null) / $("$BIN" run --version 2>/dev/null)"
 
 WORK="$(mktemp -d)"
 cleanup() {
@@ -139,9 +138,9 @@ PY
 echo $! > "$WORK/target.pid"
 sleep 0.6
 
-"$SERVER_BIN" -c "$WORK/server.json" > "$WORK/s.log" 2>&1 &
+"$BIN" serve -c "$WORK/server.json" > "$WORK/s.log" 2>&1 &
 echo $! > "$WORK/server.pid"
-"$CLIENT_BIN" -c "$WORK/client.json" > "$WORK/c.log" 2>&1 &
+"$BIN" run -c "$WORK/client.json" > "$WORK/c.log" 2>&1 &
 echo $! > "$WORK/client.pid"
 sleep 1.2
 for f in server client target; do

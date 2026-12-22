@@ -1,0 +1,14 @@
+[package]
+name = "cns"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CuteBi Network Suite: 单一二进制，按调用名分派客户端/服务端角色"
+
+[dependencies]
+cns-client = { workspace = true }
+cns-server = { workspace = true }
+anyhow = { workspace = true }

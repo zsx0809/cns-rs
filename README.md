@@ -3,12 +3,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-stable-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/Server-Linux%20(musl%20static)-green)]()
-[![Platform](https://img.shields.io/badge/Client-Android%20arm64%20(bionic)-blue)]()
+[![Platform](https://img.shields.io/badge/Client-Android%20arm64%20(musl%20static)-blue)]()
 [![Release](https://img.shields.io/github/v/release/zsx0809/cns-rs?color=brightgreen)](https://github.com/zsx0809/cns-rs/releases)
 
 基于纯异步 Rust（**Tokio 1.x** + **Socket2** + **Tokio-Util**）对经典免流/网络穿透工具 **CuteBi Network Suite (CNS / CLNC)** 的重构。
 
-标准 **Cargo Workspace** 三组件架构：**服务端 `cns-server`**、**客户端 `cns-client`**、**Android Magisk / KernelSU / APatch 模块**。与原版 Go/C 保持**协议级双向兼容**（伪装头格式、`(%>w<%)` 特征串、`httpUDP` 帧、`tcpDNS` 报文、粘包与密钥流游标语义全部逐字节对齐）。
+标准 **Cargo Workspace** 多组件架构：**单一二进制 `cns`**（同一份文件既是服务端也是客户端，
+角色由调用名决定）、**Android Magisk / KernelSU / APatch 模块**。与原版 Go/C 保持**协议级双向兼容**
+（伪装头格式、`(%>w<%)` 特征串、`httpUDP` 帧、`tcpDNS` 报文、粘包与密钥流游标语义全部逐字节对齐）。
 
 > **免流原理说明**：CNS 类工具的免流本质是**用合法免流域名的 HTTP 伪装头替换真实目标地址**，隧道里所有 TCP/UDP/DNS 会话都必须携带这个请求头。`cns-rs` 不做任何"绕过计费系统"的事，它只是一个协议实现与性能工程；能否免流取决于你的运营商规则。**请仅在你拥有合法使用权的 SIM 与自建服务端上使用。**
 
@@ -138,7 +140,7 @@ Android GKI 内核默认没有编译 `ip6table_nat`（没有 IPv6 NAT 表），�
 
 ## 📦 产物与部署
 
-**产物不入库**，GitHub Releases 是唯一权威来源。CI 在打 tag 时上传三个二进制、
+**产物不入库**，GitHub Releases 是唯一权威来源。CI 在打 tag 时上传两个二进制、
 `sha256sums.txt` 与模块 zip，`install.sh` 从 `releases/latest/download/` 拉取。
 
 ```text
@@ -151,22 +153,36 @@ cns-rs/
 └── install.sh       # 对外安装入口，必须留在根目录
 ```
 
+**单一二进制**：客户端与服务端是同一个文件，**角色由调用名决定**（见
+`crates/cns/src/main.rs`）。部署时改个名字就行 —— 模块脚本里的
+`pkill -x cns-client`、systemd unit 的 `ExecStart=`、OpenRC 的 `command=`
+全都不用改。
+
+| 调用名 | 角色 |
+| :--- | :--- |
+| `cns-client` | 客户端：透明代理 + SOCKS5 + eBPF |
+| `cns-server` | 服务端：隧道中继 |
+| `cns run` / `cns serve` | 同上（没改名时的显式子命令写法） |
+
 | 产物 | 目标三元组 | 链接方式 | 用途 |
 | :--- | :--- | :--- | :--- |
-| `cns-server-x86_64` | `x86_64-unknown-linux-musl` | **静态** | VPS 服务端（主流方案） |
-| `cns-server-aarch64` | `aarch64-unknown-linux-musl` | **静态** | ARM 服务器 / 小鸡 / OpenWrt |
-| `cns-client-aarch64` | `aarch64-linux-android` | 动态（`/system/bin/linker64`） | 手机客户端，打包时注入模块 zip |
-| `sha256sums.txt` | — | — | `install.sh` 下载校验依据（另有三份同名 `.sha256`） |
+| `cns-x86_64` | `x86_64-unknown-linux-musl` | **静态** | VPS（改名 `cns-server`） |
+| `cns-aarch64` | `aarch64-unknown-linux-musl` | **静态** | ARM 服务器 / 手机模块（改名 `cns-client`） |
+| `sha256sums.txt` | — | — | `install.sh` 下载校验依据（另有两份同名 `.sha256`） |
 
 ```bash
 bash scripts/build_bpf.sh             # 先编 eBPF 字节码（cargo build 之前必须跑）
-bash scripts/build.sh                 # 构建全部三个产物到 dist/ + 生成 sha256sums.txt
-bash scripts/build.sh --server-only   # 只要服务端
-bash scripts/build.sh --client-only   # 只要手机客户端
-python3 scripts/build_module.py       # 打包模块 zip（自动取 dist/cns-client-aarch64）
+bash scripts/build.sh                 # 构建全部两个产物到 dist/ + 生成 sha256sums.txt
+bash scripts/build.sh --arch aarch64  # 只构建指定架构
+python3 scripts/build_module.py       # 打包模块 zip（自动取 dist/cns-aarch64）
 ```
 
-`scripts/build.sh` 会**断言**服务端产物为 `statically linked`、客户端产物为 Android aarch64，并对同架构产物实跑 `--version` 自检；不满足即中止 —— 避免把 bionic 二进制装到 Ubuntu 上（这是 v0.1.x 的真实故障）。
+`scripts/build.sh` 会**断言**产物为 `statically linked`，并对同架构产物实跑
+`--version` 自检；不满足即中止。
+
+> **为什么不再有 Android 专用产物**：musl 静态二进制在 Android 上用 root
+> 本来就能直接跑，不需要 NDK 交叉编译链，也不需要 `/system/bin/linker64`。
+> 砍掉这条链路后，每个架构只剩一个产物，CI 也少一个 job 步骤。
 
 ---
 
@@ -215,7 +231,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zsx0809/cns-rs/main/install.
 ## 📱 Android 模块
 
 ```bash
-python3 scripts/build_module.py  # 自动使用 dist/cns-client-aarch64
+python3 scripts/build_module.py  # 自动使用 dist/cns-aarch64（改名为 Core/cns-client）
 # 产物：dist/cns-rs-v<版本>-magisk-ksu-apatch-arm64.zip (+ .sha256)
 ```
 

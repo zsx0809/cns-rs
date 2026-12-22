@@ -4,7 +4,8 @@
 相对旧版的改动：
 * 版本号从 `Cargo.toml` 的 `[workspace.package] version` 单一真源读取，
   不再在脚本里硬编码（旧版脚本写死 v0.1.0，发布包却是 v0.1.1，两边对不上）。
-* 二进制从 `dist/cns-client-aarch64` 注入到 zip 的 `Core/cns-client`，
+* 二进制从 `dist/cns-aarch64` 注入到 zip 的 `Core/cns-client`（统一二进制，
+  靠调用名分派角色：同一个文件在 VPS 上改名成 `cns-server` 就是服务端），
   模块源码目录里不再保存任何二进制副本；zip 与 .sha256 也写进 `dist/`，
   仓库根目录只留源码与脚本（`scripts/build_module.py` 自己也是 scripts/ 的一员）。
 * 权限按类型区分：脚本与二进制 0755，配置/文档 0644（旧版把 README 和 json 也设成
@@ -66,15 +67,14 @@ def read_elf_arch(path: str) -> tuple[str, str]:
     return ({183: "aarch64", 62: "x86_64", 40: "arm32"}.get(e_machine, f"0x{e_machine:x}"), linkage)
 
 
-def validate_binary(path: str, *, want_linker: bool) -> str:
+def validate_binary(path: str, *, require_static: bool) -> str:
     arch, linkage = read_elf_arch(path)
     if arch != "aarch64":
         sys.exit(f"✗ {os.path.basename(path)} 架构是 {arch}，模块只接受 aarch64")
-    if want_linker and linkage != "dynamic":
-        # bionic 动态链接是 Android 客户端的正常形态；musl 静态说明拿错了产物
-        print(f"   ⚠ 警告：{os.path.basename(path)} 看起来是静态产物（非 bionic 动态链接）")
-    if not want_linker and linkage != "static":
-        print(f"   ⚠ 警告：{os.path.basename(path)} 是动态链接，VPS 部署可能缺库")
+    if require_static and linkage != "static":
+        # 模块里跑的是 musl 静态产物（Android 上用 root 直接可执行）。
+        # bionic 动态链接的旧产物已不再构建 —— 出现说明拿错了文件。
+        sys.exit(f"✗ {os.path.basename(path)} 是动态链接产物，模块只接受 musl 静态二进制")
     return arch
 
 
@@ -186,7 +186,7 @@ def collect_entries(binary: str | None, keep_existing_binary: bool) -> list[tupl
             if not keep_existing_binary and rel == "Core/cns-client":
                 sys.exit(
                     "✗ android-module/Core/cns-client 是仓库里的旧副本。\n"
-                    "  请先运行 bash scripts/build.sh 生成 dist/cns-client-aarch64，"
+                    "  请先运行 bash scripts/build.sh 生成 dist/cns-aarch64，"
                     "或用 --binary 显式指定。"
                 )
             mode = EXECUTABLE_MODE if (rel in exec_names or rel.startswith("Core/") and rel.endswith(".sh")) else DATA_MODE
@@ -197,14 +197,14 @@ def collect_entries(binary: str | None, keep_existing_binary: bool) -> list[tupl
     if binary:
         if not os.path.isfile(binary):
             sys.exit(f"✗ 找不到二进制: {binary}")
-        validate_binary(binary, want_linker=True)
+        validate_binary(binary, require_static=True)
         entries.append(("Core/cns-client", binary, EXECUTABLE_MODE))
-        print(f"✓ 注入 Android 客户端: {os.path.relpath(binary, ROOT)} ({os.path.getsize(binary)/1048576:.2f} MiB)")
+        print(f"✓ 注入模块二进制（cns-client）: {os.path.relpath(binary, ROOT)} ({os.path.getsize(binary)/1048576:.2f} MiB)")
     else:
         client = os.path.join(SRC, "Core", "cns-client")
         if not os.path.isfile(client):
             sys.exit("✗ 既没有 --binary 也没有 android-module/Core/cns-client")
-        validate_binary(client, want_linker=True)
+        validate_binary(client, require_static=True)
         entries.append(("Core/cns-client", client, EXECUTABLE_MODE))
 
     # 路径安全：zip slip
@@ -262,7 +262,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="打包 cns-rs Android 模块")
     ap.add_argument(
         "--binary",
-        help="要注入的 aarch64 Android cns-client 路径（默认自动查找 dist/cns-client-aarch64）",
+        help="要注入的 aarch64 musl 静态二进制路径（默认自动查找 dist/cns-aarch64）",
     )
     ap.add_argument("--version", help="覆盖版本号（默认读 Cargo.toml）")
     ap.add_argument("--out", default=DIST, help=f"输出目录（默认 {os.path.relpath(DIST, ROOT)}/）")
@@ -272,8 +272,8 @@ def main() -> None:
     validate_shell_scripts()
     binary = args.binary
     if binary is None:
-        # 产物只有一处：仓库的 dist/cns-client-aarch64
-        for cand in (os.path.join(DIST, "cns-client-aarch64"),):
+        # 产物只有一处：仓库的 dist/cns-aarch64
+        for cand in (os.path.join(DIST, "cns-aarch64"),):
             if os.path.isfile(cand):
                 binary = cand
                 break

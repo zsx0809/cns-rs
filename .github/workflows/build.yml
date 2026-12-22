@@ -30,7 +30,7 @@ jobs:
   #
   # 【为什么单独一个 job】
   #
-  # musl / android 构建走 `cargo zigbuild`（Docker 容器），容器内没有
+  # musl 构建走 `cargo zigbuild`（Docker 容器），容器内没有
   # bpf-linker，也没有 rust-src 的 bpf 目标 —— `build.rs` 在里面调 cargo 编
   # 内核程序会卡死二十多分钟无输出（实测）。
   #
@@ -143,57 +143,36 @@ jobs:
         run: |
           rustup target add x86_64-unknown-linux-musl
           rustup target add aarch64-unknown-linux-musl
-          rustup target add aarch64-linux-android
 
       - name: Install zig & cargo-zigbuild
         run: |
           pip install ziglang cargo-zigbuild
 
-      - name: Build cns-server (x86_64-unknown-linux-musl)
+      # 统一二进制：同一个 crate 产出既是客户端也是服务端，靠调用名分派角色
+      # （见 crates/cns/src/main.rs）。所以每个架构只编一个产物。
+      - name: Build cns (x86_64-unknown-linux-musl)
         run: |
           mkdir -p dist
-          cargo zigbuild --release --target x86_64-unknown-linux-musl -p cns-server
-          cp target/x86_64-unknown-linux-musl/release/cns-server dist/cns-server-x86_64
+          cargo zigbuild --release --target x86_64-unknown-linux-musl -p cns
+          cp target/x86_64-unknown-linux-musl/release/cns dist/cns-x86_64
 
-      - name: Build cns-server (aarch64-unknown-linux-musl)
+      - name: Build cns (aarch64-unknown-linux-musl)
         run: |
-          cargo zigbuild --release --target aarch64-unknown-linux-musl -p cns-server
-          cp target/aarch64-unknown-linux-musl/release/cns-server dist/cns-server-aarch64
-
-      - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r30
-          add-to-path: true
-
-      - name: Build cns-client (aarch64-linux-android)
-        run: |
-          TOOLCHAIN=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64
-          CLANG=$TOOLCHAIN/bin/aarch64-linux-android24-clang
-          AR=$TOOLCHAIN/bin/llvm-ar
-          STRIP=$TOOLCHAIN/bin/llvm-strip
-          
-          CC_aarch64_linux_android=$CLANG \
-          CXX_aarch64_linux_android=${CLANG}++ \
-          AR_aarch64_linux_android=$AR \
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG \
-          cargo build --release --target aarch64-linux-android -p cns-client
-          
-          cp target/aarch64-linux-android/release/cns-client dist/cns-client-aarch64
-          $STRIP dist/cns-client-aarch64
+          cargo zigbuild --release --target aarch64-unknown-linux-musl -p cns
+          cp target/aarch64-unknown-linux-musl/release/cns dist/cns-aarch64
 
       - name: Package Magisk / KernelSU module
         run: |
-          cp dist/cns-client-aarch64 android-module/Core/cns-client
+          # 模块里那份就叫 cns-client：按调用名分派角色，改名即客户端。
+          cp dist/cns-aarch64 android-module/Core/cns-client
           python3 scripts/build_module.py
 
       - name: Generate SHA-256 Checksums
         run: |
           cd dist
-          sha256sum cns-server-x86_64 > cns-server-x86_64.sha256
-          sha256sum cns-server-aarch64 > cns-server-aarch64.sha256
-          sha256sum cns-client-aarch64 > cns-client-aarch64.sha256
-          sha256sum cns-server-x86_64 cns-server-aarch64 cns-client-aarch64 > sha256sums.txt
+          sha256sum cns-x86_64 > cns-x86_64.sha256
+          sha256sum cns-aarch64 > cns-aarch64.sha256
+          sha256sum cns-x86_64 cns-aarch64 > sha256sums.txt
           cat sha256sums.txt
 
       - name: Upload Artifacts

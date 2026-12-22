@@ -2,21 +2,22 @@
 # ============================================================================
 # cns-rs 产物构建
 #
-#   cns-server-x86_64   x86_64-unknown-linux-musl   真静态  -> VPS 服务端
-#   cns-server-aarch64  aarch64-unknown-linux-musl  真静态  -> ARM 服务器/OpenWrt
-#   cns-client-aarch64  aarch64-linux-android       bionic  -> 手机（模块内）
-#   （三个产物只写在 dist/ 一份，与 README / install.sh / Releases 的指向一致）
+#   cns-x86_64   x86_64-unknown-linux-musl   真静态  -> VPS（改名 cns-server）
+#   cns-aarch64  aarch64-unknown-linux-musl  真静态  -> ARM 服务器 / 手机模块（改名 cns-client）
+#   （两个产物只写在 dist/ 一份，与 README / install.sh / Releases 的指向一致）
 #
-# 为什么服务端用 musl、客户端用 Android：
-#   服务端要在各种发行版/内核上「拷过去就能跑」，glibc 版本墙会直接导致
-#   CentOS 7 之类跑不起来；musl 静态无此问题。
-#   客户端跑在 Android 上，linker 必须是 /system/bin/linker64，
-#   用 bionic 目标产物最小且不需要任何额外 .so。
+# 同一个二进制既是客户端也是服务端，角色由**调用名**决定（见
+# crates/cns/src/main.rs）。所以每个架构只编一个产物：部署时把它改名成
+# `cns-server` 或 `cns-client` 即可，模块脚本、systemd unit、OpenRC 服务
+# 里那些认进程名的地方全都不用改。
+#
+# 为什么统一用 musl 静态：拷过去就能跑，没有 glibc 版本墙，也没有 Android
+# NDK 交叉编译链的依赖 —— musl 静态产物在 Android 上用 root 直接可跑。
 #
 # 用法:
-#   bash scripts/build.sh                  # 构建全部三个产物到 dist/
+#   bash scripts/build.sh                  # 构建全部两个产物到 dist/
 #   bash scripts/build.sh --host           # 只构建当前架构（调试用）
-#   bash scripts/build.sh --server-only    # 只构建服务端
+#   bash scripts/build.sh --arch aarch64   # 只构建指定架构
 #   bash scripts/build.sh --clean          # 构建后清理 target/ 释放空间
 # ============================================================================
 set -euo pipefail
@@ -30,16 +31,12 @@ DIST="$ROOT/dist"
 mkdir -p "$DIST"
 
 SERVER_ARCHES=()
-BUILD_CLIENT=1
-BUILD_SERVER=1
 CLEAN_AFTER=0
 HOST_ONLY=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --host)         HOST_ONLY=1 ;;
-        --client-only)  BUILD_SERVER=0 ;;
-        --server-only)  BUILD_CLIENT=0 ;;
         --arch)         shift; SERVER_ARCHES+=("$1") ;;
         --clean)        CLEAN_AFTER=1 ;;
         -h|--help)      sed -n '2,21p' "$0"; exit 0 ;;
@@ -74,26 +71,24 @@ case "$HOST_TRIPLE" in
     *)         HOST_TRIPLE_ARCH_RE="$HOST_TRIPLE" ;;
 esac
 CARGO="${CARGO:-cargo}"
-if [ "$BUILD_SERVER" = "1" ]; then
-    NEED_TOOLCHAIN_PKG=0
-    for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-        [ -d "$(rustc --print sysroot)/lib/rustlib/$t" ] || NEED_TOOLCHAIN_PKG=1
-    done
+NEED_TOOLCHAIN_PKG=0
+for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    [ -d "$(rustc --print sysroot)/lib/rustlib/$t" ] || NEED_TOOLCHAIN_PKG=1
+done
 
-    if [ "$NEED_TOOLCHAIN_PKG" = "1" ] && [ "${RUSTUP_TOOLCHAIN:-}" != "" ]; then
-        log "缺少 musl std，尝试 rustup target add"
-        rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl >/dev/null 2>&1 || true
-    fi
-    for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-        [ -d "$(rustc --print sysroot)/lib/rustlib/$t" ] \
-            || die "目标 $t 的 std 不存在。请先安装：
-       方式 A（有 rustup）: rustup target add $t
-       方式 B（无 rustup，本项目脚本做法）:
-         从镜像下载 rust-std-<ver>-$t.tar.xz，解压后把
-         <sysroot>/lib/rustlib/$t 合并进当前 sysroot，
-         并保证 host 的 rustc 版本与 std 版本一致"
-    done
+if [ "$NEED_TOOLCHAIN_PKG" = "1" ] && [ "${RUSTUP_TOOLCHAIN:-}" != "" ]; then
+    log "缺少 musl std，尝试 rustup target add"
+    rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl >/dev/null 2>&1 || true
 fi
+for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    [ -d "$(rustc --print sysroot)/lib/rustlib/$t" ] \
+        || die "目标 $t 的 std 不存在。请先安装：
+   方式 A（有 rustup）: rustup target add $t
+   方式 B（无 rustup，本项目脚本做法）:
+     从镜像下载 rust-std-<ver>-$t.tar.xz，解压后把
+     <sysroot>/lib/rustlib/$t 合并进当前 sysroot，
+     并保证 host 的 rustc 版本与 std 版本一致"
+done
 
 # 产物只落在 dist/ 一份。
 # 曾经这里还镜像到根目录与 bin/，但 README 与 install.sh 的下载链接都以 dist/ 为准，
@@ -136,114 +131,31 @@ build_static() {
     ok "dist/$out ($(du -h "$DIST/$out" | cut -f1))"
 }
 
-# 在多个常见命名里挑一个真正存在的 Android 编译器
-detect_android_cc() {
-    local prefix="$1"
-    local cands=(
-        "${CC_aarch64_linux_android:-}"
-        "$prefix/bin/aarch64-linux-android-clang"
-        "$prefix/bin/aarch64-linux-android24-clang"
-        "$prefix/bin/aarch64-linux-android21-clang"
-        "$prefix/bin/aarch64-linux-android-gcc"
-        "${ANDROID_NDK_ROOT:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
-    )
-    local c
-    for c in "${cands[@]}"; do
-        [ -n "$c" ] && [ -x "$c" ] && { echo "$c"; return 0; }
-    done
-    return 1
-}
-
-build_android() {
-    local out="cns-client-aarch64"
-    log "构建 cns-client -> aarch64-linux-android (bionic)"
-    local prefix="${TERMUX_PREFIX:-/data/data/com.termux/files/usr}"
-    local cc
-    cc="$(detect_android_cc "$prefix")" || die "找不到 Android 交叉编译器（试过 aarch64-linux-android-clang / ...24-clang / android-gcc / \$ANDROID_NDK_ROOT）
-   本项目默认使用 Termux 自带的 android 工具链：pkg install rust-bin 或 apt 里等价物"
-    log "  使用编译器: $cc"
-    # 自检：这个编译器真的产出 bionic 动态链接物
-    local probe="${TMPDIR:-/tmp}/cns-android-probe-$$.c"
-    echo 'int main(void){return 0;}' >"$probe"
-    if "$cc" "$probe" -o "${probe}.out" 2>/dev/null; then
-        file -b "${probe}.out" | grep -qi 'linker64' \
-            || die "$cc 产出的不是 Android 二进制：$(file -b "${probe}.out")"
-    else
-        die "$cc 无法编译最小程序，工具链不完整"
-    fi
-    rm -f "$probe" "${probe}.out"
-
-    # Termux 的 cargo 自带 android std；若用别的 cargo 则要求 sysroot 里有该目标
-    local acargo="${ANDROID_CARGO:-$prefix/bin/cargo}"
-    [ -x "$acargo" ] || acargo="$CARGO"
-    if [ "$acargo" = "$CARGO" ]; then
-        [ -d "$(rustc --print sysroot)/lib/rustlib/aarch64-linux-android" ] \
-            || die "当前 cargo 的 sysroot 没有 aarch64-linux-android std
-   请用 Termux 内的 cargo 编译客户端：ANDROID_CARGO=$prefix/bin/cargo bash scripts/build.sh"
-    fi
-
-    # 关键：cargo 通过 PATH 解析 rustc。若 PATH 里 /opt/rust199 在前，
-    # 用的是没有 android std 的 rustc，会报 "can't find crate for std"。
-    PATH="$prefix/bin:$PATH" \
-    CC_aarch64_linux_android="$cc" \
-    CXX_aarch64_linux_android="${CXX_aarch64_linux_android:-${cc}++}" \
-    AR_aarch64_linux_android="${AR_aarch64_linux_android:-$prefix/bin/aarch64-linux-android-ar}" \
-    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$cc" \
-    CARGO_TARGET_DIR="${ANDROID_TARGET_DIR:-target-android}" \
-    CARGO_HOME="${ANDROID_CARGO_HOME:-$HOME/.cargo}" \
-        "$acargo" build --release --target aarch64-linux-android -p cns-client
-
-    local src="target-android/aarch64-linux-android/release/cns-client"
-    [ -f "$src" ] || src="target/aarch64-linux-android/release/cns-client"
-    [ -f "$src" ] || die "编译完成但找不到 cns-client 产物"
-    local desc; desc="$(file -b "$src")"
-    echo "    $desc"
-    echo "$desc" | grep -qi 'linker64' \
-        || die "$src 不是 Android bionic 产物（缺 /system/bin/linker64）"
-    # file 对 arm64 ELF 的输出措辞是 "ARM aarch64" 或 "arm64"，两者都要接受
-    echo "$desc" | grep -qiE 'aarch64|arm64' || die "$src 不是 arm64: $desc"
-    publish "$src" "$out"
-    ok "dist/$out ($(du -h "$DIST/$out" | cut -f1))"
-}
-
 # ---------------------------------------------------------------- 执行
 if [ "$HOST_ONLY" = "1" ]; then
-    if [ "$BUILD_SERVER" = "1" ]; then
-        build_static "$HOST_TRIPLE" "" "cns-server-host" cns-server "static\|dynamically linked" || true
-    fi
+    build_static "$HOST_TRIPLE" "" "cns-host" cns "static\|dynamically linked" || true
     exit 0
 fi
 
-if [ "$BUILD_SERVER" = "1" ]; then
-    if [ ${#SERVER_ARCHES[@]} -eq 0 ]; then
-        SERVER_ARCHES=(x86_64 aarch64)
-    fi
-    for a in "${SERVER_ARCHES[@]}"; do
-        case "$a" in
-            x86_64)  build_static x86_64-unknown-linux-musl  x86_64-linux-musl  cns-server-x86_64  cns-server "static" ;;
-            aarch64) build_static aarch64-unknown-linux-musl aarch64-linux-musl cns-server-aarch64 cns-server "static" ;;
-            *) die "不支持的服务端架构: $a（可选 x86_64 / aarch64）" ;;
-        esac
-    done
+if [ ${#SERVER_ARCHES[@]} -eq 0 ]; then
+    SERVER_ARCHES=(x86_64 aarch64)
 fi
-
-if [ "$BUILD_CLIENT" = "1" ]; then
-    # 客户端二进制里用 include_bytes! 内嵌了 eBPF 字节码。
-    #
-    # eBPF 内核程序现在是 Rust（aya-ebpf），由 `crates/cns-ebpf/build.rs` 在
-    # 构建期编出来，不需要单独的预编译步骤 —— 但前提是本机有 bpf-linker。
-    # 没有的话 build.rs 会直接 panic 并给出安装提示，这里不必重复检查。
-    build_android
-fi
+for a in "${SERVER_ARCHES[@]}"; do
+    case "$a" in
+        x86_64)  build_static x86_64-unknown-linux-musl  x86_64-linux-musl  cns-x86_64  cns "static" ;;
+        aarch64) build_static aarch64-unknown-linux-musl aarch64-linux-musl cns-aarch64 cns "static" ;;
+        *) die "不支持的架构: $a（可选 x86_64 / aarch64）" ;;
+    esac
+done
 
 # ---------------------------------------------------------------- 校验清单
 # install.sh 会按 dist/sha256sums.txt 校验下载，缺失就等于没有防篡改能力。
-# 清单内容用相对文件名（`<sum>  cns-server-aarch64`），与 install.sh 的 awk '$2 == n' 匹配；
+# 清单内容用相对文件名（`<sum>  cns-aarch64`），与 install.sh 的 awk '$2 == n' 匹配；
 # 所以在 dist/ 里就地生成（cd 进子 shell，避免把 dist/ 前缀写进清单）。
 log "生成 SHA-256 清单"
 MAN="$DIST/sha256sums.txt"
 : > "$MAN"
-for f in cns-server-x86_64 cns-server-aarch64 cns-client-aarch64; do
+for f in cns-x86_64 cns-aarch64; do
     [ -f "$DIST/$f" ] && (cd "$DIST" && sha256sum "$f") >> "$MAN"
 done
 # 每个产物旁边放同名 .sha256（install.sh 首选形态）
@@ -255,11 +167,11 @@ cat "$MAN"
 
 echo
 log "dist/ 产物:"
-ls -l "$DIST/cns-server-x86_64" "$DIST/cns-server-aarch64" "$DIST/cns-client-aarch64" 2>/dev/null | awk '{printf "  %10s  %s\n", $5, $9}'
+ls -l "$DIST/cns-x86_64" "$DIST/cns-aarch64" 2>/dev/null | awk '{printf "  %10s  %s\n", $5, $9}'
 echo
 log "版本一致性:"
 V="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
-for f in cns-server-x86_64 cns-server-aarch64 cns-client-aarch64; do
+for f in cns-x86_64 cns-aarch64; do
     [ -f "$DIST/$f" ] || continue
     # 跨架构产物无法在本机执行，用 --version 的可执行性判断，否则只报文件大小
     if out=$("$DIST/$f" --version 2>/dev/null); then
@@ -274,6 +186,6 @@ done
 
 if [ "$CLEAN_AFTER" = "1" ]; then
     log "清理构建残留"
-    rm -rf target target-android
-    ok "已删除 target/ 与 target-android/（dist/ 里的发布产物保留）"
+    rm -rf target
+    ok "已删除 target/（dist/ 里的发布产物保留）"
 fi

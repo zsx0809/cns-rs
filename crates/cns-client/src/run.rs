@@ -1,12 +1,12 @@
-use clap::Parser;
-use cns_client::config::ClientConfig;
-use cns_client::ebpf::EbpfManager;
-use cns_client::inbound::{
+use crate::config::ClientConfig;
+use crate::ebpf::EbpfManager;
+use crate::inbound::{
     apply_process_gid, get_original_dst_with_ebpf, register_associate, DnsCfg, Socks5Command,
     Socks5Handshake, UdpAssociates, UdpBridge, UdpRelay,
 };
-use cns_client::logutil::info_throttled;
-use cns_client::outbound::{CnsClientTunnel, MuxPool, MuxTunnel};
+use crate::logutil::info_throttled;
+use crate::outbound::{CnsClientTunnel, MuxPool, MuxTunnel};
+use clap::Parser;
 use cns_core::crypto::CuteBiCipher;
 use cns_core::transport::{create_tcp_listener, tune_tcp_stream, BufferPool, ListenOptions};
 use std::fs;
@@ -85,8 +85,12 @@ struct Stats {
     active: std::sync::atomic::AtomicU64,
 }
 
+/// 以客户端角色运行（由 `cns` 统一入口按文件名分派进来）。
+///
+/// `argv` 含程序名（`argv[0]`），与 `std::env::args_os()` 同构 —— 统一入口
+/// 可能已经剥掉了一个子命令参数，所以不能直接让 clap 自己读环境。
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     // 默认 warn 级别，避免长时间运行把手机存储写满。
     //
     // RUST_LOG 只解析**纯级别名**（error/warn/info/debug/trace/off，或 0..5）：
@@ -103,11 +107,11 @@ async fn main() -> anyhow::Result<()> {
     //
     // 只认 "1"：任何其它值（含空、未设、"0"）都按简略处理。默认简略是对的 ——
     // 忘了配、脚本没传、手敲命令启动，都不该把手机存储写满。
-    cns_client::logutil::set_detailed(
+    crate::logutil::set_detailed(
         std::env::var("CNS_LOG_DETAIL").map(|v| v.trim() == "1").unwrap_or(false),
     );
 
-    let args = Args::parse();
+    let args = Args::parse_from(argv);
 
     if let Some(ref pid_path) = args.pid_file {
         let pid = std::process::id();
@@ -148,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
     // 写死在首包里，换不了目标，无法复用。非 cns 模式仍走逐连接握手。
     let tcp_mux = Arc::new(MuxPool::new(Arc::clone(&config), Arc::clone(&cipher)));
     // TC 侧计数器：在 3c 段被填入。`None` = UDP 未接管（配置关闭或 TC 挂载失败）。
-    let mut udp_stats: Option<Arc<cns_client::inbound::UdpBridgeStats>> = None;
+    let mut udp_stats: Option<Arc<crate::inbound::UdpBridgeStats>> = None;
     let semaphore = Arc::new(Semaphore::new(CLIENT_MAX_CONCURRENCY));
     let shutdown = Arc::new(Notify::new());
 
@@ -761,7 +765,7 @@ async fn run_tproxy_listener(
                                 proxy_tcp_session(stream, target, &session_rt).await
                             {
                                 // 会话异常结束（隧道中途失败）属故障，简略模式保留。
-                                cns_client::logutil::warn_throttled(
+                                crate::logutil::warn_throttled(
                                     "tproxy-ended",
                                     1000,
                                     || format!("tproxy {logged} ended: {e}"),
@@ -775,7 +779,7 @@ async fn run_tproxy_listener(
                             //
                             // 用 warn：这是「钩子没挂上/判据失效」的**唯一**症状，
                             // 简略模式（log='0'）必须保留它，否则该故障彻底静默。
-                            cns_client::logutil::warn_throttled(
+                            crate::logutil::warn_throttled(
                                 "tproxy-no-origdst",
                                 1000,
                                 || format!("no original dst for {peer_addr}: {e}"),

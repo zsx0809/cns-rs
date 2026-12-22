@@ -264,7 +264,7 @@ show_banner() {
 
 # ============ 二进制来源清单与校验 ============
 # 产物不再入库（dist/ 已进 .gitignore）：Releases 是唯一权威来源，CI 在打 tag 时
-# 上传三个二进制 + sha256sums.txt + 模块 zip。
+# 上传两个二进制（cns-x86_64 / cns-aarch64）+ sha256sums.txt + 模块 zip。
 #
 # 顺序：Releases -> 加速镜像的 Releases -> raw 的 dist/（历史兜底）。
 # Releases 的 latest/download/ 是 302 到 CDN，不走 API、没有限流，比 raw 稳。
@@ -303,7 +303,7 @@ verify_sha256() {
     # 静默取清单：二进制那一步已经打印过来源了，这里再刷三行「尝试下载」纯属噪音
     if ! fetch_one "sha256sums.txt" "$man" >/dev/null 2>&1; then
         color_echo "$RED" "❌ 无法获取 sha256sums.txt，拒绝安装未校验的二进制。"
-        color_echo "$YELLOW" "   离线安装方式：把 cns-server-${TARGET_ARCH} 放到本脚本同目录的 dist/ 下（或直接与本脚本同级）再执行。"
+        color_echo "$YELLOW" "   离线安装方式：把 cns-${TARGET_ARCH} 放到本脚本同目录的 dist/ 下（或直接与本脚本同级）再执行。"
         rm -f "$man"
         return 1
     fi
@@ -340,10 +340,10 @@ download_binary() {
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
     # dist/ 是权威位置（README 与 raw 下载路径都指向它）
     LOCAL_CANDS=(
-        "${SCRIPT_DIR}/dist/cns-server-${TARGET_ARCH}"
+        "${SCRIPT_DIR}/dist/cns-${TARGET_ARCH}"
         # 后两个只为兼容旧克隆：v0.2.1 起产物在仓库根存一份，更早还有 bin/ 镜像
-        "${SCRIPT_DIR}/cns-server-${TARGET_ARCH}"
-        "${SCRIPT_DIR}/bin/cns-server-${TARGET_ARCH}"
+        "${SCRIPT_DIR}/cns-${TARGET_ARCH}"
+        "${SCRIPT_DIR}/bin/cns-${TARGET_ARCH}"
     )
 
     for cand in "${LOCAL_CANDS[@]}"; do
@@ -353,7 +353,7 @@ download_binary() {
         return 0
     done
 
-    local BIN_NAME="cns-server-${TARGET_ARCH}"
+    local BIN_NAME="cns-${TARGET_ARCH}"
     TMP_BIN="/tmp/${BIN_NAME}.$$"
     if ! fetch_one "$BIN_NAME" "$TMP_BIN"; then
         color_echo "$RED" "❌ 无法自动下载预构建二进制，请检查网络连接。"
@@ -758,7 +758,7 @@ update_cns_server() {
     echo -e "● 当前已安装版本: ${YELLOW}${CURRENT_VER}${PLAIN} (特征码: ${LOCAL_HASH:0:8})"
 
     # 尝试多源获取最新远程静态二进制（顺序与安装路径一致：dist/ -> Releases -> 加速镜像）
-    local UP_NAME="cns-server-${TARGET_ARCH}"
+    local UP_NAME="cns-${TARGET_ARCH}"
     TMP_BIN="/tmp/cns-server-update-${TARGET_ARCH}.$$"
     if ! fetch_one "$UP_NAME" "$TMP_BIN"; then
         color_echo "$RED" "❌ 获取最新服务端版本失败，请检查网络连接。"
