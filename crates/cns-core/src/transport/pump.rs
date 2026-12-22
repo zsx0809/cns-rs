@@ -178,8 +178,12 @@ where
                             }
                             Err(_) => {
                                 if activity.elapsed() >= idle {
-                                    result = Err(io::Error::new(io::ErrorKind::TimedOut, "read idle timeout"));
-                                    read_bytes = Some(Err(io::Error::new(io::ErrorKind::TimedOut, "read idle timeout")));
+                                    // 只放一处：下面的 `Some(Err(e))` 分支会统一
+                                    // 赋给 `result`，这里再建一份是重复构造。
+                                    read_bytes = Some(Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "read idle timeout",
+                                    )));
                                     break;
                                 }
                             }

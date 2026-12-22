@@ -2,6 +2,7 @@ use crate::outbound::resolver::Resolver;
 use crate::outbound::Guard;
 use bytes::{Buf, BytesMut};
 use cns_core::crypto::CuteBiCipher;
+use cns_core::protocol::{MAX_DNS_MSG, MAX_DNS_QUERIES_PER_SESSION};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -11,10 +12,6 @@ use tokio::net::UdpSocket;
 use tokio::time::{timeout, Instant};
 use tracing::debug;
 
-/// DNS 报文上限
-const MAX_DNS_MSG: usize = 4096;
-/// 单会话最多服务的查询数，防单连接长期独占
-const MAX_QUERIES_PER_SESSION: usize = 64;
 /// 备用上游相对首选上游的让后时长。
 ///
 /// # 取值依据：一个 RTT，不是 RFC 8305 的 250ms
@@ -157,7 +154,7 @@ where
 
     let mut in_sub = 0usize; // 客户端 -> 服务端方向密钥流游标
     let mut out_sub = 0usize; // 服务端 -> 客户端方向密钥流游标
-    let mut served = 0usize;
+    let mut served: u32 = 0;
 
     loop {
         // 1. 读满 2 字节长度前缀
@@ -209,7 +206,7 @@ where
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS response write timeout"))??;
 
         served += 1;
-        if served >= MAX_QUERIES_PER_SESSION {
+        if served >= MAX_DNS_QUERIES_PER_SESSION {
             debug!("DNS session served {served} queries, closing for fairness");
             return Ok(());
         }

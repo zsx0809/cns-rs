@@ -64,11 +64,14 @@ clap = { version = "4", default-features = false, features = [
     "usage",
     "error-context",
 ] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# 不引 env-filter：它会拖进 matchers → regex-automata → regex-syntax +
+# aho-corasick 一整套正则栈，而两个二进制只用 RUST_LOG 传「纯级别名」
+# （脚本写死 RUST_LOG=info，见 android-module/Core/cns_rules.sh）。
+# 换成 LevelFilter::from_str 解析后，regex 栈整条从静态二进制里消失。
+# 同样不开 ansi：日志一律重定向到 client.log / 容器 stdout，没人看颜色。
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
-    "env-filter",
-    "ansi",
     "std",
 ] }
 anyhow = "1"

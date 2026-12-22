@@ -18,9 +18,9 @@ use cns_core::protocol::{canonicalize_addr, HttpUdpCodec, UdpPacket};
 use cns_core::transport::{connect_any_mss, read_response_head, response_is_ok};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -30,7 +30,6 @@ use tracing::{debug, info, warn};
 /// 待发送的一帧。明文 wire 字节，加密由驱动统一完成。
 struct OutFrame {
     wire: Vec<u8>,
-    queued_at: Instant,
 }
 
 /// 一条可复用的隧道。克隆廉价（内部全 Arc）。
@@ -38,7 +37,6 @@ struct OutFrame {
 pub struct MuxTunnel {
     req_tx: mpsc::UnboundedSender<OutFrame>,
     alive: Arc<AtomicBool>,
-    failures: Arc<AtomicU64>,
     label: Arc<str>,
 }
 
@@ -76,7 +74,7 @@ impl MuxTunnel {
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("frame: {e}")))?;
 
-        if !self.submit(OutFrame { wire: buf.to_vec(), queued_at: Instant::now() }) {
+        if !self.submit(OutFrame { wire: buf.to_vec() }) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "udp tunnel gone"));
         }
         Ok(())
@@ -151,7 +149,6 @@ impl MuxTunnel {
 
         let (req_tx, req_rx) = mpsc::unbounded_channel::<OutFrame>();
         let alive = Arc::new(AtomicBool::new(true));
-        let failures = Arc::new(AtomicU64::new(0));
 
         let driver_idle = config.timeout().max(Duration::from_secs(120));
 
@@ -162,12 +159,11 @@ impl MuxTunnel {
             Arc::clone(&label),
             req_rx,
             Arc::clone(&alive),
-            Arc::clone(&failures),
             driver_idle,
             udp_out,
         );
 
-        Ok(MuxTunnel { req_tx, alive, failures, label })
+        Ok(MuxTunnel { req_tx, alive, label })
     }
 }
 
@@ -178,7 +174,6 @@ fn spawn_driver(
     label: Arc<str>,
     mut req_rx: mpsc::UnboundedReceiver<OutFrame>,
     alive: Arc<AtomicBool>,
-    failures: Arc<AtomicU64>,
     idle: Duration,
     udp_out: Option<mpsc::UnboundedSender<UdpPacket>>,
 ) {
@@ -245,7 +240,7 @@ fn spawn_driver(
                         debug!("[{label}] all senders dropped, ending tunnel");
                         break;
                     };
-                    let OutFrame { mut wire, .. } = frame;
+                    let OutFrame { mut wire } = frame;
                     if !cipher.is_empty() {
                         out_sub = cipher.crypt_in_place(&mut wire, out_sub);
                     }
@@ -275,7 +270,6 @@ fn spawn_driver(
 
         // 退出：让上层立刻看到隧道已死
         alive.store(false, Ordering::Release);
-        failures.fetch_add(1, Ordering::Relaxed);
         if let Some(e) = broken {
             debug!("[{label}] driver exited: {e}");
         }
@@ -471,7 +465,6 @@ mod tests {
         let t = MuxTunnel {
             req_tx: tx,
             alive: Arc::new(AtomicBool::new(true)),
-            failures: Arc::new(AtomicU64::new(0)),
             label: "t".into(),
         };
         // 空载荷与超长载荷都必须拒绝

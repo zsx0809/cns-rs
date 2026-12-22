@@ -197,10 +197,6 @@ fn parse_port(p: &str, spec: &str) -> Result<u16, String> {
 }
 
 /// 极宽松的域名校验（够用来挡住空格/斜杠/方括号这类误填）。
-///
-/// `pub(crate)` 是给 `sniff` 用的：嗅探到的 SNI / Host 来自**不可信的对端字节流**，
-/// 会被拼进 `CONNECT {host} HTTP/1.1` 这类明文请求行。这条校验正好挡住空格、CRLF、
-/// 冒号、斜杠 —— 也就是请求行注入需要的全部字符。
 pub(crate) fn is_domain(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() < 2 || b.len() > 253 {

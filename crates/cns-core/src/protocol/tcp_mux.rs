@@ -79,11 +79,8 @@ pub mod code {
 /// 目标地址长度上限。`host:port` 撑死几十字节，512 足够且能挡住畸形输入。
 const MAX_TARGET_LEN: usize = 512;
 
-/// 一条隧道允许的并发流上限。
-///
-/// 与 `cns-server` 的 `MAX_STREAMS_PER_TUNNEL` 一致；这里同时是 yamux 的
-/// `max_num_streams`，超出的开流会被 yamux 直接拒绝。
-const MAX_STREAMS: usize = 256;
+/// 一条隧道允许的并发流上限（与 `cns-server` 共用同一份常量）。
+const MAX_STREAMS: usize = crate::protocol::limits::MAX_MUX_STREAMS;
 
 /// 会话级接收窗口上限。
 ///

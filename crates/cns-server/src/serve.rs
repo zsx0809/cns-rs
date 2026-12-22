@@ -6,11 +6,12 @@
 
 use crate::config::{Config, DialPolicy};
 use crate::outbound::{DirectOutbound, Guard, Resolver, ResolverOptions};
-use crate::tunnel::{handle_dns_tcp_over_udp, handle_http_dns, pump_tcp_stream_with_pool, UdpTunnel};
+use crate::tunnel::{handle_dns_tcp_over_udp, handle_http_dns, UdpTunnel};
 use cns_core::crypto::CuteBiCipher;
 use cns_core::protocol::{HandshakeParser, SessionType, MAX_HANDSHAKE_BYTES};
 use cns_core::transport::{
-    create_tcp_listener, expand_listen_spec, read_until_header_end, tune_tcp_stream, ListenOptions,
+    create_tcp_listener, expand_listen_spec, pump_bidirectional, read_until_header_end,
+    tune_tcp_stream, ListenOptions,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -312,7 +313,7 @@ async fn dispatch(
             )
             .await
             .map_err(|_| anyhow::anyhow!("dial {target_host} timed out"))??;
-            pump_tcp_stream_with_pool(stream, target, ctx.cipher.clone(), idle, &ctx.pool).await?;
+            pump_bidirectional(stream, target, ctx.cipher.clone(), idle, &ctx.pool).await?;
         }
         SessionType::TcpMux => {
             debug!("TCP mux tunnel [{peer_addr}]");

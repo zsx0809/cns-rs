@@ -75,7 +75,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cns_core::protocol::UdpPacket;
+use cns_core::protocol::{UdpPacket, MAX_DNS_MSG, MAX_DNS_QUERIES_PER_SESSION};
 use cns_ebpf::EbpfManager;
 use cns_ebpf_common::{is_token_addr_v4, is_token_addr_v6};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -91,9 +91,6 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// DNS 端口。命中就走服务端的 `DnsTcpOverUdp`，不走 httpUDP。
 const DNS_PORT: u16 = 53;
-
-/// 单条 DNS 报文上限，与服务端 `MAX_DNS_MSG` 保持一致。
-const MAX_DNS_MSG: usize = 4096;
 
 /// 单次 DNS 操作（建连 / 一问一答）的硬上限。
 ///
@@ -111,11 +108,8 @@ const DNS_OP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 突发（实测 2~3 qps，突发时几十条），又不会长期占着服务端名额。
 const DNS_POOL_MAX_IDLE: usize = 8;
 
-/// 服务端一条 DNS 会话最多服务这么多查询后主动关闭。
-///
-/// 必须与 `cns-server` 的 `MAX_QUERIES_PER_SESSION` 保持一致：客户端在这个
-/// 计数上主动退役，避免「第 65 条查询发到已关闭的连接上、白等一个 RTT」。
-const DNS_MAX_QUERIES_PER_CONN: u32 = 64;
+/// 服务端一条 DNS 会话最多服务这么多查询后主动关闭（与 `cns-server` 同源）。
+const DNS_MAX_QUERIES_PER_CONN: u32 = MAX_DNS_QUERIES_PER_SESSION;
 
 /// 计数器。
 #[derive(Debug, Default)]
@@ -244,7 +238,7 @@ pub struct DnsCfg {
 /// 一条复用的 DNS 会话。
 ///
 /// 服务端 `handle_dns_tcp_over_udp` 本来就是**单连接多查询**（一问一答循环，
-/// 满 `MAX_QUERIES_PER_SESSION` 条才关），双向密钥流游标跨查询连续推进。
+/// 满 `MAX_DNS_QUERIES_PER_SESSION` 条才关），双向密钥流游标跨查询连续推进。
 /// 客户端以前每条查询都新开一条 TCP —— 每次多花一个建连 RTT + 一个握手 RTT。
 struct DnsConn {
     stream: tokio::net::TcpStream,
@@ -256,7 +250,7 @@ struct DnsConn {
     pending: VecDeque<u8>,
     /// 这条连接已经服务过多少条查询。
     ///
-    /// 服务端满 `MAX_QUERIES_PER_SESSION` 条会主动关闭，客户端在同一个计数上
+    /// 服务端满 `MAX_DNS_QUERIES_PER_SESSION` 条会主动关闭，客户端在同一个计数上
     /// 提前退役这条连接，避免第 65 条查询打到已关闭的连接上白等一个 RTT。
     served: u32,
 }
@@ -409,7 +403,7 @@ impl DnsPool {
                     return Err(e);
                 }
                 // 复用连接失败最常见的原因是服务端满
-                // `MAX_QUERIES_PER_SESSION` 条后主动关闭（或连接被回收）。
+                // `MAX_DNS_QUERIES_PER_SESSION` 条后主动关闭（或连接被回收）。
                 // 重建一条再试一次，避免丢包。
                 let mut fresh = bounded_connect(dns).await?;
                 let answer = timeout(DNS_OP_TIMEOUT, fresh.exchange(dns, query))
@@ -1000,12 +994,14 @@ fn try_recv(
                     let pi = libc::CMSG_DATA(cmsg) as *const libc::in6_pktinfo;
                     let a = (*pi).ipi6_addr.s6_addr;
                     // v4-mapped 形式（`::ffff:a.b.c.d`）要剥回 v4。
-                    if is_v4_mapped(&a) {
-                        daddr = [0u8; 16];
-                        daddr[..4].copy_from_slice(&a[12..16]);
-                    } else {
-                        daddr = a;
-                    }
+                    daddr = match Ipv6Addr::from(a).to_ipv4_mapped() {
+                        Some(v4) => {
+                            let mut d = [0u8; 16];
+                            d[..4].copy_from_slice(&v4.octets());
+                            d
+                        }
+                        None => a,
+                    };
                     seen = true;
                     break;
                 }
@@ -1037,10 +1033,6 @@ fn try_recv(
     };
 
     Ok(Some((n as usize, daddr, is_v4, src)))
-}
-
-fn is_v4_mapped(a: &[u8; 16]) -> bool {
-    a[0..10].iter().all(|&b| b == 0) && a[10] == 0xff && a[11] == 0xff
 }
 
 // ============================================================================
@@ -1222,8 +1214,10 @@ mod tests {
         a[10] = 0xff;
         a[11] = 0xff;
         a[12..16].copy_from_slice(&[127, 128, 1, 2]);
-        assert!(is_v4_mapped(&a));
-        assert!(!is_v4_mapped(&[0xfd, 0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(Ipv6Addr::from(a).to_ipv4_mapped().is_some());
+        assert!(Ipv6Addr::from([0xfd, 0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+            .to_ipv4_mapped()
+            .is_none());
     }
 
     /// 回包源地址必须是 token，且源端口必须是 bridge_port —— 两者差一项

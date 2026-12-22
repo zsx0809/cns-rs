@@ -1,4 +1,5 @@
 pub mod handshake;
+pub mod limits;
 pub mod tcp_mux;
 pub mod udp_frame;
 
@@ -6,6 +7,7 @@ pub use handshake::{
     find_header_end, normalize_target_host, normalize_target_host_with_port, HandshakeParser,
     HandshakeResult, SessionType, MAX_HANDSHAKE_BYTES, MIN_HTTP_PROBE_LEN,
 };
+pub use limits::{MAX_DNS_MSG, MAX_DNS_QUERIES_PER_SESSION, MAX_MUX_STREAMS};
 pub use tcp_mux::{
     code, read_preamble, read_status, write_preamble, write_status, MuxSessionHandle, MuxStream,
     MUX_TARGET, OPEN_TIMEOUT,

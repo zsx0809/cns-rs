@@ -22,18 +22,17 @@ use crate::config::DialPolicy;
 use crate::outbound::{DirectOutbound, Guard, Resolver};
 use cns_core::crypto::CuteBiCipher;
 use cns_core::protocol::tcp_mux::code;
-use cns_core::protocol::{read_preamble, write_status, MuxSessionHandle, MuxStream};
+use cns_core::protocol::{
+    read_preamble, write_status, MuxSessionHandle, MuxStream, MAX_MUX_STREAMS,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
-/// 一条 mux 隧道允许的并发流上限。
-///
-/// 256：单条隧道里同时开着 256 条 TCP 流已经远超手机端真实需求（客户端
-/// 全局并发保护就是 2048，跨多条隧道分摊）。
-const MAX_STREAMS_PER_TUNNEL: usize = 256;
+/// 一条 mux 隧道允许的并发流上限（与客户端共用同一份常量）。
+const MAX_STREAMS_PER_TUNNEL: usize = MAX_MUX_STREAMS;
 
 /// 单条流连目标的上限。
 ///

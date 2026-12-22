@@ -29,12 +29,17 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // 生产环境安全日志：默认 warn 以上，避免热路径刷爆 VPS 磁盘
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .init();
+    // 生产环境安全日志：默认 warn 以上，避免热路径刷爆 VPS 磁盘。
+    //
+    // RUST_LOG 只解析**纯级别名**（error/warn/info/debug/trace/off，或 0..5）：
+    // 不开 env-filter 就省掉 matchers + regex-automata + regex-syntax +
+    // aho-corasick 一整套正则栈。带 target 的 `foo=debug` 写法不再生效，
+    // 解析失败时回落到 warn（默认级别）。
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|v| v.trim().parse::<tracing_subscriber::filter::LevelFilter>().ok())
+        .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN);
+    tracing_subscriber::fmt().with_max_level(level).init();
 
     let args = Args::parse();
 

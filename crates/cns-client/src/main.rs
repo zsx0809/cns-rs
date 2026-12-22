@@ -87,12 +87,17 @@ struct Stats {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // 默认 warn 级别，避免长时间运行把手机存储写满
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .init();
+    // 默认 warn 级别，避免长时间运行把手机存储写满。
+    //
+    // RUST_LOG 只解析**纯级别名**（error/warn/info/debug/trace/off，或 0..5）：
+    // 不开 env-filter 就省掉 matchers + regex-automata + regex-syntax +
+    // aho-corasick 一整套正则栈。带 target 的 `foo=debug` 写法不再生效，
+    // 解析失败时回落到 warn（默认级别）。
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|v| v.trim().parse::<tracing_subscriber::filter::LevelFilter>().ok())
+        .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN);
+    tracing_subscriber::fmt().with_max_level(level).init();
 
     // 高频明细日志的总开关，由模块脚本按 `config.ini` 的 `log='0'/'1'` 传入。
     //
@@ -598,7 +603,7 @@ async fn handle_socks5(
             rt.stats.socks_tcp.fetch_add(1, Ordering::Relaxed);
             let logged = target.clone();
             if let Err(e) =
-                proxy_tcp_session(stream, target, &rt, Vec::new()).await
+                proxy_tcp_session(stream, target, &rt).await
             {
                 debug!("SOCKS5 CONNECT {logged} ended: {e}");
             }
@@ -668,7 +673,7 @@ fn resolve_server_endpoint(cns_server: &str) -> Result<(Vec<IpAddr>, u16), Strin
 
     // 字面 IP：直接用，不走 getaddrinfo（避免 DNS 故障时自连白名单也挂掉）
     if let Ok(ip) = ep.host.parse::<IpAddr>() {
-        return Ok((vec![normalize_v4_mapped(ip)], port));
+        return Ok((vec![cns_core::net_addr::canonicalize_ip(ip)], port));
     }
 
     use std::net::ToSocketAddrs;
@@ -681,7 +686,8 @@ fn resolve_server_endpoint(cns_server: &str) -> Result<(Vec<IpAddr>, u16), Strin
     }
 
     // 去重：同一个地址可能同时由 A 与 AAAA 给出（如 v4-mapped 情形）
-    let mut ips: Vec<IpAddr> = addrs.iter().map(|a| normalize_v4_mapped(a.ip())).collect();
+    let mut ips: Vec<IpAddr> =
+        addrs.iter().map(|a| cns_core::net_addr::canonicalize_ip(a.ip())).collect();
     ips.sort();
     ips.dedup();
     if ips.len() > 1 {
@@ -693,20 +699,6 @@ fn resolve_server_endpoint(cns_server: &str) -> Result<(Vec<IpAddr>, u16), Strin
         );
     }
     Ok((ips, port))
-}
-
-/// 把 `::ffff:a.b.c.d` 形态归一成 `IpAddr::V4`。
-///
-/// 归一必须在**进入白名单之前**做：BPF 表里 family 是判据的一部分，登记
-/// `family=10 的 ::ffff:1.2.3.4` 而实际套接字是 AF_INET 时，查表永远 miss。
-fn normalize_v4_mapped(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        v4 => v4,
-    }
 }
 
 async fn run_tproxy_listener(
@@ -754,58 +746,19 @@ async fn run_tproxy_listener(
                             );
                             session_rt.stats.tproxy_tcp.fetch_add(1, Ordering::Relaxed);
 
-                            // 预读首包并嗅探真实域名（TLS SNI 或 HTTP Host），解决 CDN 节点漂移与多域名 IP 冲突
-                            let mut stream = stream;
-                            let peek_buf = match cns_core::sniff::read_peek_bounded(
-                                &mut stream,
-                                cns_core::sniff::PEEK_LIMIT,
-                                cns_core::sniff::PEEK_TIMEOUT,
-                            )
-                            .await
-                            {
-                                Ok(buf) => buf,
-                                Err(e) => {
-                                    // 预读失败 = 这条连接直接放弃，属故障路径，
-                                    // 简略模式下也要可见。
-                                    cns_client::logutil::warn_throttled(
-                                        "tproxy-peek-err",
-                                        1000,
-                                        || format!(
-                                            "tproxy peek read FAILED from {peer_addr} -> {target_addr}: {e}"
-                                        ),
-                                    );
-                                    return;
-                                }
-                            };
-
-                            let sniff_res = cns_core::sniff::Sniffer::sniff(&peek_buf);
-                            let target = match sniff_res {
-                                cns_core::sniff::SniffResult::Tls { sni } => {
-                                    if sni.parse::<std::net::Ipv6Addr>().is_ok() {
-                                        format!("[{}]:{}", sni, target_addr.port())
-                                    } else {
-                                        format!("{}:{}", sni, target_addr.port())
-                                    }
-                                }
-                                cns_core::sniff::SniffResult::Http { host, .. } => {
-                                    cns_core::net_addr::parse_endpoint(&host, target_addr.port())
-                                        .map(|ep| ep.display())
-                                        .unwrap_or_else(|_| {
-                                            if host.contains(':') && !host.ends_with(']') {
-                                                host
-                                            } else {
-                                                format!("{}:{}", host, target_addr.port())
-                                            }
-                                        })
-                                }
-                                cns_core::sniff::SniffResult::Unknown => {
-                                    cns_core::net_addr::canonicalize_addr(target_addr).to_string()
-                                }
-                            };
+                            // 目标就是 eBPF 记下的原始目的地址。
+                            //
+                            // 这里曾有一段「预读首包嗅探 TLS SNI / HTTP Host」：
+                            // 那是为 CDN 多域名同 IP 时还原真实域名加的，前提是
+                            // DNS 被投毒、拿不到正确解析结果。DNS 走独立会话
+                            // （服务端 DnsTcpOverUdp）之后已经不再需要 —— 现在
+                            // 直连目标 IP，预读只会给每条连接白加一次首包等待。
+                            let target =
+                                cns_core::net_addr::canonicalize_addr(target_addr).to_string();
 
                             let logged = target.clone();
                             if let Err(e) =
-                                proxy_tcp_session(stream, target, &session_rt, peek_buf).await
+                                proxy_tcp_session(stream, target, &session_rt).await
                             {
                                 // 会话异常结束（隧道中途失败）属故障，简略模式保留。
                                 cns_client::logutil::warn_throttled(
@@ -850,7 +803,6 @@ async fn proxy_tcp_session<S>(
     local_stream: S,
     target: String,
     rt: &Runtime,
-    client_prefill: Vec<u8>,
 ) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
@@ -858,16 +810,15 @@ where
     if rt.config.outbound_mode.eq_ignore_ascii_case("cns") {
         return rt
             .tcp_mux
-            .proxy_tcp(local_stream, &target, rt.config.timeout(), &rt.pool, client_prefill)
+            .proxy_tcp(local_stream, &target, rt.config.timeout(), &rt.pool)
             .await;
     }
-    CnsClientTunnel::handle_tcp_proxy_with_prefill(
+    CnsClientTunnel::handle_tcp_proxy(
         local_stream,
         target,
         (*rt.config).clone(),
         (*rt.cipher).clone(),
         rt.pool.clone(),
-        client_prefill,
     )
     .await
 }

@@ -39,6 +39,9 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{debug, info};
 
+/// 等会话锁的上限。持锁方最坏要走完一次建连（10 秒），15 秒足够。
+const SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// 全局共享的 mux 会话池。
 ///
 /// 客户端只有一条隧道（对端是单个 `cns_server`），所以「池」其实就是单个
@@ -62,8 +65,7 @@ impl MuxPool {
     /// 会话死了，不互斥就会建出几十条隧道）。但锁内只要有 await，持锁方一卡
     /// 住，其余全部堵在 `lock()` 上。所以锁等待与锁内的建连各自都有上界。
     async fn ensure_session(&self) -> io::Result<MuxSessionHandle> {
-        // 持锁方最坏要走完一次建连（10 秒），等 15 秒足够。
-        let mut guard = tokio::time::timeout(Duration::from_secs(15), self.session.lock())
+        let mut guard = tokio::time::timeout(SESSION_LOCK_TIMEOUT, self.session.lock())
             .await
             .map_err(|_| {
                 io::Error::new(
@@ -80,6 +82,12 @@ impl MuxPool {
         let s = self.build_session().await?;
         *guard = Some(s.clone());
         Ok(s)
+    }
+
+    /// 作废当前会话并重建一条（同 `ensure_session` 的锁与超时口径）。
+    async fn rebuild_session(&self, dead: &MuxSessionHandle) -> io::Result<MuxSessionHandle> {
+        dead.close();
+        self.ensure_session().await
     }
 
     async fn build_session(&self) -> io::Result<MuxSessionHandle> {
@@ -121,22 +129,7 @@ impl MuxPool {
                 // 会话可能刚好死了（对端关闭 / 空闲超时）：作废它，重建再试一次。
                 if !session.is_alive() {
                     debug!("mux open {target} failed on dead session ({e}), rebuilding");
-                    session.close();
-                    let fresh = {
-                        // 与 `ensure_session` 同一把锁、同一套超时口径
-                        let mut guard =
-                            tokio::time::timeout(Duration::from_secs(15), self.session.lock())
-                                .await
-                                .map_err(|_| {
-                                    io::Error::new(
-                                        io::ErrorKind::TimedOut,
-                                        "等 mux 会话锁超时（前一次建连卡住了）",
-                                    )
-                                })?;
-                        let s = self.build_session().await?;
-                        *guard = Some(s.clone());
-                        s
-                    };
+                    let fresh = self.rebuild_session(&session).await?;
                     return fresh.open_stream(target).await;
                 }
                 Err(e)
@@ -151,27 +144,23 @@ impl MuxPool {
     /// mux 隧道本身已经整条加密（driver 独占密钥流）。流的数据是**帧内的
     /// 明文载荷**，再加密一层会让目标端收到乱码。
     ///
-    /// `client_prefill` 是嗅探阶段预读的本地数据，必须先于后续数据发出去。
     pub async fn proxy_tcp<S>(
         &self,
         local_stream: S,
         target: &str,
         timeout: Duration,
         pool: &cns_core::transport::BufferPool,
-        client_prefill: Vec<u8>,
     ) -> io::Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
     {
         let remote = self.open_stream(target).await?;
-        cns_core::transport::pump_bidirectional_with_prefill(
+        cns_core::transport::pump_bidirectional(
             local_stream,
             remote,
             CuteBiCipher::empty(),
             timeout,
             pool,
-            client_prefill,
-            Vec::new(),
         )
         .await
     }

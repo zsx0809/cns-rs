@@ -2,6 +2,39 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## 未发布
+
+### 变更
+
+- **退役 `sniff` 模块（TLS SNI / HTTP Host 首包嗅探）**：该模块是早期 DNS 被投毒、
+  拿不到正确解析结果时用来还原真实域名的。DNS 改走服务端 `DnsTcpOverUdp` 之后
+  已无存在意义 —— 客户端现在直接用 eBPF 记下的原始目的地址，不再为每条 TCP
+  连接预读首包。顺带删掉 `sniff.rs` 745 行与 `main.rs` 里 60 行调用点，
+  `tproxy-peek-err` 日志 tag 一并消失。
+
+### 修复 / 清理
+
+- **日志初始化去掉 `env-filter`**：`tracing-subscriber` 不再开 `env-filter`
+  与 `ansi`，`RUST_LOG` 改为 `LevelFilter::from_str` 只解析纯级别名
+  （error/warn/info/debug/trace/off 或 0..5）。带 target 的 `foo=debug` 写法
+  不再生效，解析失败回落到 warn。整套 `matchers → regex-automata →
+  regex-syntax + aho-corasick` 正则栈从静态二进制里消失。
+- **`tracing` 关掉 `attributes`**：项目没有一处 `#[instrument]`，去掉后
+  `tracing-attributes` 与它单独带进来的 `syn 2.x` 不再进编译产物。
+- **清理无效字段**：`OutFrame.queued_at` 只写不读（每包白付一次
+  `Instant::now()`）、`MuxTunnel.failures` 只加不读，两个字段整个删掉。
+- **合并重复实现**：
+  - cx/bd/cns 三种首包构造在两处重复了 60 行 → 抽成 `build_handshake`；
+  - `MAX_DNS_MSG` / `MAX_QUERIES_PER_SESSION` / `MAX_STREAMS` 在 client 与
+    server 各定义一份 → 统一移到 `cns-core::protocol::limits`；
+  - v4-mapped 归一的三份实现 → 统一用 `net_addr::canonicalize_ip` / std 的
+    `to_ipv4_mapped`；
+  - `MuxPool::open_stream` 里重建会话那段重复的锁与超时逻辑 → `rebuild_session`。
+- **删除薄封装与遗留物**：`cns-server/tunnel/tcp.rs`（25 行只是
+  `pump_bidirectional` 的转发）、`cns-client/tests/probe.rs`（遗留调试探针，
+  还会去跑 `iptables`）、`cns-server` 的 `[dev-dependencies] cns-core` 重复项。
+- **`pump` 里 idle 超时的 `io::Error` 重复构造**：只建一份，交给下游分支赋值。
+
 ## 1.1.1
 
 ### 修复

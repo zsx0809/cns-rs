@@ -18,6 +18,57 @@ use tracing::warn;
 
 pub struct CnsClientTunnel;
 
+/// 按出站模式构造首包，返回 `(首包字节, 是否需要 cipher, 错误前缀)`。
+///
+/// cx / bd 是明文 HTTP CONNECT（不带混淆），cns 才用 `CuteBiCipher`。
+/// 普通 TCP 会话与 mux/DNS 会话共用这一份，避免同一段三分支写两遍。
+fn build_handshake(
+    target_host: &str,
+    config: &ClientConfig,
+    cipher: &CuteBiCipher,
+) -> (Vec<u8>, bool, &'static str) {
+    match config.outbound_mode.to_ascii_lowercase().as_str() {
+        "cx" => (
+            // 电信 5G CTWAP 彩信免流：标准 RFC HTTP CONNECT
+            format!(
+                "CONNECT {target_host} HTTP/1.1\r\n\
+                 Host: {target_host}\r\n\
+                 Proxy-Connection: Keep-Alive\r\n\r\n"
+            )
+            .into_bytes(),
+            false,
+            "CTWAP proxy handshake failed",
+        ),
+        "bd" => {
+            // 联通百度直连免流：实测钉死专属穿透首包
+            // （首行 target@whitelist:443 穿透百度 Squid）
+            let whitelist = config.get_bd_whitelist();
+            (
+                format!(
+                    "CONNECT {target_host}@{whitelist}:443 HTTP/1.1\r\n\
+                     Host: 153.3.236.22:443\r\n\
+                     User-Agent: baiduboxapp\r\n\
+                     With-At: {whitelist}\r\n\
+                     X-T5-Auth: 683556433\r\n\
+                     Proxy-Connection: Keep-Alive\r\n\r\n"
+                )
+                .into_bytes(),
+                false,
+                "Baidu proxy handshake rejected",
+            )
+        }
+        _ => {
+            // 默认 CNS 私有协议自建隧道
+            let encrypted_target = if cipher.is_empty() {
+                target_host.to_string()
+            } else {
+                cipher.encrypt_host(target_host)
+            };
+            (config.render_fake_header(&encrypted_target), true, "CNS handshake failed")
+        }
+    }
+}
+
 /// 拨号到服务端并完成伪装头握手，返回 `(已握手的流, 响应头之后的粘包)`。
 ///
 /// # 抽出来的理由
@@ -36,34 +87,7 @@ pub async fn open_handshake(
     let mut server_stream =
         connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu).await?;
 
-    let handshake_bytes = match config.outbound_mode.to_ascii_lowercase().as_str() {
-        "cx" => format!(
-            "CONNECT {target_host} HTTP/1.1\r\n\
-             Host: {target_host}\r\n\
-             Proxy-Connection: Keep-Alive\r\n\r\n"
-        )
-        .into_bytes(),
-        "bd" => {
-            let whitelist = config.get_bd_whitelist();
-            format!(
-                "CONNECT {target_host}@{whitelist}:443 HTTP/1.1\r\n\
-                 Host: 153.3.236.22:443\r\n\
-                 User-Agent: baiduboxapp\r\n\
-                 With-At: {whitelist}\r\n\
-                 X-T5-Auth: 683556433\r\n\
-                 Proxy-Connection: Keep-Alive\r\n\r\n"
-            )
-            .into_bytes()
-        }
-        _ => {
-            let encrypted = if cipher.is_empty() {
-                target_host.to_string()
-            } else {
-                cipher.encrypt_host(target_host)
-            };
-            config.render_fake_header(&encrypted)
-        }
-    };
+    let (handshake_bytes, _, _) = build_handshake(target_host, config, cipher);
 
     timeout(config.timeout(), server_stream.write_all(&handshake_bytes))
         .await
@@ -96,29 +120,6 @@ impl CnsClientTunnel {
         config: ClientConfig,
         cipher: CuteBiCipher,
         pool: BufferPool,
-    ) -> io::Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-    {
-        Self::handle_tcp_proxy_with_prefill(
-            local_stream,
-            target_host,
-            config,
-            cipher,
-            pool,
-            Vec::new(),
-        )
-        .await
-    }
-
-    /// 与 CNS 服务端握手，注入客户端预读数据并建立双向代理泵。
-    pub async fn handle_tcp_proxy_with_prefill<S>(
-        local_stream: S,
-        target_host: String,
-        config: ClientConfig,
-        cipher: CuteBiCipher,
-        pool: BufferPool,
-        client_prefill: Vec<u8>,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
@@ -158,44 +159,9 @@ impl CnsClientTunnel {
                 })?;
 
         // 根据出站模式构造首包并确定 pump 的 cipher
-        let (handshake_bytes, effective_cipher, error_prefix) =
-            match config.outbound_mode.to_ascii_lowercase().as_str() {
-                "cx" => {
-                    // 电信 5G CTWAP 彩信免流：标准 RFC HTTP CONNECT
-                    let req = format!(
-                        "CONNECT {target_host} HTTP/1.1\r\n\
-                         Host: {target_host}\r\n\
-                         Proxy-Connection: Keep-Alive\r\n\r\n"
-                    );
-                    (req.into_bytes(), CuteBiCipher::empty(), "CTWAP proxy handshake failed")
-                }
-                "bd" => {
-                    // 联通百度直连免流：实测钉死专属穿透首包（首行 target@whitelist:443 穿透百度 Squid）
-                    let whitelist = config.get_bd_whitelist();
-                    let req = format!(
-                        "CONNECT {target_host}@{whitelist}:443 HTTP/1.1\r\n\
-                         Host: 153.3.236.22:443\r\n\
-                         User-Agent: baiduboxapp\r\n\
-                         With-At: {whitelist}\r\n\
-                         X-T5-Auth: 683556433\r\n\
-                         Proxy-Connection: Keep-Alive\r\n\r\n"
-                    );
-                    (req.into_bytes(), CuteBiCipher::empty(), "Baidu proxy handshake rejected")
-                }
-                _ => {
-                    // 默认 CNS 私有协议自建隧道
-                    let encrypted_target = if cipher.is_empty() {
-                        target_host.clone()
-                    } else {
-                        cipher.encrypt_host(&target_host)
-                    };
-                    (
-                        config.render_fake_header(&encrypted_target),
-                        cipher,
-                        "CNS handshake failed",
-                    )
-                }
-            };
+        let (handshake_bytes, encrypts, error_prefix) =
+            build_handshake(&target_host, &config, &cipher);
+        let effective_cipher = if encrypts { cipher } else { CuteBiCipher::empty() };
 
         // 必须带超时：`enable_tfo=true`（默认）时 TCP_FASTOPEN_CONNECT 让 connect()
         // 不产生 SYN，真正的建连发生在这一次 write 上。没有超时的话，一旦路由黑洞，
@@ -244,7 +210,8 @@ impl CnsClientTunnel {
             effective_cipher,
             config.timeout(),
             &pool,
-            client_prefill,
+            // 客户端方向没有预读（嗅探退役后不再预读首包）
+            Vec::new(),
             // 服务端响应之后的粘包（密文，由 pump 按本方向游标解密）
             sticky.to_vec(),
         )
