@@ -114,29 +114,47 @@ jobs:
         with:
           components: rust-src
 
+      - name: Install bpf-linker
+        run: |
+          set -euo pipefail
+          URL="https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/bl.tar.zst "$URL"
+          mkdir -p /tmp/bl && tar --use-compress-program=unzstd -xf /tmp/bl.tar.zst -C /tmp/bl
+          find /tmp/bl -name bpf-linker -type f -exec install -m755 {} /usr/local/bin/bpf-linker \;
+
       - name: Download BPF object
         uses: actions/download-artifact@v5
         with:
           name: cns-bpf-object
           path: crates/cns-ebpf/prebuilt/
 
-      - name: Run benchmarks (5 rounds)
+      - name: Run benchmarks (1 warmup + 5 rounds, isolated child cgroup)
         run: |
           set -euo pipefail
           cargo build --release -p cns
+          CG="/sys/fs/cgroup/cns-bench-warmup-$$"
+          sudo mkdir -p "$CG"
+          sudo bash -c "echo \$\$ > '$CG/cgroup.procs'; exec env BENCH_DURATION=10 BENCH_CONCURRENCY=256 bash scripts/bench.sh --skip-build" > warmup.log 2>&1 || true
+          sudo pkill -TERM -x cns 2>/dev/null || true
+          sleep 1
+          sudo rmdir "$CG" 2>/dev/null || true
+          echo "=== WARMUP OUTPUT (DISCARDED) ==="
+          cat warmup.log
+
+          for i in 1 2 3 4 5; do
+            echo "================ ROUND $i ================"
+            CG="/sys/fs/cgroup/cns-bench-round-${i}-$$"
+            sudo mkdir -p "$CG"
+            sudo bash -c "echo \$\$ > '$CG/cgroup.procs'; exec env BENCH_DURATION=10 BENCH_CONCURRENCY=256 bash scripts/bench.sh --skip-build" | tee "round-$i.txt"
+            sudo pkill -TERM -x cns 2>/dev/null || true
+            sleep 1
+            sudo rmdir "$CG" 2>/dev/null || true
+          done
+
           echo "== XOR microbench =="
-          cargo run --release -p cns-core --example xor_bench
-          echo "== Tunnel throughput bench (1 warmup + 5 measured rounds) =="
-          for i in 0 1 2 3 4 5; do
-            echo "----- ROUND $i -----"
-            BENCH_DURATION=8 BENCH_CONCURRENCY=256 bash scripts/bench.sh --skip-build
-          done | tee /tmp/bench.txt
-          {
-            echo "## Benchmark summary"
-            echo '```text'
-            grep -E 'ROUND|key_len=|下载|上传|建连速率|RSS ' /tmp/bench.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          for i in 1 2 3; do
+            cargo run --release -p cns-core --example xor_bench
+          done
 
   build:
     name: Build Binaries & Packages

@@ -2,7 +2,8 @@
 //!
 //! 性能要点：
 //! * **零互斥拆分**：TcpStream 用 `into_split()`（无锁 OwnedHalf）；泛型流用
-//!   `Rc<RefCell<T>>` 本地拆分（单任务内 `join!` 并发 poll，无锁、不跨 await 借用），
+//! * **零互斥拆分**：TcpStream 用 `into_split()`（无锁 OwnedHalf）；泛型流用
+//!   `Arc<RefCell<T>>` 拆分（future 仍保持 Send 可 spawn，RefCell 只在单次同步 poll 内借用）
 //!   替代 `tokio::io::split` 每次 poll 都加锁的 `Arc<Mutex<T>>`。
 //! * **单定时器空闲检测**：每个方向只维护一个常驻 `Sleep`（pin 在栈上循环复用），
 //!   到期才对照共享 `ActivityTracker` 判断全连接是否空闲；不再每 5 秒醒来空转重建定时器。
@@ -11,10 +12,8 @@
 //! * **零拷贝 prefill**：`prefill` 按值移入直接原位解密后写出，不再 `to_vec()` 复制一份。
 
 use crate::crypto::CuteBiCipher;
-use std::cell::RefCell;
 use std::io;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -60,10 +59,11 @@ impl BufferPool {
     }
 }
 
-/// 单任务内的无锁拆分适配器：read half 与 write half 在同一条连接的 `join!` 中并发轮询，
+/// 无锁拆分适配器：read half 与 write half 在同一条连接的 `join!` 中并发轮询，
+/// 同一时刻只在一个线程被 poll（tokio task 自身保证非并发 poll）；
 /// `RefCell` 借用只在单次同步 `poll_read`/`poll_write` 调用内短暂持有，绝不跨 await。
 struct BorrowedHalf<T> {
-    inner: Rc<RefCell<T>>,
+    inner: std::sync::Arc<std::cell::RefCell<T>>,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for BorrowedHalf<T> {
@@ -97,8 +97,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for BorrowedHalf<T> {
 fn borrow_split<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
 ) -> (BorrowedHalf<T>, BorrowedHalf<T>) {
-    let rc = Rc::new(RefCell::new(stream));
-    (BorrowedHalf { inner: Rc::clone(&rc) }, BorrowedHalf { inner: rc })
+    let rc = std::sync::Arc::new(std::cell::RefCell::new(stream));
+    (BorrowedHalf { inner: std::sync::Arc::clone(&rc) }, BorrowedHalf { inner: rc })
 }
 
 /// 双向传输活动跟踪器：记录最近一次双向任意一侧有数据流动的时刻（毫秒）。

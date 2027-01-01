@@ -1667,7 +1667,7 @@ fn finish_verifier_log(log_buf: &mut Vec<u8>) -> VerifierLog {
     if let Some(pos) = log_buf.iter().position(|b| *b == 0) {
         log_buf.truncate(pos);
     }
-    let text = take(log_buf);
+    let text = mem::take(log_buf);
     VerifierLog::new(String::from_utf8_lossy(&text).into_owned())
 }
 
