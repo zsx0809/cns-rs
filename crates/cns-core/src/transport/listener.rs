@@ -319,9 +319,12 @@ pub async fn connect_any_mss(
     enable_tfo: bool,
     tun_mtu: u16,
 ) -> io::Result<TcpStream> {
-    let normalized = crate::net_addr::normalize_socket_str(target, 1254)
-        .unwrap_or_else(|_| target.to_string());
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&normalized).await?.collect();
+    let normalized =
+        crate::net_addr::normalize_socket_str(target, 1254).unwrap_or_else(|_| target.to_string());
+    let addrs: Vec<SocketAddr> = match normalized.parse::<SocketAddr>() {
+        Ok(sa) => vec![sa],
+        Err(_) => tokio::net::lookup_host(&normalized).await?.collect(),
+    };
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
@@ -329,11 +332,22 @@ pub async fn connect_any_mss(
         ));
     }
 
+    // 单次候选连接硬上限 10 秒：TFO 下首写在路由黑洞时会卡到内核 SYN 重传耗尽（~127s），
+    // 无超时会直接吃光并发 permit。
+    const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let mut last_err = io::Error::other("connect failed");
     for addr in addrs {
-        match connect_tfo_mss(addr, enable_tfo, tun_mtu).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = e,
+        match tokio::time::timeout(CONNECT_TIMEOUT, connect_tfo_mss(addr, enable_tfo, tun_mtu))
+            .await
+        {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => {
+                last_err = io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connect {addr} timed out after {CONNECT_TIMEOUT:?}"),
+                );
+            }
         }
     }
     Err(last_err)

@@ -1,30 +1,53 @@
 use crate::config::Config;
 use crate::serve::{bind_listeners, run_listener, ServerCtx};
-use clap::Parser;
+use cns_core::cli::{handle_exit, parse_args, CliExit, OptSpec, ParsedOpt};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "cns-server",
-    author = "CuteBi Modernizers",
-    version = env!("CARGO_PKG_VERSION"),
-    about = "Ultra-high-performance, zero-GC CuteBi Network Suite (CNS) server in pure Rust"
-)]
+#[derive(Debug)]
 struct Args {
-    /// Path to JSON configuration file
-    #[arg(short = 'c', long = "config", alias = "json", default_value = "config.json")]
     config: String,
-
-    /// 配置缺失或损坏时仍用内置默认值启动。默认口令为空 = 明文，仅供本机调试。
-    #[arg(long)]
     allow_defaults: bool,
-
-    /// 覆盖监听地址（可重复），如 --listen 0.0.0.0:1254
-    #[arg(short = 'l', long = "listen")]
     listen: Vec<String>,
+}
+
+const SERVER_SPECS: &[OptSpec] = &[
+    OptSpec::value(Some('c'), "config").with_aliases(&["json"]),
+    OptSpec::flag(None, "allow-defaults"),
+    OptSpec::value(Some('l'), "listen"),
+];
+
+const SERVER_HELP: &str = "\
+Ultra-high-performance CuteBi Network Suite (CNS) server
+
+用法: cns-server [OPTIONS]
+
+选项:
+  -c, --config <PATH>   JSON 配置文件路径 (默认 config.json；别名 --json)
+      --allow-defaults  配置缺失或损坏时用内置默认值启动（明文调试，不安全）
+  -l, --listen <ADDR>   覆盖监听地址（可重复，如 0.0.0.0:1254）
+  -h, --help            打印帮助
+  -V, --version         打印版本号";
+
+fn parse_server_args(argv: Vec<std::ffi::OsString>) -> anyhow::Result<Args> {
+    let rest = argv.get(1..).unwrap_or(&[]);
+    let opts = match parse_args(rest, SERVER_SPECS) {
+        Ok(v) => v,
+        Err(e) => handle_exit(e, "cns-server", SERVER_HELP),
+    };
+    let mut a =
+        Args { config: "config.json".to_string(), allow_defaults: false, listen: Vec::new() };
+    for opt in opts {
+        match opt {
+            ParsedOpt::Flag("allow-defaults") => a.allow_defaults = true,
+            ParsedOpt::Value("config", v) => a.config = v,
+            ParsedOpt::Value("listen", v) => a.listen.push(v),
+            _ => {}
+        }
+    }
+    Ok(a)
 }
 
 /// 以服务端角色运行（由 `cns` 统一入口按文件名分派进来）。
@@ -44,7 +67,7 @@ pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
         .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN);
     tracing_subscriber::fmt().with_max_level(level).init();
 
-    let args = Args::parse_from(argv);
+    let args = parse_server_args(argv)?;
 
     // 关键修复：配置错误必须 fail-fast。
     // 旧实现解析失败后静默使用默认配置，而默认 encrypt_password 为空 = 明文开放代理。

@@ -74,7 +74,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::unix::AsyncFd;
 
+use crate::outbound::MuxTunnel;
 use cns_core::protocol::{UdpPacket, MAX_DNS_MSG, MAX_DNS_QUERIES_PER_SESSION};
 use cns_ebpf::EbpfManager;
 use cns_ebpf_common::{is_token_addr_v4, is_token_addr_v6};
@@ -139,52 +141,76 @@ struct Session {
     last: Instant,
 }
 
-/// 会话表。用 token 作 key，因为上行查表时手上只有 token。
+/// 会话表：同时维护 `token -> (app, target)` 与 `target -> {token: app}` 双向索引。
+///
+/// 上行按 token 查原始目标 O(1)；隧道回包按目标地址查所有订阅它的 App 也是 O(1)，
+/// 不再每次回包锁表全量扫描 + 堆分配 Vec（高并发 UDP 下省掉大量锁内遍历）。
 #[derive(Default)]
 struct SessionTable {
-    inner: Mutex<HashMap<[u8; 16], Session>>,
+    inner: Mutex<SessionMaps>,
+}
+
+#[derive(Default)]
+struct SessionMaps {
+    by_token: HashMap<[u8; 16], Session>,
+    by_target: HashMap<SocketAddr, HashMap<[u8; 16], SocketAddr>>,
 }
 
 impl SessionTable {
     fn bind(&self, token: [u8; 16], app: SocketAddr, target: SocketAddr) {
+        let now = Instant::now();
         if let Ok(mut m) = self.inner.lock() {
-            m.insert(
-                token,
-                Session {
-                    app,
-                    target,
-                    last: Instant::now(),
-                },
-            );
+            if let Some(old) = m.by_token.insert(token, Session { app, target, last: now }) {
+                if old.target != target {
+                    if let Some(apps) = m.by_target.get_mut(&old.target) {
+                        apps.remove(&token);
+                        if apps.is_empty() {
+                            m.by_target.remove(&old.target);
+                        }
+                    }
+                }
+            }
+            m.by_target.entry(target).or_default().insert(token, app);
         }
     }
 
     fn app_of(&self, token: &[u8; 16]) -> Option<SocketAddr> {
-        self.inner.lock().ok()?.get(token).map(|s| s.app)
+        self.inner.lock().ok()?.by_token.get(token).map(|s| s.app)
     }
 
-    /// 按原始目标反查所有指向它的会话。
-    ///
-    /// 【必须返回全部】多个 App 查同一个 DNS 时，回包要每个 App 都投到。
-    /// 早期实现只返回第一个，其余 App 永远解析失败且无日志。
+    /// 按原始目标反查所有指向它的会话。返回条数通常极小（1~几条），只在小表上迭代。
     fn sessions_for_target(&self, target: SocketAddr) -> Vec<([u8; 16], SocketAddr)> {
         let Ok(m) = self.inner.lock() else {
             return Vec::new();
         };
-        m.iter()
-            .filter(|(_, s)| s.target == target)
-            .map(|(t, s)| (*t, s.app))
-            .collect()
+        match m.by_target.get(&target) {
+            Some(apps) => apps.iter().map(|(t, a)| (*t, *a)).collect(),
+            None => Vec::new(),
+        }
     }
 
     fn evict_older_than(&self, age: Duration) -> usize {
         let Ok(mut m) = self.inner.lock() else {
             return 0;
         };
-        let before = m.len();
         let now = Instant::now();
-        m.retain(|_, s| now.duration_since(s.last) < age);
-        before - m.len()
+        let expired: Vec<([u8; 16], SocketAddr)> = m
+            .by_token
+            .iter()
+            .filter(|(_, s)| now.saturating_duration_since(s.last) >= age)
+            .map(|(t, s)| (*t, s.target))
+            .collect();
+        let n = expired.len();
+        for (token, target) in expired {
+            m.by_token.remove(&token);
+            if let Some(apps) = m.by_target.get_mut(&target) {
+                apps.remove(&token);
+                if apps.is_empty() {
+                    m.by_target.remove(&target);
+                }
+            }
+        }
+        n
     }
 }
 
@@ -406,9 +432,8 @@ impl DnsPool {
                 // `MAX_DNS_QUERIES_PER_SESSION` 条后主动关闭（或连接被回收）。
                 // 重建一条再试一次，避免丢包。
                 let mut fresh = bounded_connect(dns).await?;
-                let answer = timeout(DNS_OP_TIMEOUT, fresh.exchange(dns, query))
-                    .await
-                    .map_err(|_| {
+                let answer =
+                    timeout(DNS_OP_TIMEOUT, fresh.exchange(dns, query)).await.map_err(|_| {
                         io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!("DNS 一问一答超过 {DNS_OP_TIMEOUT:?}（新建连接）"),
@@ -428,35 +453,24 @@ impl DnsPool {
 /// 这台设备配的是 600 秒）。而这一步在会话锁内 —— 一次握手卡住就是持锁
 /// 十分钟，全机 DNS 跟着停摆。
 async fn bounded_connect(dns: &DnsCfg) -> io::Result<DnsConn> {
-    timeout(DNS_OP_TIMEOUT, DnsConn::connect(dns))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("DNS 建连超过 {DNS_OP_TIMEOUT:?}"),
-            )
-        })?
+    timeout(DNS_OP_TIMEOUT, DnsConn::connect(dns)).await.map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, format!("DNS 建连超过 {DNS_OP_TIMEOUT:?}"))
+    })?
 }
 
 /// 中继本体。
 pub struct UdpBridge {
-    /// v4 收发共用 socket：`0.0.0.0:bridge_port`。
-    ///
-    /// 【为什么两族分开】token 有 v4 与 v6 两段。用一个双栈 socket 兼顾时，
-    /// 在它上面用 `IP_PKTINFO` 伪造 v4 源地址会被内核静默丢包（见模块文档）。
-    /// 分开建之后，回包也用各自的 socket 发，源端口天然是 `bridge_port`。
-    up4: OwnedFd,
+    /// v4 收发共用 socket：`0.0.0.0:bridge_port`（epoll 托管，消灭 2ms 忙轮询）。
+    up4: AsyncFd<OwnedFd>,
     /// v6 收发共用 socket：`[::]:bridge_port`，`V6ONLY=1` + `IPV6_TRANSPARENT`。
-    up6: OwnedFd,
+    up6: AsyncFd<OwnedFd>,
     bridge_port: u16,
     ebpf: Arc<EbpfManager>,
     sessions: SessionTable,
-    tunnel_tx: mpsc::UnboundedSender<UdpPacket>,
+    /// httpUDP 隧道句柄：上行直接 `udp_send_vec` 进隧道，同时持有它保活隧道 driver。
+    tunnel: MuxTunnel,
     stats: Arc<UdpBridgeStats>,
     /// DNS 查询走独立 TCP 会话所需的配置与密码器。
-    ///
-    /// `None` = 不接管 DNS（配置里没给 dns_upstream），此时 :53 仍走
-    /// httpUDP 通道 —— 服务端会把包原样发给原始 DNS 地址，境外大概率不可达。
     dns: Option<DnsCfg>,
     /// DNS 连接池：每条查询独占一条连接，池里没空闲就新建。
     dns_pool: Arc<DnsPool>,
@@ -464,22 +478,17 @@ pub struct UdpBridge {
 
 impl UdpBridge {
     /// 创建中继。
-    ///
-    /// `bridge_port` 必须与内核侧 `CFG_UDP_PORT` 一致 —— 否则 cgroup 把目标
-    /// 改到一个没人监听的端口，UDP 全部静默丢弃。
     pub async fn bind(
         bridge_port: u16,
         ebpf: Arc<EbpfManager>,
-        tunnel_tx: mpsc::UnboundedSender<UdpPacket>,
+        tunnel: MuxTunnel,
         dns: Option<DnsCfg>,
     ) -> io::Result<Self> {
-        // v6 token 段需要一条 local 路由，否则内核不会把它当成「本机地址」，
-        // 改写完的包在路由决策阶段就被丢掉。v4 的 127.128/9 落在 127/8 内，
-        // 内核对该段有 loopback 特判，不需要额外配置。
+        // v6 token 段需要一条 local 路由，否则内核不会把它当成「本机地址」。
         ensure_token_v6_route();
 
-        let up4 = bind_upstream(bridge_port, false)?;
-        let up6 = bind_upstream(bridge_port, true)?;
+        let up4 = AsyncFd::register(bind_upstream(bridge_port, false)?)?;
+        let up6 = AsyncFd::register(bind_upstream(bridge_port, true)?)?;
 
         Ok(Self {
             up4,
@@ -487,7 +496,7 @@ impl UdpBridge {
             bridge_port,
             ebpf,
             sessions: SessionTable::default(),
-            tunnel_tx,
+            tunnel,
             stats: Arc::new(UdpBridgeStats::default()),
             dns,
             dns_pool: Arc::new(DnsPool::new()),
@@ -498,11 +507,17 @@ impl UdpBridge {
         Arc::clone(&self.stats)
     }
 
-    /// 主循环：收 App 发来的包，还原目标，送进隧道。
+    /// 主循环：epoll 等两个 socket 任一可读，非阻塞排空已就绪报文后**立即同步处理**。
+    ///
+    /// * 消灭旧实现 `sleep(2ms)` 忙轮询（空闲时每秒 500 次无效唤醒 + 1000 次 recvmsg 系统调用）；
+    /// * 非 DNS 包全程纯同步（查表 + `tunnel.udp_send_vec`），零 spawn、零 task 调度开销；
+    /// * 只有需要等网络往返的 DNS 查询才 spawn 任务去查连接池。
     pub async fn run(self: Arc<Self>) -> io::Result<()> {
-        let mut buf = vec![0u8; 65535];
-        let mut cbuf = [0u8; 128];
-
+        // v4 / v6 各一块独立复用缓冲（select! 两个分支需要分别借用）
+        let mut buf4 = vec![0u8; 65535];
+        let mut buf6 = vec![0u8; 65535];
+        let mut cbuf4 = [0u8; 128];
+        let mut cbuf6 = [0u8; 128];
         let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -514,40 +529,55 @@ impl UdpBridge {
                         debug!("udp_bridge 回收 {n} 个过期会话");
                     }
                 }
-                // 用 `poll_fn` 把两个 fd 一起等，避免开两个任务抢同一份状态。
-                got = recv_any(self.up4.as_raw_fd(), self.up6.as_raw_fd(), &mut buf, &mut cbuf) => {
-                    let (n, token, is_v4, src) = match got {
-                        Ok(v) => v,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                        Err(e) => {
-                            if e.to_string().contains("IP_PKTINFO") {
-                                self.stats.no_pktinfo.fetch_add(1, Ordering::Relaxed);
-                            }
-                            debug!("udp_bridge recv error: {e}");
-                            continue;
-                        }
-                    };
-                    let data = buf[..n].to_vec();
-                    let me = Arc::clone(&self);
-                    tokio::spawn(async move {
-                        if let Err(e) = me.forward_one(&token, is_v4, src, &data).await {
-                            debug!("udp_bridge forward dropped: {e}");
-                        }
-                    });
+                r = Self::drain_ready(&self.up4, true, &mut buf4, &mut cbuf4, &self) => {
+                    if let Err(e) = r { debug!("udp_bridge v4 recv error: {e}"); }
+                }
+                r = Self::drain_ready(&self.up6, false, &mut buf6, &mut cbuf6, &self) => {
+                    if let Err(e) = r { debug!("udp_bridge v6 recv error: {e}"); }
                 }
             }
         }
     }
 
+    async fn drain_ready(
+        fd: &AsyncFd<OwnedFd>,
+        expect_v4: bool,
+        buf: &mut [u8],
+        cbuf: &mut [u8],
+        me: &Arc<Self>,
+    ) -> io::Result<()> {
+        // 单次唤醒最多连续处理 128 个包：既把 socket 队列抽干（水平触发前减少唤醒），
+        // 又留出让出执行权的机会防止饿死另一方向。
+        let mut guard = fd.readable().await?;
+        for _ in 0..128 {
+            match try_recv(fd.as_raw_fd(), buf, cbuf, expect_v4) {
+                Ok(Some((n, token, is_v4, src))) => {
+                    me.forward_one(&token, is_v4, src, &buf[..n])?;
+                }
+                Ok(None) => {
+                    // try_recv 返回 None 意味着 recvmsg 已收到 EAGAIN：必须清除 tokio 就绪位，
+                    // 否则下一次 readable() 会立即返回并空转。
+                    guard.clear_ready();
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    guard.clear_ready();
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// 处理单个包：token → 原始目标 → 送隧道。
-    async fn forward_one(
-        &self,
+    fn forward_one(
+        self: &Arc<Self>,
         token: &[u8; 16],
         is_v4: bool,
         src: SocketAddr,
         data: &[u8],
     ) -> io::Result<()> {
-        // token 必须在对应前缀内，否则是正常流量（如发给 127.0.0.1 的包）。
         let in_prefix = if is_v4 {
             is_token_addr_v4(u32::from_ne_bytes([token[0], token[1], token[2], token[3]]))
         } else {
@@ -565,20 +595,14 @@ impl UdpBridge {
         self.sessions.bind(*token, src, target);
 
         // DNS（:53）走独立 TCP 会话，交给服务端的 DnsTcpOverUdp。
-        //
-        // 【为什么单独走】运营商 DNS 在服务端所在网络不可达，走 httpUDP
-        // 只会把包原样发到境外够不着的地方。DNS 报文不含「问哪台服务器」，
-        // 所以改问公网 DNS 语义不变。
         if target.port() == DNS_PORT && self.dns.is_some() {
-            return self.forward_dns(*token, data).await;
+            self.forward_dns(*token, data);
+            return Ok(());
         }
 
-        let pkt = UdpPacket {
-            peer: target,
-            payload: bytes::Bytes::copy_from_slice(data),
-        };
-        match self.tunnel_tx.send(pkt) {
-            Ok(_) => {
+        // 非 DNS：直接送进 httpUDP 隧道（句柄由 self.tunnel 持有保活，不再误投回 App）。
+        match self.tunnel.udp_send_vec(target, data.to_vec()) {
+            Ok(()) => {
                 self.stats.to_tunnel.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
@@ -589,40 +613,32 @@ impl UdpBridge {
         }
     }
 
-    /// 把一条 DNS 查询送进连接池，收到应答后投回原 token。
-    ///
-    /// # 连接池，不是一条长连接
-    ///
-    /// 服务端 `handle_dns_tcp_over_udp` 是「一条连接多查询」：循环读
-    /// `[len][query]`、查上游、回 `[len][answer]`，满 64 条才关。所以连接
-    /// 可以复用，游标跨查询连续推进。
-    ///
-    /// 但**一条连接只能串行用**（服务端顺序处理）。以前全机共用一条连接，
-    /// 一条查询卡住就让后面全部排队 —— 现场 608 条「等锁超过 20s」。现在
-    /// 池里每条连接只服务一条查询，并发靠多条连接，慢查询只影响自己。
-    async fn forward_dns(&self, token: [u8; 16], query: &[u8]) -> io::Result<()> {
+    /// 把一条 DNS 查询送进连接池，收到应答后直接投回原 token（不进 httpUDP 下行 channel）。
+    fn forward_dns(self: &Arc<Self>, token: [u8; 16], query: &[u8]) {
         let Some(dns) = self.dns.clone() else {
-            return Ok(());
+            return;
         };
-        let app = self.sessions.app_of(&token);
+        let Some(app) = self.sessions.app_of(&token) else {
+            return;
+        };
+        let fd = match app {
+            SocketAddr::V4(_) => self.up4.as_raw_fd(),
+            SocketAddr::V6(_) => self.up6.as_raw_fd(),
+        };
         let stats = Arc::clone(&self.stats);
-        // 【必须复用上行 socket 的 fd】回包源端口必须是 `bridge_port`，
-        // 否则 App 的 connected socket 会把包丢掉（源端口不匹配）。
-        // 临时 bind 同端口会和 up4/up6 抢，且拿不到已 bind 的 socket。
-        let fd4 = self.up4.as_raw_fd();
-        let fd6 = self.up6.as_raw_fd();
-        // `query` 是借用，必须拷成 owned 才能 move 进 spawn 的任务。
         let query = query.to_vec();
         let pool = Arc::clone(&self.dns_pool);
+        // clone Arc<Self> 保活 up4/up6 socket，任务结束时自动释放，无需 fcntl dup fd
+        let me = Arc::clone(self);
 
         tokio::spawn(async move {
+            let _me = me;
             match pool.query(&dns, &query).await {
                 Ok(answer) => {
                     stats.to_tunnel.fetch_add(1, Ordering::Relaxed);
-                    let Some(app) = app else { return };
                     let sent = match app {
-                        SocketAddr::V4(_) => send_udp_pktinfo4(fd4, &token, app, &answer),
-                        SocketAddr::V6(_) => send_udp_pktinfo6(fd6, &token, app, &answer),
+                        SocketAddr::V4(_) => send_udp_pktinfo4(fd, &token, app, &answer),
+                        SocketAddr::V6(_) => send_udp_pktinfo6(fd, &token, app, &answer),
                     };
                     if sent.is_err() {
                         stats.send_failed.fetch_add(1, Ordering::Relaxed);
@@ -632,25 +648,15 @@ impl UdpBridge {
                 }
                 Err(e) => {
                     stats.send_failed.fetch_add(1, Ordering::Relaxed);
-                    // `debug!` 在默认日志级别下看不见 —— 这条失败以前完全静默，
-                    // 表现成「send_failed 一直涨但没有任何解释」。DNS 是整条链路
-                    // 的关键路径，失败必须能在默认级别下看到。
-                    warn!(
-                        "dns roundtrip FAILED (upstream={}): {e}",
-                        dns.upstream
-                    );
+                    warn!("dns roundtrip FAILED (upstream={}): {e}", dns.upstream);
                 }
             }
         });
-        Ok(())
     }
 
     /// 查内核 token 表：token → 原始目标。
     fn resolve_target(&self, token: &[u8; 16], is_v4: bool) -> Option<SocketAddr> {
-        let v = self
-            .ebpf
-            .lookup_udp_token(token, is_v4, self.bridge_port)
-            .ok()?;
+        let v = self.ebpf.lookup_udp_token(token, is_v4, self.bridge_port).ok()?;
         if v.port == 0 {
             return None;
         }
@@ -752,13 +758,17 @@ fn sendmsg_pktinfo(
     pi_len: usize,
     payload: &[u8],
 ) -> io::Result<()> {
-    let mut iov = libc::iovec {
-        iov_base: payload.as_ptr() as *mut libc::c_void,
-        iov_len: payload.len(),
-    };
+    let mut iov =
+        libc::iovec { iov_base: payload.as_ptr() as *mut libc::c_void, iov_len: payload.len() };
     // SAFETY: 纯长度计算，无副作用。
     let space = unsafe { libc::CMSG_SPACE(pi_len as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
+    // in6_pktinfo(20B) 在 64 位 Linux 上 CMSG_SPACE = 40B，32 位为 36B；64B 栈缓冲绰绰有余，
+    // 消除每个下行数据报一次的堆分配。
+    let mut cbuf_storage = [0u8; 64];
+    if space > cbuf_storage.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pktinfo cmsg too large"));
+    }
+    let cbuf = &mut cbuf_storage[..space];
     // SAFETY: `msghdr` 全零是合法初值（指针为空、长度为零）。
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = sa as *mut libc::c_void;
@@ -809,14 +819,11 @@ fn send_udp_pktinfo4(
     let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     sa.sin_family = libc::AF_INET as libc::sa_family_t;
     sa.sin_port = v4.port().to_be();
-    sa.sin_addr = libc::in_addr {
-        s_addr: u32::from_ne_bytes(v4.ip().octets()),
-    };
+    sa.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) };
 
     let mut pi: libc::in_pktinfo = unsafe { std::mem::zeroed() };
-    pi.ipi_spec_dst = libc::in_addr {
-        s_addr: u32::from_ne_bytes([token[0], token[1], token[2], token[3]]),
-    };
+    pi.ipi_spec_dst =
+        libc::in_addr { s_addr: u32::from_ne_bytes([token[0], token[1], token[2], token[3]]) };
 
     sendmsg_pktinfo(
         fd,
@@ -850,9 +857,7 @@ fn send_udp_pktinfo6(
     let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
     sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
     sa.sin6_port = v6.port().to_be();
-    sa.sin6_addr = libc::in6_addr {
-        s6_addr: v6.ip().octets(),
-    };
+    sa.sin6_addr = libc::in6_addr { s6_addr: v6.ip().octets() };
 
     let mut pi: libc::in6_pktinfo = unsafe { std::mem::zeroed() };
     pi.ipi6_addr = libc::in6_addr { s6_addr: *token };
@@ -921,29 +926,6 @@ fn bind_upstream(port: u16, v6: bool) -> io::Result<OwnedFd> {
     }
 }
 
-/// 同时等两个 fd 可读，返回第一个读到的包。
-///
-/// 用 `poll` 而不是 `tokio::io::unix::AsyncFd`：两个 fd 共用一份缓冲区与
-/// 会话表，放一个任务里更简单，也不会出现两个任务抢锁。
-async fn recv_any(
-    fd4: RawFd,
-    fd6: RawFd,
-    buf: &mut [u8],
-    cbuf: &mut [u8],
-) -> io::Result<(usize, [u8; 16], bool, SocketAddr)> {
-    loop {
-        // 先非阻塞试两个 fd，有数据就直接返回（省一次 poll）。
-        if let Some(r) = try_recv(fd4, buf, cbuf, true)? {
-            return Ok(r);
-        }
-        if let Some(r) = try_recv(fd6, buf, cbuf, false)? {
-            return Ok(r);
-        }
-        // 都没有数据，让出执行权再试。
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-}
-
 /// 从某个 fd 收一个包；无数据返回 `Ok(None)`。
 fn try_recv(
     fd: RawFd,
@@ -952,10 +934,8 @@ fn try_recv(
     expect_v4: bool,
 ) -> io::Result<Option<(usize, [u8; 16], bool, SocketAddr)>> {
     let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-        iov_len: buf.len(),
-    };
+    let mut iov =
+        libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = &mut ss as *mut libc::sockaddr_storage as *mut libc::c_void;
     msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -1070,11 +1050,7 @@ fn add_local_route_v6(prefix: &[u8; 16], plen: u8) -> io::Result<()> {
 
     // SAFETY: 标准 netlink socket 创建。
     let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            libc::NETLINK_ROUTE,
-        )
+        libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE)
     };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -1095,8 +1071,7 @@ fn add_local_route_v6(prefix: &[u8; 16], plen: u8) -> io::Result<()> {
         let h = buf.as_mut_ptr() as *mut libc::nlmsghdr;
         (*h).nlmsg_len = total as u32;
         (*h).nlmsg_type = libc::RTM_NEWROUTE as u16;
-        (*h).nlmsg_flags =
-            (libc::NLM_F_REQUEST | libc::NLM_F_CREATE | libc::NLM_F_REPLACE) as u16;
+        (*h).nlmsg_flags = (libc::NLM_F_REQUEST | libc::NLM_F_CREATE | libc::NLM_F_REPLACE) as u16;
         (*h).nlmsg_seq = 1;
         (*h).nlmsg_pid = 0;
     }
@@ -1241,19 +1216,31 @@ mod tests {
             sa.sin_port = 0;
             sa.sin_addr = libc::in_addr { s_addr: 0 };
             assert_eq!(
-                libc::bind(fd, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t),
+                libc::bind(
+                    fd,
+                    &sa as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+                ),
                 0
             );
             let mut me: libc::sockaddr_in = std::mem::zeroed();
             let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            assert_eq!(libc::getsockname(fd, &mut me as *mut _ as *mut libc::sockaddr, &mut len), 0);
+            assert_eq!(
+                libc::getsockname(fd, &mut me as *mut _ as *mut libc::sockaddr, &mut len),
+                0
+            );
 
             let mut peer: libc::sockaddr_in = std::mem::zeroed();
             peer.sin_family = libc::AF_INET as libc::sa_family_t;
             peer.sin_port = BRIDGE.to_be();
-            peer.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes([tok[0], tok[1], tok[2], tok[3]]) };
+            peer.sin_addr =
+                libc::in_addr { s_addr: u32::from_ne_bytes([tok[0], tok[1], tok[2], tok[3]]) };
             assert_eq!(
-                libc::connect(fd, &peer as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t),
+                libc::connect(
+                    fd,
+                    &peer as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+                ),
                 0
             );
             OwnedFd::from_raw_fd(fd)
@@ -1261,22 +1248,19 @@ mod tests {
 
         // 回包：走 bridge socket，pktinfo 指定源 = token
         let bridge = bind_upstream(BRIDGE, false).expect("bind_upstream");
-        let app: SocketAddr = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-            {
-                // App 的实际端口从 getsockname 拿；这里用 connect 后的本地端口
-                let mut me: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-                let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-                unsafe {
-                    libc::getsockname(
-                        app_fd.as_raw_fd(),
-                        &mut me as *mut _ as *mut libc::sockaddr,
-                        &mut len,
-                    );
-                }
-                u16::from_be(me.sin_port)
-            },
-        );
+        let app: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), {
+            // App 的实际端口从 getsockname 拿；这里用 connect 后的本地端口
+            let mut me: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            unsafe {
+                libc::getsockname(
+                    app_fd.as_raw_fd(),
+                    &mut me as *mut _ as *mut libc::sockaddr,
+                    &mut len,
+                );
+            }
+            u16::from_be(me.sin_port)
+        });
         send_udp_pktinfo4(bridge.as_raw_fd(), &tok, app, b"pong").expect("sendmsg");
 
         // App 必须收到，且 source 就是 token:BRIDGE
@@ -1424,8 +1408,7 @@ mod tests {
 
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         // served=1 表示「这是一条复用来的连接」：失败后要触发重建重试路径。
-        let conn =
-            DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new(), served: 1 };
+        let conn = DnsConn { stream, out_sub: 0, in_sub: 0, pending: VecDeque::new(), served: 1 };
         // cns_server 指向一个必然被拒的端口：超时后会走「重建再试一次」那条
         // 路径，这里让它立刻失败，测试耗时就只剩一次 DNS_OP_TIMEOUT。
         let mut cfg = crate::config::ClientConfig::default();
@@ -1449,9 +1432,6 @@ mod tests {
             "超时保护没生效：花了 {elapsed:?}（应在上界内返回）"
         );
         // 坏连接必须已被丢弃，否则下一条查询还会复用它、继续卡住
-        assert!(
-            pool.idle.lock().await.is_empty(),
-            "超时后必须丢弃那条半开连接，不能回池"
-        );
+        assert!(pool.idle.lock().await.is_empty(), "超时后必须丢弃那条半开连接，不能回池");
     }
 }

@@ -1,5 +1,6 @@
 use base64::prelude::*;
 use std::fmt;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CryptoError {
@@ -65,18 +66,19 @@ const MIN_VECTOR_LEN: usize = 64;
 /// 特征匹配，不提供机密性。若需要真正的加密请另行协商 AEAD 会话密钥。
 #[derive(Clone, Debug)]
 pub struct CuteBiCipher {
-    mask_table: Vec<u8>,
+    /// `Arc<[u8]>`：每条连接/任务 clone cipher 只加引用计数，不再 malloc + memcpy。
+    mask_table: Arc<[u8]>,
 }
 
 impl CuteBiCipher {
     /// 根据原始密码生成预计算掩码表
     pub fn new(password: &[u8]) -> Self {
-        Self { mask_table: build_expanded_mask(password) }
+        Self { mask_table: build_expanded_mask(password).into() }
     }
 
     /// 空混淆器（明文直通）
     pub fn empty() -> Self {
-        Self { mask_table: Vec::new() }
+        Self { mask_table: Arc::from(&[][..]) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -90,37 +92,56 @@ impl CuteBiCipher {
 
     /// 原位批量异或。返回更新后的游标，供下一 TCP 分片续用（保证分包语义一致）。
     pub fn crypt_in_place(&self, data: &mut [u8], password_sub: usize) -> usize {
-        let table = &self.mask_table;
+        let table: &[u8] = self.mask_table.as_ref();
         let pass_len = table.len();
         if pass_len == 0 || data.is_empty() {
             return password_sub;
         }
 
-        // 展开表长是 8 的倍数，故归一化到 [0, pass_len) 后仍可安全按 8 步进
+        // 展开表长是 8 的倍数，故归一化到 [0, pass_len) 后仍可按 8 步进（永不跨表尾错位）。
         let mut idx = password_sub % pass_len;
 
-        // 先处理到 8 对齐（pass_len 为 8 的倍数，对齐后按 8 步进永不越界错位）
+        // 先对齐到 8 的倍数（最多 7 字节）。
         let head = ((8 - (idx % 8)) % 8).min(data.len());
-        for d in &mut data[..head] {
-            *d ^= table[idx];
-            idx += 1;
+        for (d, m) in data[..head].iter_mut().zip(&table[idx..]) {
+            *d ^= *m;
+        }
+        idx = (idx + head) % pass_len;
+        let mut pos = head;
+
+        // 64 字节热循环：每次 4 个 u128 块（16 字节）。LLVM 在 aarch64 上映射为
+        // NEON `ld1/eor/st1`，在 x86_64 上映射为 SSE2 `movdqu/pxor`。
+        while pos + 64 <= data.len() {
+            if idx + 64 > pass_len {
+                // 表尾剩余不足 64 字节（外层已保证 data 还剩 ≥64 字节）：
+                // 先把表尾按 8 字节走完并回绕到 idx=0，下轮继续跑 64B 快路径。
+                while idx < pass_len {
+                    Self::xor_8(&mut data[pos..pos + 8], &table[idx..idx + 8]);
+                    idx += 8;
+                    pos += 8;
+                }
+                idx = 0;
+                continue;
+            }
+            Self::xor_16(&mut data[pos..pos + 16], &table[idx..idx + 16]);
+            Self::xor_16(&mut data[pos + 16..pos + 32], &table[idx + 16..idx + 32]);
+            Self::xor_16(&mut data[pos + 32..pos + 48], &table[idx + 32..idx + 48]);
+            Self::xor_16(&mut data[pos + 48..pos + 64], &table[idx + 48..idx + 64]);
+            idx += 64;
             if idx == pass_len {
                 idx = 0;
             }
+            pos += 64;
         }
 
-        let mut pos = head;
-        // 此时 idx 必为 8 的倍数，pass_len 也是 8 的倍数 ⇒ idx + 8 <= pass_len 恒成立
+        // 收尾不足 64 字节的部分（最多 63 字节），按 8 字节步进 + 逐字节收尾。
         while pos + 8 <= data.len() {
-            debug_assert!(idx % 8 == 0 && idx + 8 <= pass_len);
-            for (d, m) in data[pos..pos + 8].iter_mut().zip(&table[idx..idx + 8]) {
-                *d ^= *m;
-            }
+            Self::xor_8(&mut data[pos..pos + 8], &table[idx..idx + 8]);
             idx += 8;
+            pos += 8;
             if idx == pass_len {
                 idx = 0;
             }
-            pos += 8;
         }
 
         while pos < data.len() {
@@ -160,6 +181,20 @@ impl CuteBiCipher {
         data.push(0);
         self.crypt_in_place(&mut data, 0);
         BASE64_STANDARD.encode(data)
+    }
+
+    #[inline(always)]
+    fn xor_16(dst: &mut [u8], src: &[u8]) {
+        let d = u128::from_le_bytes(dst.try_into().unwrap());
+        let m = u128::from_le_bytes(src.try_into().unwrap());
+        dst.copy_from_slice(&(d ^ m).to_le_bytes());
+    }
+
+    #[inline(always)]
+    fn xor_8(dst: &mut [u8], src: &[u8]) {
+        let d = u64::from_le_bytes(dst.try_into().unwrap());
+        let m = u64::from_le_bytes(src.try_into().unwrap());
+        dst.copy_from_slice(&(d ^ m).to_le_bytes());
     }
 }
 

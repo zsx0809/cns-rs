@@ -1,22 +1,26 @@
 //! 双向流式原位异或数据泵（服务端与客户端共用同一份实现）。
 //!
-//! 旧代码里 server 的 `tunnel/tcp.rs` 与 client 的 `outbound/tunnel.rs` 各写了
-//! 一份几乎相同的 pump。两份都有的问题这里一次修掉：
-//!
-//! * **半关闭**：`tokio::try_join!` 在任一侧返回 Err 时会 drop 另一侧 future，
-//!   直接掐断仍在传输的反方向。改成 `join!` + 结果合并。
-//! * **EOF 后必须 shutdown 对向写端**，否则对端要等到 idle 超时才感知断开
-//!   （表现为「关掉 App 后 VPS 侧连接挂 300 秒」）。
-//! * **缓冲复用**：旧实现每连接每方向 `vec![0u8; 32768]`，4096 并发即常驻 ~256MB，
-//!   与「1.5MB 微内核」的宣传完全相反。现在走共享 `BufferPool`。
+//! 性能要点：
+//! * **零互斥拆分**：TcpStream 用 `into_split()`（无锁 OwnedHalf）；泛型流用
+//!   `Rc<RefCell<T>>` 本地拆分（单任务内 `join!` 并发 poll，无锁、不跨 await 借用），
+//!   替代 `tokio::io::split` 每次 poll 都加锁的 `Arc<Mutex<T>>`。
+//! * **单定时器空闲检测**：每个方向只维护一个常驻 `Sleep`（pin 在栈上循环复用），
+//!   到期才对照共享 `ActivityTracker` 判断全连接是否空闲；不再每 5 秒醒来空转重建定时器。
+//! * **半关闭**：一侧 EOF 后 shutdown 对向写端，另一方向继续传到 EOF 或 `idle_grace`。
+//! * **缓冲复用**：共享 `BufferPool`（默认无上限=池内最多保留指定条数，避免高并发常驻膨胀）。
+//! * **零拷贝 prefill**：`prefill` 按值移入直接原位解密后写出，不再 `to_vec()` 复制一份。
 
 use crate::crypto::CuteBiCipher;
+use std::cell::RefCell;
 use std::io;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::Sleep;
 
 /// 单方向搬运缓冲大小
 pub const PUMP_BUFFER_SIZE: usize = 32 * 1024;
@@ -30,7 +34,7 @@ pub struct BufferPool {
 
 impl BufferPool {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_cap(64)
     }
 
     /// 限制池内缓存数量（占用 ≈ cap × 32KB）
@@ -44,7 +48,7 @@ impl BufferPool {
         buf
     }
 
-    /// 归还缓冲；容量不足的一律丢弃，防止污染池
+    /// 归还缓冲；容量不足或池满的一律丢弃，防止污染池
     pub fn put(&self, buf: Vec<u8>) {
         if buf.capacity() < PUMP_BUFFER_SIZE {
             return;
@@ -55,13 +59,50 @@ impl BufferPool {
             }
         }
     }
-
 }
 
-/// 双向传输活动跟踪器：记录最近一次双向任意一侧有数据流动的时刻。
-///
-/// 解决大模型深度思考/流式响应、半双工长轮询时单侧静默被误判为「读超时」的问题。
-/// 只有当双向在 `idle` 期间均无任何数据流动时才触发真正的超时。
+/// 单任务内的无锁拆分适配器：read half 与 write half 在同一条连接的 `join!` 中并发轮询，
+/// `RefCell` 借用只在单次同步 `poll_read`/`poll_write` 调用内短暂持有，绝不跨 await。
+struct BorrowedHalf<T> {
+    inner: Rc<RefCell<T>>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for BorrowedHalf<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner.borrow_mut()).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for BorrowedHalf<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.inner.borrow_mut()).poll_write(cx, data)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner.borrow_mut()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner.borrow_mut()).poll_shutdown(cx)
+    }
+}
+
+fn borrow_split<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: T,
+) -> (BorrowedHalf<T>, BorrowedHalf<T>) {
+    let rc = Rc::new(RefCell::new(stream));
+    (BorrowedHalf { inner: Rc::clone(&rc) }, BorrowedHalf { inner: rc })
+}
+
+/// 双向传输活动跟踪器：记录最近一次双向任意一侧有数据流动的时刻（毫秒）。
 #[derive(Clone)]
 struct ActivityTracker {
     start: Instant,
@@ -70,41 +111,38 @@ struct ActivityTracker {
 
 impl ActivityTracker {
     fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            last_millis: Arc::new(AtomicU64::new(0)),
-        }
+        Self { start: Instant::now(), last_millis: Arc::new(AtomicU64::new(0)) }
     }
 
     #[inline]
     fn touch(&self) {
         let elapsed = self.start.elapsed().as_millis() as u64;
-        self.last_millis.store(elapsed, Ordering::Release);
+        self.last_millis.store(elapsed, Ordering::Relaxed);
     }
 
     #[inline]
-    fn elapsed(&self) -> Duration {
+    fn elapsed_millis(&self) -> u64 {
         let now = self.start.elapsed().as_millis() as u64;
-        let last = self.last_millis.load(Ordering::Acquire);
-        Duration::from_millis(now.saturating_sub(last))
+        let last = self.last_millis.load(Ordering::Relaxed);
+        now.saturating_sub(last)
+    }
+
+    fn remaining_idle(&self, idle: Duration) -> Duration {
+        idle.saturating_sub(Duration::from_millis(self.elapsed_millis()))
     }
 }
 
 /// 单向搬运：`read -> 原位异或 -> write`，全程保留密钥流游标（TCP 分包必需）。
-///
-/// 结束（EOF 或错误）时 shutdown 自己的写端，让对端尽快感知半关闭。
-/// `prefill` 是握手阶段已经收到、但尚未转发的字节（HTTP 头之后的粘包载荷）。
-/// 它属于本方向的密钥流起点，必须在 pump 内部按游标解密，绝不能在外面另起游标。
 async fn pump_one<R, W>(
-    reader: &mut R,
-    writer: &mut W,
+    mut reader: R,
+    mut writer: W,
     cipher: &CuteBiCipher,
     idle: Duration,
     idle_grace: Duration,
     buf: &mut [u8],
-    prefill: &[u8],
+    mut prefill: Vec<u8>,
     peer_done: &mut tokio::sync::watch::Receiver<bool>,
-    tx_done: tokio::sync::watch::Sender<bool>,
+    tx_done: &tokio::sync::watch::Sender<bool>,
     activity: &ActivityTracker,
 ) -> io::Result<()>
 where
@@ -112,136 +150,148 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut pass_sub = 0usize;
-    let mut result = Ok(());
-
-    if !prefill.is_empty() {
-        activity.touch();
-        let mut chunk = prefill.to_vec();
-        if !cipher.is_empty() {
-            pass_sub = cipher.crypt_in_place(&mut chunk, pass_sub);
-        }
-        let r = match timeout(idle, writer.write_all(&chunk)).await {
-            Ok(r) => {
-                activity.touch();
-                r
+    let result: io::Result<()> = async {
+        if !prefill.is_empty() {
+            activity.touch();
+            if !cipher.is_empty() {
+                pass_sub = cipher.crypt_in_place(&mut prefill, pass_sub);
             }
-            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "prefill write timeout")),
-        };
-        if let Err(e) = r {
-            let _ = tx_done.send(true);
-            let _ = timeout(Duration::from_secs(1), writer.shutdown()).await;
-            return Err(e);
-        }
-    }
-
-    loop {
-        let is_peer_done = *peer_done.borrow_and_update();
-        let n = if is_peer_done {
-            // 对向已经结束：只允许再静默等待 idle_grace（如 15~60 秒）
-            match timeout(idle_grace, reader.read(buf)).await {
-                Ok(Ok(0)) => break, // 正常 EOF
-                Ok(Ok(n)) => {
-                    activity.touch();
-                    n
-                }
-                Ok(Err(e)) => {
-                    result = Err(e);
-                    break;
-                }
+            match tokio::time::timeout(idle, writer.write_all(&prefill)).await {
+                Ok(r) => r?,
                 Err(_) => {
-                    // 对向已关且本向超过静默期无新数据：视作正常收尾，不报错
-                    break;
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "prefill write timeout"))
                 }
             }
-        } else {
-            // 对向还在传输：
-            // 注意：单向可能长时间等待（如客户端发送完 Prompt 等待大模型生成思考）。
-            // 只要整条连接的双向活动在 idle 范围内，就不能单侧切断连接。
-            let poll_interval = idle.min(Duration::from_secs(5)).max(Duration::from_millis(50));
-            let mut read_bytes = None;
-            loop {
-                tokio::select! {
-                    read_res = timeout(poll_interval, reader.read(buf)) => {
-                        match read_res {
-                            Ok(Ok(0)) => {
-                                read_bytes = Some(Ok(0));
-                                break;
-                            }
-                            Ok(Ok(n)) => {
-                                activity.touch();
-                                read_bytes = Some(Ok(n));
-                                break;
-                            }
-                            Ok(Err(e)) => {
-                                read_bytes = Some(Err(e));
-                                break;
-                            }
-                            Err(_) => {
-                                if activity.elapsed() >= idle {
-                                    // 只放一处：下面的 `Some(Err(e))` 分支会统一
-                                    // 赋给 `result`，这里再建一份是重复构造。
-                                    read_bytes = Some(Err(io::Error::new(
-                                        io::ErrorKind::TimedOut,
-                                        "read idle timeout",
-                                    )));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    changed = peer_done.changed() => {
-                        if changed.is_err() {
-                            // 对向 sender 已经 drop
-                            break;
-                        }
-                        // 对向状态变化，跳出等待重新走顶层 is_peer_done
-                        break;
-                    }
-                }
-            }
-
-            match read_bytes {
-                Some(Ok(0)) => break, // 正常 EOF
-                Some(Ok(n)) => n,
-                Some(Err(e)) => {
-                    result = Err(e);
-                    break;
-                }
-                None => continue,
-            }
-        };
-
-        if !cipher.is_empty() {
-            pass_sub = cipher.crypt_in_place(&mut buf[..n], pass_sub);
+            activity.touch();
         }
 
-        match timeout(idle, writer.write_all(&buf[..n])).await {
-            Ok(Ok(())) => {
-                activity.touch();
+        let mut peer_chan_closed = false;
+        loop {
+            let peer_finished = *peer_done.borrow_and_update();
+            let limit = if peer_finished { idle_grace } else { idle };
+            let remaining = activity.remaining_idle(limit);
+            if remaining.is_zero() {
+                if peer_finished {
+                    // 对向已结束后的静默收尾属于正常关闭
+                    return Ok(());
+                }
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "stream idle timeout"));
             }
-            Ok(Err(e)) => {
-                result = Err(e);
-                break;
+
+            // Sleep 在 select! 中只有 Pending 时才注册进 tokio 时间轮；有数据可读时
+            // 立即完成并 drop，完全不触碰时间轮 —— 消除原实现每 5 秒强制醒来的开销。
+            let sleep = tokio::time::sleep(remaining);
+            tokio::pin!(sleep);
+
+            let n = tokio::select! {
+                changed = peer_done.changed(), if !peer_chan_closed => {
+                    if changed.is_err() {
+                        // sender 被 drop（对向任务异常结束）：关闭分支，按对向已结束继续排空剩余数据
+                        peer_chan_closed = true;
+                    }
+                    continue;
+                }
+                _ = &mut sleep => {
+                    let peer_fin = *peer_done.borrow_and_update();
+                    let cur_limit = if peer_fin { idle_grace } else { idle };
+                    if activity.remaining_idle(cur_limit).is_zero() {
+                        if peer_fin {
+                            return Ok(());
+                        }
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "read idle timeout"));
+                    }
+                    continue;
+                }
+                r = reader.read(buf) => r?,
+            };
+
+            if n == 0 {
+                break; // EOF：本方向正常结束
             }
-            Err(_) => {
-                result = Err(io::Error::new(io::ErrorKind::TimedOut, "write timeout"));
-                break;
+            activity.touch();
+            if !cipher.is_empty() {
+                pass_sub = cipher.crypt_in_place(&mut buf[..n], pass_sub);
             }
+            match tokio::time::timeout(idle, writer.write_all(&buf[..n])).await {
+                Ok(r) => r?,
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "write timeout")),
+            }
+            activity.touch();
         }
+        Ok(())
     }
+    .await;
 
-    // 宣告本方向已结束
+    // 宣告本方向已结束，并做半关闭通知对向写端
     let _ = tx_done.send(true);
-
-    // 半关闭：正常 EOF 与出错都要通知对向写端
-    let _ = timeout(Duration::from_secs(1), writer.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer.shutdown()).await;
     result
 }
 
-/// 双向泵：A <-> B，两个方向各自维护密钥流游标。
-///
-/// 语义与原版 Go 的 `tcpForward` 对齐：不主动把握手残余塞给目标，
-/// 全部数据走同一条连续密钥流。
+async fn pump_halves<AR, AW, BR, BW>(
+    a_read: AR,
+    mut a_write: AW,
+    b_read: BR,
+    mut b_write: BW,
+    cipher: CuteBiCipher,
+    idle: Duration,
+    pool: &BufferPool,
+    prefill_to_b: Vec<u8>,
+    prefill_to_a: Vec<u8>,
+) -> io::Result<()>
+where
+    AR: AsyncRead + Unpin,
+    AW: AsyncWrite + Unpin,
+    BR: AsyncRead + Unpin,
+    BW: AsyncWrite + Unpin,
+{
+    let mut buf_ab = pool.get();
+    let mut buf_ba = pool.get();
+
+    let (tx_ab, mut rx_ab) = tokio::sync::watch::channel(false);
+    let (tx_ba, mut rx_ba) = tokio::sync::watch::channel(false);
+    let idle_grace = idle.min(Duration::from_secs(60));
+    let activity = ActivityTracker::new();
+
+    let ab = pump_one(
+        a_read,
+        &mut b_write,
+        &cipher,
+        idle,
+        idle_grace,
+        &mut buf_ab,
+        prefill_to_b,
+        &mut rx_ba,
+        &tx_ab,
+        &activity,
+    );
+    let ba = pump_one(
+        b_read,
+        &mut a_write,
+        &cipher,
+        idle,
+        idle_grace,
+        &mut buf_ba,
+        prefill_to_a,
+        &mut rx_ab,
+        &tx_ba,
+        &activity,
+    );
+
+    // join! 而非 try_join!：一侧结束绝不能掐断另一侧
+    let (r_ab, r_ba) = tokio::join!(ab, ba);
+
+    pool.put(buf_ab);
+    pool.put(buf_ba);
+
+    match (r_ab, r_ba) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(e1), Err(_)) => Err(e1),
+    }
+}
+
+/// 泛型双向泵（mux 流等无法 `into_split` 的类型走这里，无锁本地拆分）。
 pub async fn pump_bidirectional<A, B>(
     side_a: A,
     side_b: B,
@@ -257,13 +307,7 @@ where
         .await
 }
 
-/// 带握手粘包注入的双向泵。
-///
-/// * `prefill_to_b`：客户端 HTTP 头之后粘来的载荷，需要转发给目标端 B；
-/// * `prefill_to_a`：服务端响应头之后粘来的载荷，需要转发给本地应用 A。
-///
-/// 旧实现把这两段残余直接丢掉 —— 表现为「目标先推的数据随机丢失」。
-/// 注意每个方向的游标都从 0 起算，因此 prefill 必须在 pump 内部解密。
+/// 带握手粘包注入的泛型双向泵。
 pub async fn pump_bidirectional_with_prefill<A, B>(
     side_a: A,
     side_b: B,
@@ -277,53 +321,38 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
-    let (mut a_read, mut a_write) = tokio::io::split(side_a);
-    let (mut b_read, mut b_write) = tokio::io::split(side_b);
+    let (a_read, a_write) = borrow_split(side_a);
+    let (b_read, b_write) = borrow_split(side_b);
+    pump_halves(a_read, a_write, b_read, b_write, cipher, idle, pool, prefill_to_b, prefill_to_a)
+        .await
+}
 
-    let mut buf_ab = pool.get();
-    let mut buf_ba = pool.get();
+/// `TcpStream` ↔ `TcpStream` 专用双向泵：两端都走 `into_split()`，全程零锁。
+pub async fn pump_tcp_bidirectional(
+    side_a: tokio::net::TcpStream,
+    side_b: tokio::net::TcpStream,
+    cipher: CuteBiCipher,
+    idle: Duration,
+    pool: &BufferPool,
+) -> io::Result<()> {
+    pump_tcp_bidirectional_with_prefill(side_a, side_b, cipher, idle, pool, Vec::new(), Vec::new())
+        .await
+}
 
-    let (tx_ab, mut rx_ab) = tokio::sync::watch::channel(false);
-    let (tx_ba, mut rx_ba) = tokio::sync::watch::channel(false);
-    let idle_grace = idle.min(Duration::from_secs(60));
-    let activity = ActivityTracker::new();
-
-    let ab = pump_one(
-        &mut a_read,
-        &mut b_write,
-        &cipher,
-        idle,
-        idle_grace,
-        &mut buf_ab,
-        &prefill_to_b,
-        &mut rx_ba,
-        tx_ab,
-        &activity,
-    );
-    let ba = pump_one(
-        &mut b_read,
-        &mut a_write,
-        &cipher,
-        idle,
-        idle_grace,
-        &mut buf_ba,
-        &prefill_to_a,
-        &mut rx_ab,
-        tx_ba,
-        &activity,
-    );
-
-    // join! 而非 try_join!：一侧结束绝不能掐断另一侧
-    let (r_ab, r_ba) = tokio::join!(ab, ba);
-
-    pool.put(buf_ab);
-    pool.put(buf_ba);
-
-    match (r_ab, r_ba) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
-        (Err(e1), Err(_)) => Err(e1),
-    }
+/// `TcpStream` ↔ `TcpStream` 带握手粘包的双向泵。
+pub async fn pump_tcp_bidirectional_with_prefill(
+    side_a: tokio::net::TcpStream,
+    side_b: tokio::net::TcpStream,
+    cipher: CuteBiCipher,
+    idle: Duration,
+    pool: &BufferPool,
+    prefill_to_b: Vec<u8>,
+    prefill_to_a: Vec<u8>,
+) -> io::Result<()> {
+    let (a_read, a_write) = side_a.into_split();
+    let (b_read, b_write) = side_b.into_split();
+    pump_halves(a_read, a_write, b_read, b_write, cipher, idle, pool, prefill_to_b, prefill_to_a)
+        .await
 }
 
 /// 便捷版：自带一个临时缓冲池

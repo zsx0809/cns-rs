@@ -308,7 +308,6 @@ async fn httpudp_tunnel_forwards_datagrams() {
     use bytes::{Bytes, BytesMut};
     use cns_core::protocol::{HttpUdpCodec, UdpPacket};
     use tokio::net::UdpSocket;
-    use tokio_util::codec::{Decoder, Encoder};
 
     // 目标 UDP 回显端
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();

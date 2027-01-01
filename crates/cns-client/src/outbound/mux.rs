@@ -24,13 +24,16 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_util::codec::{Decoder, Encoder};
 use tracing::{debug, info, warn};
 
-/// 待发送的一帧。明文 wire 字节，加密由驱动统一完成。
+/// 待发送的一个数据报（已拥有字节）。聚合编码与加密统一由 driver 完成。
 struct OutFrame {
-    wire: Vec<u8>,
+    peer: SocketAddr,
+    payload: Bytes,
 }
+
+/// 单次写 TCP 的微聚合上限（字节）。攒满或队列排空即一次写出。
+const MAX_BATCH_BYTES: usize = 32 * 1024;
 
 /// 一条可复用的隧道。克隆廉价（内部全 Arc）。
 #[derive(Clone, Debug)]
@@ -53,28 +56,31 @@ impl MuxTunnel {
         self.alive.load(Ordering::Acquire) && self.req_tx.send(frame).is_ok()
     }
 
-    /// 发一个 httpUDP 数据报帧（不等响应；响应由驱动投递到入向通道）
+    /// 发一个 httpUDP 数据报（不等响应；响应由驱动投递到入向通道）。
+    ///
+    /// 编码与加密延迟到 driver 微聚合时统一执行：多个数据报合并成一次 TCP write，
+    /// 避免 QUIC/游戏小包每个包一次 syscall + TCP 小包开销。
     pub fn udp_send(&self, peer: SocketAddr, payload: &[u8]) -> io::Result<()> {
+        self.udp_send_owned(peer, Bytes::copy_from_slice(payload))
+    }
+
+    /// 与 [`udp_send`](Self::udp_send) 相同，但接收已拥有的 `Vec<u8>`，零拷贝转 `Bytes`。
+    pub fn udp_send_vec(&self, peer: SocketAddr, payload: Vec<u8>) -> io::Result<()> {
+        self.udp_send_owned(peer, Bytes::from(payload))
+    }
+
+    fn udp_send_owned(&self, peer: SocketAddr, payload: Bytes) -> io::Result<()> {
         if payload.is_empty() || payload.len() > cns_core::protocol::MAX_PAYLOAD_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("httpUDP payload length {} out of range", payload.len()),
             ));
         }
-        let mut codec = HttpUdpCodec::new();
-        let mut buf = BytesMut::new();
-        codec
-            .encode(
-                UdpPacket {
-                    // 双栈 socket 会把 v4 对端报成 ::ffff:a.b.c.d，写帧前必须还原地址族
-                    peer: canonicalize_addr(peer),
-                    payload: Bytes::copy_from_slice(payload),
-                },
-                &mut buf,
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("frame: {e}")))?;
-
-        if !self.submit(OutFrame { wire: buf.to_vec() }) {
+        if !self.submit(OutFrame {
+            // 双栈 socket 会把 v4 对端报成 ::ffff:a.b.c.d，写帧前必须还原地址族
+            peer: canonicalize_addr(peer),
+            payload,
+        }) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "udp tunnel gone"));
         }
         Ok(())
@@ -121,23 +127,17 @@ impl MuxTunnel {
             header.len()
         );
         // TFO_CONNECT 下建连推迟到首写，首写必须有超时。
-        timeout(config.timeout(), stream.write_all(&header))
-            .await
-            .map_err(|_| {
-                warn!("tunnel handshake write TIMEOUT after {:?}", dial_started.elapsed());
-                io::Error::new(io::ErrorKind::TimedOut, "handshake write timed out")
-            })??;
+        timeout(config.timeout(), stream.write_all(&header)).await.map_err(|_| {
+            warn!("tunnel handshake write TIMEOUT after {:?}", dial_started.elapsed());
+            io::Error::new(io::ErrorKind::TimedOut, "handshake write timed out")
+        })??;
 
         let (head, sticky) =
             read_response_head(&mut stream, config.timeout(), config.max_handshake_response())
                 .await?;
         if !response_is_ok(&head) {
             let text = String::from_utf8_lossy(&head).to_string();
-            warn!(
-                "tunnel handshake REJECTED by {}: {}",
-                config.cns_server,
-                text.trim()
-            );
+            warn!("tunnel handshake REJECTED by {}: {}", config.cns_server, text.trim());
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("CNS handshake rejected by {}: {}", config.cns_server, text.trim()),
@@ -195,6 +195,7 @@ fn spawn_driver(
         }
 
         let mut broken: Option<std::io::Error> = None;
+        let mut out_batch = Vec::with_capacity(MAX_BATCH_BYTES);
 
         loop {
             // 1. 先把缓冲里已完整的入向帧切干净
@@ -219,7 +220,6 @@ fn spawn_driver(
                         },
                         Ok(None) => break,
                         Err(e) => {
-                            // 坏帧不能原地不动，否则缓冲区永远卡在同一前缀 → 活锁
                             debug!("[{label}] httpUDP frame corrupt ({e}), ending tunnel");
                             broken = Some(e);
                             break;
@@ -236,18 +236,39 @@ fn spawn_driver(
                 // 不要 `biased;`：请求队列持续非空时，固定顺序会让读分支永远排不上，
                 // 入向数据报被无限期推迟。
                 maybe = req_rx.recv() => {
-                    let Some(frame) = maybe else {
+                    let Some(first) = maybe else {
                         debug!("[{label}] all senders dropped, ending tunnel");
                         break;
                     };
-                    let OutFrame { mut wire } = frame;
-                    if !cipher.is_empty() {
-                        out_sub = cipher.crypt_in_place(&mut wire, out_sub);
+                    // 微聚合：先放入首帧，再非阻塞排空已就绪队列（最多 32KB），一次 write。
+                    out_batch.clear();
+                    let mut cur = Some(first);
+                    loop {
+                        let frame = match cur.take() {
+                            Some(f) => f,
+                            None => match req_rx.try_recv() {
+                                Ok(f) => f,
+                                Err(_) => break,
+                            },
+                        };
+                        if HttpUdpCodec::append_frame(frame.peer, &frame.payload, &mut out_batch).is_err()
+                        {
+                            debug!("[{label}] dropping oversized frame in batch");
+                        }
+                        if out_batch.len() >= MAX_BATCH_BYTES {
+                            break;
+                        }
                     }
-                    if let Err(e) = write_all_checked(&mut writer, &wire, idle).await {
-                        debug!("[{label}] write failed: {e}");
-                        broken = Some(e);
-                        break;
+
+                    if !cipher.is_empty() && !out_batch.is_empty() {
+                        out_sub = cipher.crypt_in_place(&mut out_batch, out_sub);
+                    }
+                    if !out_batch.is_empty() {
+                        if let Err(e) = write_all_checked(&mut writer, &out_batch, idle).await {
+                            debug!("[{label}] write failed: {e}");
+                            broken = Some(e);
+                            break;
+                        }
                     }
                 }
 
@@ -255,11 +276,12 @@ fn spawn_driver(
                     match res {
                         Ok(Ok(0)) => { debug!("[{label}] server closed"); break; }
                         Ok(Ok(n)) => {
-                            let mut chunk = tmp[..n].to_vec();
+                            // 直接在临时读缓冲上原位解密，省掉一次 to_vec + extend 两次拷贝
+                            let slice = &mut tmp[..n];
                             if !cipher.is_empty() {
-                                in_sub = cipher.crypt_in_place(&mut chunk, in_sub);
+                                in_sub = cipher.crypt_in_place(slice, in_sub);
                             }
-                            buf.extend_from_slice(&chunk);
+                            buf.extend_from_slice(slice);
                         }
                         Ok(Err(e)) => { debug!("[{label}] read error: {e}"); broken = Some(e); break; }
                         Err(_) => { debug!("[{label}] idle > {idle:?}, recycling"); break; }
@@ -276,17 +298,14 @@ fn spawn_driver(
     });
 }
 
-async fn write_all_checked<W: AsyncWriteExt + Unpin>(
+async fn write_all_checked<W: tokio::io::AsyncWrite + Unpin>(
     w: &mut W,
     bytes: &[u8],
     idle: Duration,
 ) -> io::Result<()> {
-    timeout(idle, async {
-        w.write_all(bytes).await?;
-        w.flush().await
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
+    timeout(idle, w.write_all(bytes))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))?
 }
 
 #[cfg(test)]
@@ -461,12 +480,9 @@ mod tests {
 
     #[tokio::test]
     async fn udp_send_rejects_bad_payload() {
-        let (tx, _rx) = mpsc::unbounded_channel::<OutFrame>();
-        let t = MuxTunnel {
-            req_tx: tx,
-            alive: Arc::new(AtomicBool::new(true)),
-            label: "t".into(),
-        };
+        let (tx, mut req_rx) = mpsc::unbounded_channel::<OutFrame>();
+        let _ = &mut req_rx;
+        let t = MuxTunnel { req_tx: tx, alive: Arc::new(AtomicBool::new(true)), label: "t".into() };
         // 空载荷与超长载荷都必须拒绝
         assert!(t.udp_send("1.2.3.4:53".parse().unwrap(), b"").is_err());
         let big = vec![0u8; cns_core::protocol::MAX_PAYLOAD_LEN + 1];

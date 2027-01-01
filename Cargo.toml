@@ -43,7 +43,7 @@ tokio = { version = "1", default-features = false, features = [
     "io-util",
     "signal",
 ] }
-tokio-util = { version = "0.7", features = ["codec", "compat"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 bytes = "1"
 # 成熟的流多路复用实现（HashiCorp yamux 规范）。
 # 自研 mux 的流控是有界 channel + 溢出 Rst，属于错误恢复而非背压；
@@ -56,15 +56,9 @@ socket2 = { version = "0.6", features = ["all"] }
 # base64 0.23 默认开 simd-unsafe：本仓库只用它编解码几十字节的 host 串，
 # 拿不到 SIMD 的收益，没必要把 unsafe 路径编进静态二进制。
 base64 = { version = "0.23", default-features = false, features = ["std"] }
+# derive feature 只用于配置结构体的 Deserialize，不引 serde_derive 之外的任何东西。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-clap = { version = "4", default-features = false, features = [
-    "std",
-    "derive",
-    "help",
-    "usage",
-    "error-context",
-] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # 不引 env-filter：它会拖进 matchers → regex-automata → regex-syntax +
 # aho-corasick 一整套正则栈，而两个二进制只用 RUST_LOG 传「纯级别名」
@@ -98,22 +92,12 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-# 不用 panic=abort：单条连接的 panic 只杀掉那个 task，服务端继续服务，
-# 手机端也没有 supervisor 能把它拉起来。多出来的 unwind 表已由 strip 压掉大半。
+# 不用 panic=abort：模块与手工部署的服务端没有自动拉起守护，单连接 panic
+# 不应杀死整个进程。unwind 表在链接后仅几十 KB。
 panic = "unwind"
 
 # ==============================================================================
-#  aya 本地补丁（仅用于取证，不需要时可整段删除）
+#  aya 本地补丁（保留 verifier EINVAL 诊断能力，同时收紧缓冲上限与重试条件）
 # ==============================================================================
-#
-# 原版 aya 的 verifier 日志缓冲从 10KB 起步，且**只在 ENOSPC 时扩容**。
-# 我们的程序被内核以 EINVAL 拒绝时日志已经写满 10KB，断言（在日志最末尾）
-# 永远拿不到 —— 连续几轮排查都只能看到反汇编的前 200 条，看不到判断依据。
-#
-# 补丁改两处（vendor/aya/src/sys/bpf.rs）：
-#   1. MIN_LOG_BUF_SIZE 10KB -> 1MB
-#   2. 重试条件加上 EINVAL
-#
-# 拿到断言后可以删掉这段 patch + vendor/aya 目录。
 [patch.crates-io]
 aya = { path = "vendor/aya" }

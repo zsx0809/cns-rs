@@ -4,12 +4,12 @@
 //! 发起并校验免流 HTTP 握手。
 
 use crate::config::ClientConfig;
+use crate::logutil::info_throttled;
 use cns_core::crypto::CuteBiCipher;
 use cns_core::transport::{
     connect_any_mss, pump_bidirectional_with_prefill, read_response_head, response_is_ok,
     BufferPool,
 };
-use crate::logutil::info_throttled;
 use std::io;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -27,9 +27,9 @@ fn build_handshake(
     config: &ClientConfig,
     cipher: &CuteBiCipher,
 ) -> (Vec<u8>, bool, &'static str) {
-    match config.outbound_mode.to_ascii_lowercase().as_str() {
-        "cx" => (
-            // 电信 5G CTWAP 彩信免流：标准 RFC HTTP CONNECT
+    let mode = config.outbound_mode.as_str();
+    if mode.eq_ignore_ascii_case("cx") {
+        return (
             format!(
                 "CONNECT {target_host} HTTP/1.1\r\n\
                  Host: {target_host}\r\n\
@@ -38,35 +38,28 @@ fn build_handshake(
             .into_bytes(),
             false,
             "CTWAP proxy handshake failed",
-        ),
-        "bd" => {
-            // 联通百度直连免流：实测钉死专属穿透首包
-            // （首行 target@whitelist:443 穿透百度 Squid）
-            let whitelist = config.get_bd_whitelist();
-            (
-                format!(
-                    "CONNECT {target_host}@{whitelist}:443 HTTP/1.1\r\n\
-                     Host: 153.3.236.22:443\r\n\
-                     User-Agent: baiduboxapp\r\n\
-                     With-At: {whitelist}\r\n\
-                     X-T5-Auth: 683556433\r\n\
-                     Proxy-Connection: Keep-Alive\r\n\r\n"
-                )
-                .into_bytes(),
-                false,
-                "Baidu proxy handshake rejected",
-            )
-        }
-        _ => {
-            // 默认 CNS 私有协议自建隧道
-            let encrypted_target = if cipher.is_empty() {
-                target_host.to_string()
-            } else {
-                cipher.encrypt_host(target_host)
-            };
-            (config.render_fake_header(&encrypted_target), true, "CNS handshake failed")
-        }
+        );
     }
+    if mode.eq_ignore_ascii_case("bd") {
+        let whitelist = config.get_bd_whitelist();
+        return (
+            format!(
+                "CONNECT {target_host}@{whitelist}:443 HTTP/1.1\r\n\
+                 Host: 153.3.236.22:443\r\n\
+                 User-Agent: baiduboxapp\r\n\
+                 With-At: {whitelist}\r\n\
+                 X-T5-Auth: 683556433\r\n\
+                 Proxy-Connection: Keep-Alive\r\n\r\n"
+            )
+            .into_bytes(),
+            false,
+            "Baidu proxy handshake rejected",
+        );
+    }
+    // 默认 CNS 私有协议自建隧道
+    let encrypted_target =
+        if cipher.is_empty() { target_host.to_string() } else { cipher.encrypt_host(target_host) };
+    (config.render_fake_header(&encrypted_target), true, "CNS handshake failed")
 }
 
 /// 拨号到服务端并完成伪装头握手，返回 `(已握手的流, 响应头之后的粘包)`。
@@ -117,9 +110,9 @@ impl CnsClientTunnel {
     pub async fn handle_tcp_proxy<S>(
         local_stream: S,
         target_host: String,
-        config: ClientConfig,
-        cipher: CuteBiCipher,
-        pool: BufferPool,
+        config: &ClientConfig,
+        cipher: &CuteBiCipher,
+        pool: &BufferPool,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
@@ -141,40 +134,36 @@ impl CnsClientTunnel {
         // 实际上只是两条不同连接的日志被限流各自保留了一条 —— 白白浪费一轮排查。
         // 现在只打一条，把「开始/结果」写在同一行里。
         let started = Instant::now();
-        let dial_desc = format!(
-            "{} -> {target_host} (tfo={}, mtu={}, mode={})",
-            config.cns_server, config.enable_tfo, config.tun_mtu, config.outbound_mode
-        );
 
         let mut server_stream =
-            connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu)
-                .await
-                .map_err(|e| {
+            connect_any_mss(&config.cns_server, config.enable_tfo, config.tun_mtu).await.map_err(
+                |e| {
                     warn!(
                         "TCP tunnel dial FAILED {} for {target_host} after {:?}: {e}",
                         config.cns_server,
                         started.elapsed()
                     );
                     e
-                })?;
+                },
+            )?;
 
         // 根据出站模式构造首包并确定 pump 的 cipher
         let (handshake_bytes, encrypts, error_prefix) =
             build_handshake(&target_host, &config, &cipher);
-        let effective_cipher = if encrypts { cipher } else { CuteBiCipher::empty() };
+        let effective_cipher = if encrypts { cipher.clone() } else { CuteBiCipher::empty() };
 
         // 必须带超时：`enable_tfo=true`（默认）时 TCP_FASTOPEN_CONNECT 让 connect()
         // 不产生 SYN，真正的建连发生在这一次 write 上。没有超时的话，一旦路由黑洞，
         // 单个会话会卡到内核超时（实测可达 ~127 s），期间一直占着并发 permit。
-        timeout(config.timeout(), server_stream.write_all(&handshake_bytes))
-            .await
-            .map_err(|_| {
+        timeout(config.timeout(), server_stream.write_all(&handshake_bytes)).await.map_err(
+            |_| {
                 warn!(
                     "TCP tunnel handshake write TIMEOUT for {target_host} after {:?}",
                     started.elapsed()
                 );
                 io::Error::new(io::ErrorKind::TimedOut, "handshake write timed out")
-            })??;
+            },
+        )??;
 
         // 严格流式读取响应头
         let (head, sticky) = read_response_head(
@@ -185,10 +174,7 @@ impl CnsClientTunnel {
         .await?;
         if !response_is_ok(&head) {
             let text = String::from_utf8_lossy(&head).to_string();
-            warn!(
-                "TCP tunnel {error_prefix} for {target_host}: {}",
-                text.trim()
-            );
+            warn!("TCP tunnel {error_prefix} for {target_host}: {}", text.trim());
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("{error_prefix}: {}", text.trim()),
@@ -196,23 +182,25 @@ impl CnsClientTunnel {
         }
         info_throttled("tcp-tunnel-ready", 1000, || {
             format!(
-                "TCP tunnel ready in {:?} (sticky={}B): {dial_desc}",
+                "TCP tunnel ready in {:?} (sticky={}B): {} -> {} (tfo={}, mtu={}, mode={})",
                 started.elapsed(),
-                sticky.len()
+                sticky.len(),
+                config.cns_server,
+                target_host,
+                config.enable_tfo,
+                config.tun_mtu,
+                config.outbound_mode
             )
         });
 
-        // 借用共享池：BufferPool 内部是 Arc，按引用传给 pump 即可
         let pump_started = Instant::now();
         let result = pump_bidirectional_with_prefill(
             local_stream,
             server_stream,
             effective_cipher,
             config.timeout(),
-            &pool,
-            // 客户端方向没有预读（嗅探退役后不再预读首包）
+            pool,
             Vec::new(),
-            // 服务端响应之后的粘包（密文，由 pump 按本方向游标解密）
             sticky.to_vec(),
         )
         .await;
@@ -222,7 +210,10 @@ impl CnsClientTunnel {
         match &result {
             Ok(()) => {
                 info_throttled("tcp-pump-ok", 2000, || {
-                    format!("TCP tunnel {target_host} closed cleanly after {:?}", pump_started.elapsed())
+                    format!(
+                        "TCP tunnel {target_host} closed cleanly after {:?}",
+                        pump_started.elapsed()
+                    )
                 });
             }
             Err(e) => {
@@ -285,7 +276,7 @@ mod tests {
     fn config_for(server: SocketAddr) -> ClientConfig {
         ClientConfig {
             socks5_listen: String::new(),
-                tproxy_listen: None,
+            tproxy_listen: None,
             gid: None,
             cns_server: server.to_string(),
             cns_password: String::from_utf8(KEY.to_vec()).unwrap(),
@@ -431,7 +422,7 @@ mod tests {
         let cipher2 = (*cipher).clone();
         let handle = tokio::spawn(async move {
             let target_str = target.to_string();
-            CnsClientTunnel::handle_tcp_proxy(local, target_str, cfg, cipher2, pool).await
+            CnsClientTunnel::handle_tcp_proxy(local, target_str, &cfg, &cipher2, &pool).await
         });
 
         let payload = b"GET /echo HTTP/1.1\r\nHost: mock\r\n\r\n";
@@ -497,14 +488,8 @@ mod tests {
         let pool = BufferPool::new();
         let c = Arc::clone(&cipher);
         tokio::spawn(async move {
-            let _ = CnsClientTunnel::handle_tcp_proxy(
-                local,
-                target.to_string(),
-                cfg,
-                (*c).clone(),
-                pool,
-            )
-            .await;
+            let _ =
+                CnsClientTunnel::handle_tcp_proxy(local, target.to_string(), &cfg, &c, &pool).await;
         });
 
         let mut got = vec![0u8; banner.len()];
@@ -535,9 +520,9 @@ mod tests {
         let err = CnsClientTunnel::handle_tcp_proxy(
             local,
             "example.com:443".to_string(),
-            cfg,
-            cipher,
-            pool,
+            &cfg,
+            &cipher,
+            &pool,
         )
         .await
         .expect_err("must fail");
@@ -588,9 +573,9 @@ mod tests {
         let h = tokio::spawn(CnsClientTunnel::handle_tcp_proxy(
             local,
             "203.0.113.7:443".to_string(),
-            cfg,
-            cipher_owned,
-            pool,
+            &cfg,
+            &cipher_owned,
+            &pool,
         ));
         // 立刻断开本地侧让会话结束
         drop(app);
@@ -618,22 +603,23 @@ mod tests {
             {
                 s.store(1, Ordering::Relaxed);
             }
-            let _ = sock
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await;
+            let _ = sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
         });
 
         let (app, local) = tokio::io::duplex(1024);
         let mut cfg = config_for(proxy_addr);
         cfg.outbound_mode = "cx".to_string();
         let pool = BufferPool::new();
-        let h = tokio::spawn(CnsClientTunnel::handle_tcp_proxy(
-            local,
-            "198.51.100.1:443".to_string(),
-            cfg,
-            CuteBiCipher::empty(),
-            pool,
-        ));
+        let h = tokio::spawn(async move {
+            CnsClientTunnel::handle_tcp_proxy(
+                local,
+                "198.51.100.1:443".to_string(),
+                &cfg,
+                &CuteBiCipher::empty(),
+                &pool,
+            )
+            .await
+        });
         drop(app);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h).await;
         assert_eq!(seen.load(Ordering::Relaxed), 1, "CX CONNECT handshake failed");
@@ -662,9 +648,7 @@ mod tests {
             {
                 s.store(1, Ordering::Relaxed);
             }
-            let _ = sock
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await;
+            let _ = sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
         });
 
         let (app, local) = tokio::io::duplex(1024);
@@ -672,13 +656,16 @@ mod tests {
         cfg.outbound_mode = "bd".to_string();
         cfg.bd_whitelist = Some("mclient.alipay.com".to_string());
         let pool = BufferPool::new();
-        let h = tokio::spawn(CnsClientTunnel::handle_tcp_proxy(
-            local,
-            "198.51.100.2:443".to_string(),
-            cfg,
-            CuteBiCipher::empty(),
-            pool,
-        ));
+        let h = tokio::spawn(async move {
+            CnsClientTunnel::handle_tcp_proxy(
+                local,
+                "198.51.100.2:443".to_string(),
+                &cfg,
+                &CuteBiCipher::empty(),
+                &pool,
+            )
+            .await
+        });
         drop(app);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h).await;
         assert_eq!(seen.load(Ordering::Relaxed), 1, "BD CONNECT handshake failed");

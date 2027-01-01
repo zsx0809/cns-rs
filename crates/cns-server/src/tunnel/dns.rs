@@ -371,8 +371,9 @@ async fn query_upstream_dns_staggered(
                 .map(|up| (*up, fallback_stagger)),
         );
 
+    let q: Arc<Vec<u8>> = Arc::new(query.to_vec());
     for (up, stagger) in plan {
-        let q: Arc<Vec<u8>> = Arc::new(query.to_vec());
+        let q = Arc::clone(&q);
         let tx = tx.clone();
         let sockets = sockets.clone();
         handles.push(tokio::spawn(async move {

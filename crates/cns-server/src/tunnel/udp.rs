@@ -9,7 +9,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_util::codec::{Decoder, Encoder};
 use tracing::{debug, warn};
 
 /// UDP -> TCP 队列深度

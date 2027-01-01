@@ -111,6 +111,10 @@ pub struct HandshakeParser {
     default_port: u16,
     /// 伪装域名列表（如 mclient.alipay.com）：这些 Host 只用于迷惑 DPI，绝不作为真实目标
     decoy_hosts: Vec<String>,
+    /// 预计算的 ".domain" 后缀，避免 is_decoy_host 每次 format! 分配
+    decoy_suffixes: Vec<String>,
+    /// 预计算的 "\n{proxy_key}: " 字节模式，避免每次握手 format! 分配
+    proxy_key_pattern: Box<[u8]>,
     /// 响应头 Server 标识，保持与原版特征串兼容
     server_tag: String,
 }
@@ -122,13 +126,18 @@ impl HandshakeParser {
         cipher: CuteBiCipher,
         enable_dns_tcp_over_udp: bool,
     ) -> Self {
+        let proxy_key_pattern = format!("\n{proxy_key}: ").into_bytes().into_boxed_slice();
+        let decoy_hosts = vec!["alipay.com".to_string(), "10010.com".to_string()];
+        let decoy_suffixes = decoy_hosts.iter().map(|d| format!(".{d}")).collect();
         Self {
             proxy_key: proxy_key.to_string(),
             udp_flag: udp_flag.to_string(),
             cipher,
             enable_dns_tcp_over_udp,
             default_port: 80,
-            decoy_hosts: vec!["alipay.com".to_string(), "10010.com".to_string()],
+            decoy_hosts,
+            decoy_suffixes,
+            proxy_key_pattern,
             server_tag: "CuteBi Network Tunnel, (%>w<%)".to_string(),
         }
     }
@@ -147,6 +156,7 @@ impl HandshakeParser {
 
         let host = header_host.trim().to_string();
         if !host.is_empty() && !parser.decoy_hosts.iter().any(|d| host.ends_with(d.as_str())) {
+            parser.decoy_suffixes.push(format!(".{host}"));
             parser.decoy_hosts.push(host);
         }
         parser
@@ -198,14 +208,14 @@ impl HandshakeParser {
     fn is_decoy_host(&self, host: &str) -> bool {
         // 带端口的伪装域（如 mclient.alipay.com:80）同样要排除
         let bare = host.split(':').next().unwrap_or(host);
-        self.decoy_hosts.iter().any(|d| bare == d || bare.ends_with(&format!(".{d}")))
+        self.decoy_hosts.iter().any(|d| bare == d)
+            || self.decoy_suffixes.iter().any(|s| bare.ends_with(s.as_str()))
     }
 
     /// 从 HTTP 请求头中提取并规范化目标主机地址 (对齐原版 Go 的 getProxyHost 语义)
     pub fn extract_target(&self, header: &[u8]) -> Option<String> {
         // 1. 优先从专用免流头 (如 Proxy-Key: Meng) 提取
-        let pattern = format!("\n{}: ", self.proxy_key);
-        if let Some(raw_val) = self.read_header_value(header, pattern.as_bytes()) {
+        if let Some(raw_val) = self.read_header_value(header, &self.proxy_key_pattern) {
             if !raw_val.is_empty() {
                 // 配置了混淆口令时先解出 Host
                 if !self.cipher.is_empty() {
@@ -215,7 +225,7 @@ impl HandshakeParser {
                             return Some(host);
                         }
                     }
-                } else if let Ok(plain_host) = String::from_utf8(raw_val.to_vec()) {
+                } else if let Ok(plain_host) = std::str::from_utf8(raw_val) {
                     let host =
                         normalize_target_host_with_port(plain_host.trim(), self.default_port);
                     if !host.is_empty() {
@@ -230,7 +240,7 @@ impl HandshakeParser {
             if let Some(space_pos) =
                 rest.iter().position(|&b| b == b' ' || b == b'\r' || b == b'\n')
             {
-                if let Ok(connect_target) = String::from_utf8(rest[..space_pos].to_vec()) {
+                if let Ok(connect_target) = std::str::from_utf8(&rest[..space_pos]) {
                     let host = normalize_target_host_with_port(connect_target.trim(), 443);
                     if !host.is_empty() && !self.is_decoy_host(&host) {
                         return Some(host);
@@ -241,7 +251,7 @@ impl HandshakeParser {
 
         // 3. 回退：从 Host 头提取（跳过伪装域名）
         if let Some(raw_val) = self.read_header_value(header, b"\nHost: ") {
-            if let Ok(host_val) = String::from_utf8(raw_val.to_vec()) {
+            if let Ok(host_val) = std::str::from_utf8(raw_val) {
                 let trimmed = host_val.trim();
                 if !trimmed.is_empty() && !self.is_decoy_host(trimmed) {
                     return Some(normalize_target_host_with_port(trimmed, self.default_port));

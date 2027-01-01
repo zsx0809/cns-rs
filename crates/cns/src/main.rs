@@ -8,30 +8,26 @@
 //! | `cns-server`（或含 `server`） | 服务端：隧道中继 |
 //! | 其它（如 `cns`） | 看第一个参数：`run`/`client` = 客户端，`serve`/`server` = 服务端 |
 //!
-//! # 为什么按调用名而不是子命令
+//! # 单角色构建（减小部署包体积）
 //!
-//! 部署时本来就要改名：模块里叫 `Core/cns-client`，VPS 上叫
-//! `/usr/local/bin/cns-server`。而这两个名字已经被写死在现成的东西里 ——
-//! 模块脚本的 `pkill -9 -x cns-client`、systemd unit 的 `ExecStart=`、
-//! OpenRC 的 `command=`、`ps` 里认进程名的地方。按调用名分派意味着
-//! 这些全都一行不用改。
-//!
-//! 角色分派只是换一个入口函数：两个角色各自的代码路径独立，
-//! 客户端不会因为链进了服务端代码而多监听一个端口，反之亦然。
+//! 默认 `default = ["client", "server"]` 保持双角色兼容（`bench.sh` 与本地测试用）。
+//! 部署产物可按角色裁剪编译，让 fat LTO 彻底去掉另一端代码：
+//! * 服务端专用（VPS `cns-server` / `dist/cns-x86_64`）：
+//!   `cargo build --release -p cns --no-default-features --features server`（不编 aya/eBPF/客户端）
+//! * 客户端专用（手机模块 `Core/cns-client`）：
+//!   `cargo build --release -p cns --no-default-features --features client`（不编服务端/Resolver）
 
 use std::ffi::OsString;
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Client,
     Server,
 }
 
-/// 从调用名推断角色。
-///
-/// 认的是「名字里有没有 client / server」而不是精确匹配 ——
-/// 带版本后缀（`cns-server-1.1.1`）或带前缀的部署名同样要能分派对。
-/// `clnc` 是旧版客户端的名字，一并兼容。
+/// 从调用名推断角色。`role_from_name` 只返回**本二进制编译时包含**的角色；
+/// 若用户强行用不含的角色调用名启动单角色产物，返回明确错误而不是静默失败。
 fn role_from_name(stem: &str) -> Option<Role> {
     let s = stem.to_ascii_lowercase();
     if s.contains("server") {
@@ -58,15 +54,18 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
-/// 顶层 `--version` / `--help`：还没决定角色时也能应答。
-///
-/// 必须有：`scripts/build.sh` 的自检就是直接跑裸产物 `cns --version`
-/// （它还没被改成角色名），`install.sh` 的 `detect_installed` 也可能
-/// 碰到一个恰好叫 `cns` 的部署。
 fn top_level_flag(arg: Option<&str>) -> Option<i32> {
     match arg {
         Some("--version") | Some("-V") => {
-            println!("cns-rs {} (cns-client / cns-server 同体)", env!("CARGO_PKG_VERSION"));
+            #[cfg(all(feature = "client", feature = "server"))]
+            let mode = "cns-client / cns-server 同体";
+            #[cfg(all(feature = "client", not(feature = "server")))]
+            let mode = "client-only";
+            #[cfg(all(feature = "server", not(feature = "client")))]
+            let mode = "server-only";
+            #[cfg(not(any(feature = "client", feature = "server")))]
+            let mode = "no-role";
+            println!("cns-rs {} ({mode})", env!("CARGO_PKG_VERSION"));
             Some(0)
         }
         Some("--help") | Some("-h") => {
@@ -85,7 +84,6 @@ fn main() -> anyhow::Result<()> {
     let stem =
         Path::new(&argv[0]).file_stem().and_then(|s| s.to_str()).unwrap_or("cns").to_string();
 
-    // 裸 `cns --version` / `cns --help`：没有角色可分派，先就地应答。
     if role_from_name(&stem).is_none() {
         if let Some(code) = top_level_flag(argv.get(1).and_then(|s| s.to_str())) {
             std::process::exit(code);
@@ -94,33 +92,44 @@ fn main() -> anyhow::Result<()> {
 
     let role = match role_from_name(&stem) {
         Some(r) => r,
-        None => {
-            // 没按角色改名（比如直接跑刚编出来的 `cns`）：吃第一个位置参数当角色。
-            match argv.get(1).and_then(|s| s.to_str()) {
-                Some("run") | Some("client") => {
-                    argv.remove(1);
-                    Role::Client
-                }
-                Some("serve") | Some("server") => {
-                    argv.remove(1);
-                    Role::Server
-                }
-                _ => usage(),
+        None => match argv.get(1).and_then(|s| s.to_str()) {
+            Some("run") | Some("client") => {
+                argv.remove(1);
+                Role::Client
             }
-        }
+            Some("serve") | Some("server") => {
+                argv.remove(1);
+                Role::Server
+            }
+            _ => usage(),
+        },
     };
 
-    // argv[0] 统一成角色名：clap 的 usage / `--version` 输出才会显示
-    // cns-client / cns-server，而不是裸 `cns`。模块的 customize.sh 与
-    // install.sh 都靠 `--version` 的输出做版本自检。
-    argv[0] = OsString::from(match role {
-        Role::Client => "cns-client",
-        Role::Server => "cns-server",
-    });
-
+    // 单角色产物即使被用户以另一个角色名调用，也优先服务本产物编译的角色（兼容单角色部署）；
+    // 若显式用子命令指定了未编译的角色则明确报错。
     match role {
-        Role::Client => cns_client::run::run(argv),
-        Role::Server => cns_server::run::run(argv),
+        Role::Client => {
+            #[cfg(feature = "client")]
+            {
+                argv[0] = OsString::from("cns-client");
+                return cns_client::run::run(argv);
+            }
+            #[cfg(not(feature = "client"))]
+            {
+                anyhow::bail!("this binary was built with --features server only (no client role)");
+            }
+        }
+        Role::Server => {
+            #[cfg(feature = "server")]
+            {
+                argv[0] = OsString::from("cns-server");
+                return cns_server::run::run(argv);
+            }
+            #[cfg(not(feature = "server"))]
+            {
+                anyhow::bail!("this binary was built with --features client only (no server role)");
+            }
+        }
     }
 }
 
@@ -133,10 +142,8 @@ mod tests {
         assert!(matches!(role_from_name("cns-client"), Some(Role::Client)));
         assert!(matches!(role_from_name("cns-server"), Some(Role::Server)));
         assert!(matches!(role_from_name("clnc"), Some(Role::Client)));
-        // 带版本后缀的部署名也要认
         assert!(matches!(role_from_name("cns-server-1.1.1"), Some(Role::Server)));
         assert!(matches!(role_from_name("cns-client-1.1.1"), Some(Role::Client)));
-        // 裸 cns 走子命令路径
         assert!(role_from_name("cns").is_none());
     }
 }
