@@ -492,8 +492,10 @@ impl UdpBridge {
     ) -> io::Result<Arc<Self>> {
         ensure_token_v6_route();
 
-        let up4 = AsyncFd::register(bind_upstream(bridge_port, false)?)?;
-        let up6 = AsyncFd::register(bind_upstream(bridge_port, true)?)?;
+        // SAFETY: bind_upstream 返回新创建、由 OwnedFd 独占所有权且已设 O_NONBLOCK 的 UDP socket fd，
+        // 在 AsyncFd 存活期间不会被关闭或替换所有权。
+        let up4 = unsafe { AsyncFd::register(bind_upstream(bridge_port, false)?)? };
+        let up6 = unsafe { AsyncFd::register(bind_upstream(bridge_port, true)?)? };
 
         // 下行 channel 由 UdpBridge 自己持有 tx：隧道重连时 clone 一份新 tx 给新 driver，
         // 下行接收端 down_rx 永不因某一条隧道断开而关闭。
