@@ -1,0 +1,108 @@
+name: A/B Benchmark (isolated single runner)
+
+permissions:
+  contents: read
+  actions: read
+
+on:
+  workflow_dispatch:
+
+env:
+  BPF_LINKER_VERSION: "v0.13.0"
+
+jobs:
+  ab:
+    name: A/B Same-Machine Comparison
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout optimized branch
+        uses: actions/checkout@v7
+        with:
+          path: opt
+
+      - name: Checkout baseline (origin/main)
+        uses: actions/checkout@v7
+        with:
+          ref: "038d2ab5705ae7aee98d2de0632a24431fbfebea"
+          path: base
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+
+      - name: Install bpf-linker
+        run: |
+          set -euo pipefail
+          URL="https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/bl.tar.zst "$URL"
+          mkdir -p /tmp/bl && tar --use-compress-program=unzstd -xf /tmp/bl.tar.zst -C /tmp/bl
+          find /tmp/bl -name bpf-linker -type f -exec install -m755 {} /usr/local/bin/bpf-linker \;
+
+      - name: Build BPF object for both
+        run: |
+          set -euo pipefail
+          for d in base opt; do
+            (cd "$d/crates/cns-ebpf-kern" && RUSTC_BOOTSTRAP=1 cargo build --release --target bpfel-unknown-none -Z build-std=core)
+            mkdir -p "$d/crates/cns-ebpf/prebuilt"
+            cp "$d/crates/cns-ebpf-kern/target/bpfel-unknown-none/release/cns-ebpf-kern" "$d/crates/cns-ebpf/prebuilt/cns_ebpf_kern.o"
+          done
+
+      - name: Build baseline & optimized host binaries
+        run: |
+          set -euo pipefail
+          (cd base && cargo build --release -p cns)
+          (cd opt && cargo build --release -p cns)
+          cp base/target/release/cns ./cns-baseline-bin
+          cp opt/target/release/cns ./cns-opt-bin
+
+      - name: Build cross musl binaries for size comparison
+        run: |
+          set -euo pipefail
+          pip install -q ziglang cargo-zigbuild
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          (cd base && cargo zigbuild --release --target x86_64-unknown-linux-musl -p cns && cargo zigbuild --release --target aarch64-unknown-linux-musl -p cns)
+          (cd opt && cargo zigbuild --release --target x86_64-unknown-linux-musl -p cns --no-default-features --features server && cargo zigbuild --release --target aarch64-unknown-linux-musl -p cns --no-default-features --features client)
+          echo "== SIZE COMPARISON =="
+          ls -l base/target/x86_64-unknown-linux-musl/release/cns opt/target/x86_64-unknown-linux-musl/release/cns
+          ls -l base/target/aarch64-unknown-linux-musl/release/cns opt/target/aarch64-unknown-linux-musl/release/cns
+
+      - name: Interleaved A/B rounds (5 rounds each on SAME runner)
+        run: |
+          set -euo pipefail
+          run_bench() {
+            local label="$1" work="$2" binpath="$3"
+            local wdir="/tmp/ab-work-$label-$$"
+            rm -rf "$wdir" && mkdir -p "$wdir"
+            # bench.sh 硬编码使用 $ROOT/target/release/cns 作为默认 BIN；通过软链接替换
+            ln -sf "$binpath" "$work/target/release/cns-bench-link"
+            cp "$work/scripts/bench.sh" "$wdir/bench.sh"
+            sed -i "s|^BIN=\"\${BIN:-.*}\"|BIN=\"$binpath\"|" "$wdir/bench.sh"
+            # bench.sh 内 cd "$ROOT" 使用脚本位置推断 ROOT，这里把它放到 $work/scripts/ 下改名执行
+            cp "$wdir/bench.sh" "$work/scripts/.bench-ab-tmp.sh"
+            chmod +x "$work/scripts/.bench-ab-tmp.sh"
+            local CG="/sys/fs/cgroup/cns-ab-${label}-$$-$RANDOM"
+            sudo mkdir -p "$CG"
+            sudo bash -c "echo \$\$ > '$CG/cgroup.procs'; cd '$work'; exec env BENCH_DURATION=10 BENCH_CONCURRENCY=256 bash 'scripts/.bench-ab-tmp.sh' --skip-build" | sed "s/^/[$label] /"
+            sudo pkill -TERM -f cns-baseline-bin 2>/dev/null || true
+            sudo pkill -TERM -f cns-opt-bin 2>/dev/null || true
+            sudo pkill -TERM -x cns 2>/dev/null || true
+            sleep 1
+            sudo rmdir "$CG" 2>/dev/null || true
+            rm -f "$work/scripts/.bench-ab-tmp.sh" "$wdir/bench.sh"
+          }
+
+          # 预热两侧各一轮
+          run_bench "warmup-base" "$PWD/base" "$PWD/cns-baseline-bin" >/dev/null 2>&1 || true
+          run_bench "warmup-opt" "$PWD/opt" "$PWD/cns-opt-bin" >/dev/null 2>&1 || true
+
+          for i in 1 2 3 4 5; do
+            echo "================ A/B ROUND $i ================"
+            run_bench "BASE-r$i" "$PWD/base" "$PWD/cns-baseline-bin"
+            run_bench "OPT-r$i"  "$PWD/opt"  "$PWD/cns-opt-bin"
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "A/B run completed"

@@ -101,7 +101,6 @@ features = [
     "elf",
     "read_core",
     "std",
-    "write",
 ]
 default-features = false
 

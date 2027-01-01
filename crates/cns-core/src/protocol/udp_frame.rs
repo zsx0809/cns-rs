@@ -1,7 +1,6 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use tokio_util::codec::{Decoder, Encoder};
 
 /// httpUDP 数据报文强类型抽象
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,11 +33,8 @@ impl HttpUdpCodec {
     }
 }
 
-impl Decoder for HttpUdpCodec {
-    type Item = UdpPacket;
-    type Error = io::Error;
-
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+impl HttpUdpCodec {
+    pub fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<UdpPacket>> {
         // 至少需要 2 字节来获取包长度
         if src.len() < 2 {
             return Ok(None);
@@ -123,12 +119,8 @@ impl Decoder for HttpUdpCodec {
 
         Ok(Some(UdpPacket { peer, payload: frame_body.freeze() }))
     }
-}
 
-impl Encoder<UdpPacket> for HttpUdpCodec {
-    type Error = io::Error;
-
-    fn encode(&mut self, item: UdpPacket, dst: &mut BytesMut) -> Result<(), Self::Error> {
+    pub fn encode(&mut self, item: UdpPacket, dst: &mut BytesMut) -> io::Result<()> {
         let payload_len = item.payload.len();
         let header_len = match item.peer {
             SocketAddr::V4(_) => 10,
@@ -169,6 +161,33 @@ impl Encoder<UdpPacket> for HttpUdpCodec {
         }
         // 载荷
         dst.put_slice(&item.payload);
+        Ok(())
+    }
+
+    /// 直接把一帧追加到 `Vec<u8>`（微聚合场景复用缓冲区，省掉 Bytes/BytesMut 分配与二次拷贝）。
+    pub fn append_frame(peer: SocketAddr, payload: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
+        let peer = canonicalize_addr(peer);
+        let header_len = if peer.is_ipv4() { HEADER_LEN_V4 } else { HEADER_LEN_V6 };
+        let pkg_len =
+            payload.len().checked_add(header_len).filter(|v| *v <= MAX_FRAME_LEN).ok_or_else(
+                || io::Error::new(io::ErrorKind::InvalidInput, "httpUDP frame too large"),
+            )?;
+        dst.reserve(2 + pkg_len);
+        dst.extend_from_slice(&(pkg_len as u16).to_le_bytes());
+        dst.extend_from_slice(&[0, 0, 0]);
+        match peer {
+            SocketAddr::V4(v4) => {
+                dst.push(1);
+                dst.extend_from_slice(&v4.ip().octets());
+                dst.extend_from_slice(&v4.port().to_be_bytes());
+            }
+            SocketAddr::V6(v6) => {
+                dst.push(3);
+                dst.extend_from_slice(&v6.ip().octets());
+                dst.extend_from_slice(&v6.port().to_be_bytes());
+            }
+        }
+        dst.extend_from_slice(payload);
         Ok(())
     }
 }
@@ -332,7 +351,6 @@ mod tests {
 /// 若原样写回 httpUDP 帧就变成 addr_type=3（IPv6），而客户端明明发的是 IPv4 目标。
 /// 在只路由 IPv4 的免流隧道里，这会让回包被判成非法地址族而丢弃。
 pub use crate::net_addr::{canonicalize_addr, canonicalize_ip};
-
 
 #[cfg(test)]
 mod canonicalize_tests {

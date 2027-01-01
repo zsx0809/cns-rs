@@ -68,10 +68,7 @@ impl MuxPool {
         let mut guard = tokio::time::timeout(SESSION_LOCK_TIMEOUT, self.session.lock())
             .await
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "等 mux 会话锁超时（前一次建连卡住了）",
-                )
+                io::Error::new(io::ErrorKind::TimedOut, "等 mux 会话锁超时（前一次建连卡住了）")
             })?;
         if let Some(s) = guard.as_ref() {
             if s.is_alive() {
@@ -104,15 +101,17 @@ impl MuxPool {
         // 取 10 秒：健康路径建连 + 握手共 2 个 RTT（约 570ms），10 秒是它的
         // 17 倍，足够覆盖跨境链路的正常抖动。
         const SESSION_BUILD_TIMEOUT: Duration = Duration::from_secs(10);
-        let (stream, prefill) =
-            tokio::time::timeout(SESSION_BUILD_TIMEOUT, open_handshake(MUX_TARGET, &self.config, &self.cipher))
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("mux 握手超过 {SESSION_BUILD_TIMEOUT:?}"),
-                    )
-                })??;
+        let (stream, prefill) = tokio::time::timeout(
+            SESSION_BUILD_TIMEOUT,
+            open_handshake(MUX_TARGET, &self.config, &self.cipher),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("mux 握手超过 {SESSION_BUILD_TIMEOUT:?}"),
+            )
+        })??;
         info!("mux session ready in {:?}", started.elapsed());
         Ok(MuxSessionHandle::client(stream, (*self.cipher).clone(), prefill))
     }
@@ -144,23 +143,26 @@ impl MuxPool {
     /// mux 隧道本身已经整条加密（driver 独占密钥流）。流的数据是**帧内的
     /// 明文载荷**，再加密一层会让目标端收到乱码。
     ///
-    pub async fn proxy_tcp<S>(
+    pub async fn proxy_tcp(
         &self,
-        local_stream: S,
+        local_stream: tokio::net::TcpStream,
         target: &str,
         timeout: Duration,
         pool: &cns_core::transport::BufferPool,
-    ) -> io::Result<()>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
-    {
+    ) -> io::Result<()> {
         let remote = self.open_stream(target).await?;
-        cns_core::transport::pump_bidirectional(
-            local_stream,
-            remote,
+        let (lr, lw) = local_stream.into_split();
+        let (rr, rw) = remote.into_split();
+        cns_core::transport::pump_split(
+            lr,
+            lw,
+            rr,
+            rw,
             CuteBiCipher::empty(),
             timeout,
             pool,
+            Vec::new(),
+            Vec::new(),
         )
         .await
     }

@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
 
 /// 单条缓存记录（**按族分开存**，见 `Resolver::lookup_grouped` 的注释）
 #[derive(Clone, Debug)]
@@ -245,8 +244,18 @@ impl Resolver {
             (false, true) => t4,
             _ => t4.min(t6),
         };
-        let (g4, g6, _) = group_two([flat4.clone(), flat6.clone()].concat(), ttl);
-        debug_assert!(g4.len() >= flat4.len(), "分组只会把 mapped 归并进 v4，不会丢地址");
+        // 直接把 flat4 / flat6 原地并入两个分组，消除 clone + concat 两次大 Vec 分配
+        let mut g4 = Vec::with_capacity(flat4.len() + flat6.len());
+        let mut g6 = Vec::with_capacity(flat6.len());
+        for ip in flat4.into_iter().chain(flat6) {
+            match ip {
+                IpAddr::V4(x) => g4.push(x),
+                IpAddr::V6(x) => match to_v4_mapped(x) {
+                    Some(inner) => g4.push(inner),
+                    None => g6.push(x),
+                },
+            }
+        }
         Ok((g4, g6, ttl.min(u32::MAX as u64) as u32))
     }
 
@@ -447,16 +456,19 @@ async fn exchange_once(
 
     let result = async {
         socket.send_to(query, up).await?;
-        let (n, peer) = timeout(to, socket.recv_from(&mut buf))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream DNS timeout"))??;
-        // 只接受来自该上游的应答，防串包/伪造
-        if peer != up {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("dns response from unexpected peer {peer}"),
-            ));
-        }
+        let deadline = tokio::time::Instant::now() + to;
+        // 循环收包直到命中本次事务 ID：防止复用 socket 里残留的上一个查询迟到应答
+        // 或重传包被当作本次结果返回（进而污染 DNS 缓存）。整体共用同一个 deadline。
+        let n = loop {
+            let (n, peer) =
+                tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await.map_err(
+                    |_| io::Error::new(io::ErrorKind::TimedOut, "upstream DNS timeout"),
+                )??;
+            if peer != up || n < 2 || buf[..2] != query[..query.len().min(2)] {
+                continue;
+            }
+            break n;
+        };
         buf.truncate(n);
         Ok::<(), io::Error>(())
     }

@@ -13,5 +13,6 @@ pub use mss::{
     set_tcp_maxseg, tcp_maxseg, MAX_MSS, MIN_MSS, MTU_OVERHEAD_V4, MTU_OVERHEAD_V6,
 };
 pub use pump::{
-    pump_bidirectional, pump_bidirectional_with_prefill, pump_streams, BufferPool, PUMP_BUFFER_SIZE,
+    pump_bidirectional, pump_bidirectional_with_prefill, pump_split, pump_streams,
+    pump_tcp_bidirectional, pump_tcp_bidirectional_with_prefill, BufferPool, PUMP_BUFFER_SIZE,
 };

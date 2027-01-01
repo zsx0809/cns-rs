@@ -47,14 +47,14 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
-use aya::programs::tc::{self, SchedClassifier, TcAttachType};
+use aya::programs::tc::{self, TcAttachType};
 use aya::Ebpf;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use cns_ebpf_common::{
-    AllowIpKey, ClientTuple, OrigDst, OrigDstUdp, TokenKey, AF_INET, AF_INET6, CFG_ENABLED,
+    AllowIpKey, ClientTuple, OrigDst, OrigDstUdp, TokenKey, AF_INET6, CFG_ENABLED,
     CFG_IPV6, CFG_LO_IFINDEX, CFG_PROXY_GID, CFG_PROXY_TGID, CFG_TCP_PORT, CFG_UDP_ON, CFG_UDP_PORT,
-    IPPROTO_UDP, MAP_ALLOW_IP, MAP_CONFIG, MAP_TOKEN, MAP_TUPLE_DST, PROG_CONNECT4, PROG_CONNECT6,
+    MAP_ALLOW_IP, MAP_CONFIG, MAP_TOKEN, MAP_TUPLE_DST, PROG_CONNECT4, PROG_CONNECT6,
     PROG_GETPEERNAME4, PROG_GETPEERNAME6, PROG_SOCKOPS, PROG_TC_EGRESS, PROG_TC_INGRESS,
     PROG_UDP4_RECVMSG, PROG_UDP4_SENDMSG, PROG_UDP6_RECVMSG, PROG_UDP6_SENDMSG,
 };
@@ -610,7 +610,7 @@ impl EbpfManager {
         let map = guard.map_mut(MAP_TOKEN).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("map {MAP_TOKEN}"))
         })?;
-        let mut map: aya::maps::HashMap<_, TokenKey, OrigDstUdp> =
+        let map: aya::maps::HashMap<_, TokenKey, OrigDstUdp> =
             aya::maps::HashMap::try_from(map)
                 .map_err(|e| io::Error::other(format!("{MAP_TOKEN} 类型不符：{e}")))?;
 

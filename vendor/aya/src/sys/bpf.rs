@@ -1627,8 +1627,9 @@ pub(crate) fn retry_with_verifier_logs<T>(
     max_retries: usize,
     f: impl Fn(&mut [u8]) -> io::Result<T>,
 ) -> (io::Result<T>, VerifierLog) {
-    const MIN_LOG_BUF_SIZE: usize = 1024 * 1024; // patched: 10KB 装不下 verifier 断言
-    const MAX_LOG_BUF_SIZE: usize = (u32::MAX >> 8) as usize;
+    // patched: 初值 64KB 足以容纳常规 BPF 程序日志；上限 4MB 防 OOM。
+    const MIN_LOG_BUF_SIZE: usize = 64 * 1024;
+    const MAX_LOG_BUF_SIZE: usize = 4 * 1024 * 1024;
 
     let mut log_buf = Vec::new();
     let mut retries = 0;
@@ -1636,13 +1637,21 @@ pub(crate) fn retry_with_verifier_logs<T>(
         let ret = f(log_buf.as_mut_slice());
         if retries != max_retries
             && let Err(io_error) = &ret
-            // patched: 原条件只认 ENOSPC，我们遇到的是 EINVAL，日志会被截断。
-            // 放开成「任何错误都扩容重试一次」，直到拿到完整日志。
-            && (retries == 0
-                || io_error.raw_os_error() == Some(ENOSPC)
-                || io_error.raw_os_error() == Some(libc::EINVAL))
+            // patched: EINVAL 也允许扩容重试（部分内核日志截断时返回 EINVAL 而非 ENOSPC），
+            // 但绝不能在 EINVAL 下做 10 次 10 倍扩容（1MB->10MB->100MB->... 直接 OOM）。
+            // 限制：仅前 3 次重试对 EINVAL 生效，ENOSPC 仍按内核语义扩容到 4MB 上限。
+            && (io_error.raw_os_error() == Some(ENOSPC)
+                || (retries < 3 && io_error.raw_os_error() == Some(EINVAL)))
         {
-            let len = (log_buf.capacity() * 10).clamp(MIN_LOG_BUF_SIZE, MAX_LOG_BUF_SIZE);
+            let next_cap = if log_buf.capacity() == 0 {
+                MIN_LOG_BUF_SIZE
+            } else {
+                (log_buf.capacity() * 4).min(MAX_LOG_BUF_SIZE)
+            };
+            if next_cap <= log_buf.capacity() && retries > 0 {
+                break (ret, finish_verifier_log(&mut log_buf));
+            }
+            let len = next_cap.max(MIN_LOG_BUF_SIZE).min(MAX_LOG_BUF_SIZE);
             log_buf.resize(len, 0);
             if let Some(first) = log_buf.first_mut() {
                 *first = 0;
@@ -1650,13 +1659,16 @@ pub(crate) fn retry_with_verifier_logs<T>(
             retries += 1;
             continue;
         }
-        if let Some(pos) = log_buf.iter().position(|b| *b == 0) {
-            log_buf.truncate(pos);
-        }
-        let log_buf = String::from_utf8(log_buf).unwrap();
-
-        break (ret, VerifierLog::new(log_buf));
+        break (ret, finish_verifier_log(&mut log_buf));
     }
+}
+
+fn finish_verifier_log(log_buf: &mut Vec<u8>) -> VerifierLog {
+    if let Some(pos) = log_buf.iter().position(|b| *b == 0) {
+        log_buf.truncate(pos);
+    }
+    let text = mem::take(log_buf);
+    VerifierLog::new(String::from_utf8_lossy(&text).into_owned())
 }
 
 #[cfg(test)]

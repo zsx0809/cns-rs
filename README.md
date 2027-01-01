@@ -164,17 +164,21 @@ cns-rs/
 | `cns-server` | 服务端：隧道中继 |
 | `cns run` / `cns serve` | 同上（没改名时的显式子命令写法） |
 
-| 产物 | 目标三元组 | 链接方式 | 用途 |
-| :--- | :--- | :--- | :--- |
-| `cns-x86_64` | `x86_64-unknown-linux-musl` | **静态** | VPS（改名 `cns-server`） |
-| `cns-aarch64` | `aarch64-unknown-linux-musl` | **静态** | ARM 服务器 / 手机模块（改名 `cns-client`） |
-| `sha256sums.txt` | — | — | `install.sh` 下载校验依据（另有两份同名 `.sha256`） |
+| 产物 | 目标三元组 | 链接方式 | 编译角色 | 用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| `cns-x86_64` | `x86_64-unknown-linux-musl` | **静态** | `--features server`（不链 eBPF/客户端） | VPS（改名 `cns-server`） |
+| `cns-aarch64` | `aarch64-unknown-linux-musl` | **静态** | 双角色（默认） | ARM 服务器 |
+| `cns-client-aarch64` | `aarch64-unknown-linux-musl` | **静态** | `--features client`（不链服务端） | 手机模块 `Core/cns-client` |
+| `sha256sums.txt` | — | — | — | `install.sh` 下载校验依据 |
+
+`cns` crate 提供 `client` / `server` feature（默认全开保持双角色兼容），按部署角色
+`--no-default-features --features server|client` 构建可让 fat LTO 完全剔除另一角色代码与
+`aya`/`object` 依赖，显著缩小静态二进制体积。
 
 ```bash
-bash scripts/build_bpf.sh             # 先编 eBPF 字节码（cargo build 之前必须跑）
-bash scripts/build.sh                 # 构建全部两个产物到 dist/ + 生成 sha256sums.txt
+bash scripts/build.sh                 # 构建 dist/cns-x86_64（server-only）与 dist/cns-aarch64（双角色）
 bash scripts/build.sh --arch aarch64  # 只构建指定架构
-python3 scripts/build_module.py       # 打包模块 zip（自动取 dist/cns-aarch64）
+python3 scripts/build_module.py       # 打包模块 zip（优先注入 dist/cns-client-aarch64，回退 dist/cns-aarch64）
 ```
 
 `scripts/build.sh` 会**断言**产物为 `statically linked`，并对同架构产物实跑
@@ -231,7 +235,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zsx0809/cns-rs/main/install.
 ## 📱 Android 模块
 
 ```bash
-python3 scripts/build_module.py  # 自动使用 dist/cns-aarch64（改名为 Core/cns-client）
+python3 scripts/build_module.py  # 自动使用 dist/cns-client-aarch64（改名为 Core/cns-client）
 # 产物：dist/cns-rs-v<版本>-magisk-ksu-apatch-arm64.zip (+ .sha256)
 ```
 

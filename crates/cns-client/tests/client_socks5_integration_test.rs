@@ -97,7 +97,7 @@ async fn socks5_to_real_cns_server_end_to_end() {
         };
         if let Socks5Command::Connect { target } = cmd {
             let pool = cns_core::transport::BufferPool::new();
-            let _ = CnsClientTunnel::handle_tcp_proxy(stream, target, cfg, cipher, pool).await;
+            let _ = CnsClientTunnel::handle_tcp_proxy(stream, target, &cfg, &cipher, &pool).await;
         }
     });
 
@@ -149,14 +149,7 @@ async fn large_payload_keeps_keystream_aligned_end_to_end() {
                 break;
             };
             let pool = cns_core::transport::BufferPool::new();
-            let _ = CnsClientTunnel::handle_tcp_proxy(
-                stream,
-                target,
-                cfg.clone(),
-                cipher.clone(),
-                pool,
-            )
-            .await;
+            let _ = CnsClientTunnel::handle_tcp_proxy(stream, target, &cfg, &cipher, &pool).await;
         }
     });
 
@@ -238,13 +231,9 @@ async fn tcp_session_works_without_dns_relay() {
 
     let (app_side, mut app_peer) = tokio::io::duplex(8192);
     let pool = cns_core::transport::BufferPool::new();
-    let handle = tokio::spawn(CnsClientTunnel::handle_tcp_proxy(
-        app_side,
-        target.to_string(),
-        cfg,
-        cipher,
-        pool,
-    ));
+    let handle = tokio::spawn(async move {
+        CnsClientTunnel::handle_tcp_proxy(app_side, target.to_string(), &cfg, &cipher, &pool).await
+    });
 
     let msg = b"no-dns-needed";
     app_peer.write_all(msg).await.unwrap();
@@ -257,5 +246,65 @@ async fn tcp_session_works_without_dns_relay() {
 
     drop(app_peer);
     let _ = handle.await;
+    server.stop().await;
+}
+
+/// 端到端：客户端 MuxTunnel（含 32KB 微聚合 + 批量一次 XOR）<-> 真实服务端 UdpTunnel
+/// 发送 40 个大小各异的数据报（总计 > 32KB，强制跨多个微聚合批次），全部必须原样回来，
+/// 且游标跨批次连续、不丢帧不错位。
+#[tokio::test]
+async fn mux_tunnel_batches_udp_frames_end_to_end() {
+    use cns_client::outbound::MuxTunnel;
+    use cns_core::protocol::UdpPacket;
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut b = [0u8; 65536];
+        loop {
+            if let Ok((n, from)) = peer.recv_from(&mut b).await {
+                let _ = peer.send_to(&b[..n], from).await;
+            }
+        }
+    });
+
+    let server = RunningServer::start(server_config(vec![":0".to_string()])).await.unwrap();
+    let mut cfg = client_config(server.addr());
+    cfg.enable_udp_tunnel = true;
+    let cfg = Arc::new(cfg);
+    let cipher = Arc::new(CuteBiCipher::new(PASSWORD.as_bytes()));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UdpPacket>();
+    let tunnel = MuxTunnel::open(&cfg, &cipher, Some(tx)).await.expect("open httpUDP mux");
+
+    const COUNT: usize = 40;
+    let mut expected = Vec::new();
+    for i in 0..COUNT {
+        // 每个包 1KB~2KB 不同长度，总和 ~60KB 跨越至少两个 32KB 批次
+        let len = 1024 + i * 23;
+        let payload: Vec<u8> = (0..len).map(|j| ((i * 31 + j) & 0xff) as u8).collect();
+        expected.push(payload.clone());
+        tunnel.udp_send_vec(peer_addr, payload).unwrap();
+    }
+
+    let mut got: Vec<Vec<u8>> = Vec::new();
+    let collect = async {
+        while got.len() < COUNT {
+            let pkt = timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("timeout waiting for udp batch replies")
+                .expect("udp channel closed");
+            got.push(pkt.payload.to_vec());
+        }
+    };
+    // driver 已经把字节流切成完整 UdpPacket 发给 tx，这里直接收集 pkt 即可
+    timeout(Duration::from_secs(15), collect).await.expect("batch collect timed out");
+
+    for (i, want) in expected.iter().enumerate() {
+        assert!(got.contains(want), "packet {i} missing or corrupted (got {} packets)", got.len());
+    }
+    tunnel.close();
     server.stop().await;
 }

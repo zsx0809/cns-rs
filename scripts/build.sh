@@ -2,8 +2,8 @@
 # ============================================================================
 # cns-rs 产物构建
 #
-#   cns-x86_64   x86_64-unknown-linux-musl   真静态  -> VPS（改名 cns-server）
-#   cns-aarch64  aarch64-unknown-linux-musl  真静态  -> ARM 服务器 / 手机模块（改名 cns-client）
+#   cns-x86_64   x86_64-unknown-linux-musl   真静态  -> VPS 服务端专用（--features server）
+#   cns-aarch64  aarch64-unknown-linux-musl  真静态  -> ARM 服务器 / 双角色通用
 #   （两个产物只写在 dist/ 一份，与 README / install.sh / Releases 的指向一致）
 #
 # 同一个二进制既是客户端也是服务端，角色由**调用名**决定（见
@@ -102,7 +102,7 @@ publish() {
 # ---------------------------------------------------------------- 构建函数
 # $1=rust target  $2=zig 目标三元组  $3=产物名  $4=package  $5=期望 file 特征
 build_static() {
-    local target="$1" zig="$2" out="$3" pkg="$4" want="$5"
+    local target="$1" zig="$2" out="$3" pkg="$4" want="$5" features="${6:-}"
     log "构建 $pkg -> $target"
     # musl 交叉链接必须显式指定 zig 包装器。Rust 对 *-musl 目标默认调用系统 `cc`，
     # 在 glibc 主机上直接失败（实测 `cc: error: unrecognized command-line option '-m64'`）。
@@ -110,9 +110,13 @@ build_static() {
     # 于是「干净 clone + bash scripts/build.sh」必然构建失败，且失败信息与真正原因无关。
     local linker_env
     linker_env="CARGO_TARGET_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')_LINKER"
+    local feat_args=()
+    if [ -n "$features" ]; then
+        feat_args=(--no-default-features --features "$features")
+    fi
     ZIG_MUSL_TARGET="$zig" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}" \
         env "$linker_env=$ROOT/scripts/zig-musl-cc.py" \
-        "$CARGO" build --release --target "$target" -p "$pkg"
+        "$CARGO" build --release --target "$target" -p "$pkg" "${feat_args[@]}"
 
     local src="target/$target/release/$pkg"
     [ -f "$src" ] || die "编译完成但找不到 $src"
@@ -142,7 +146,7 @@ if [ ${#SERVER_ARCHES[@]} -eq 0 ]; then
 fi
 for a in "${SERVER_ARCHES[@]}"; do
     case "$a" in
-        x86_64)  build_static x86_64-unknown-linux-musl  x86_64-linux-musl  cns-x86_64  cns "static" ;;
+        x86_64)  build_static x86_64-unknown-linux-musl  x86_64-linux-musl  cns-x86_64  cns "static" server ;;
         aarch64) build_static aarch64-unknown-linux-musl aarch64-linux-musl cns-aarch64 cns "static" ;;
         *) die "不支持的架构: $a（可选 x86_64 / aarch64）" ;;
     esac

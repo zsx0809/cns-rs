@@ -299,6 +299,17 @@ impl MuxStream {
     fn new(stream: yamux::Stream) -> Self {
         Self { inner: stream.compat() }
     }
+
+    /// 拆分为读/写半部交给 `pump_split`：只在拆分时拆一次内部 Compat，之后每次
+    /// poll_read / poll_write 不再经过 `tokio::io::split` 外层的 `Arc<Mutex>` 锁。
+    pub fn into_split(
+        self,
+    ) -> (
+        tokio::io::ReadHalf<Compat<yamux::Stream>>,
+        tokio::io::WriteHalf<Compat<yamux::Stream>>,
+    ) {
+        tokio::io::split(self.inner)
+    }
 }
 
 impl AsyncRead for MuxStream {

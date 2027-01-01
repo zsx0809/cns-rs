@@ -262,7 +262,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="打包 cns-rs Android 模块")
     ap.add_argument(
         "--binary",
-        help="要注入的 aarch64 musl 静态二进制路径（默认自动查找 dist/cns-aarch64）",
+        help="要注入的 aarch64 musl 静态二进制路径（默认依次查找 dist/cns-client-aarch64、dist/cns-aarch64）",
     )
     ap.add_argument("--version", help="覆盖版本号（默认读 Cargo.toml）")
     ap.add_argument("--out", default=DIST, help=f"输出目录（默认 {os.path.relpath(DIST, ROOT)}/）")
@@ -272,8 +272,10 @@ def main() -> None:
     validate_shell_scripts()
     binary = args.binary
     if binary is None:
-        # 产物只有一处：仓库的 dist/cns-aarch64
-        for cand in (os.path.join(DIST, "cns-aarch64"),):
+        for cand in (
+            os.path.join(DIST, "cns-client-aarch64"),
+            os.path.join(DIST, "cns-aarch64"),
+        ):
             if os.path.isfile(cand):
                 binary = cand
                 break

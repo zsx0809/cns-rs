@@ -317,7 +317,6 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
-    use tokio_util::codec::{Decoder, Encoder};
 
     fn cfg(server: SocketAddr) -> Arc<ClientConfig> {
         Arc::new(ClientConfig {

@@ -5,8 +5,10 @@ use crate::inbound::{
     Socks5Handshake, UdpAssociates, UdpBridge, UdpRelay,
 };
 use crate::logutil::info_throttled;
-use crate::outbound::{CnsClientTunnel, MuxPool, MuxTunnel};
-use clap::Parser;
+use crate::outbound::{CnsClientTunnel, MuxPool};
+use cns_core::cli::{
+    handle_exit, parse_args, parse_u16_opt, parse_u32_opt, parse_u64_opt, OptSpec, ParsedOpt,
+};
 use cns_core::crypto::CuteBiCipher;
 use cns_core::transport::{create_tcp_listener, tune_tcp_stream, BufferPool, ListenOptions};
 use std::fs;
@@ -22,57 +24,85 @@ use tracing::{debug, error, info, warn};
 /// 客户端本地最大并发保护上限，避免系统应用突发高并发吃光 Android 内存
 const CLIENT_MAX_CONCURRENCY: usize = 2048;
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "cns-client",
-    author = "CuteBi Modernizers",
-    version = env!("CARGO_PKG_VERSION"),
-    about = "Ultra-high-performance, modern CuteBi Network Client (CLNC) in pure Rust"
-)]
+#[derive(Debug, Default)]
 struct Args {
-    /// Path to JSON client configuration file
-    #[arg(short = 'c', long = "config", default_value = "client.json")]
     config: String,
-
-    /// Switch process GID to prevent routing loop (e.g. 3004)
-    #[arg(short = 'g', long = "gid")]
     gid: Option<u32>,
-
-    /// Override transparent proxy listen port (e.g. 7750)
-    #[arg(short = 't', long = "tproxy-port")]
     tproxy_port: Option<u16>,
-
-    /// Save PID to file (compatibility with legacy root scripts)
-    #[arg(short = 'p', long = "pid-file")]
     pid_file: Option<String>,
-
-    /// 覆盖服务端地址（如 163.177.17.189:443 或 10.0.0.200:80）
-    #[arg(short = 's', long = "server")]
     server: Option<String>,
-
-    /// 覆盖出站模式：cns | cx | bd
-    #[arg(long = "outbound-mode")]
     outbound_mode: Option<String>,
-
-    /// 覆盖 eBPF cgroup v2 挂载路径（默认自动检测）
-    #[arg(long = "cgroup-path")]
     cgroup_path: Option<std::path::PathBuf>,
-
-    /// 覆盖百度专属白名单域名（如 wx.tenpay.com）
-    #[arg(long = "bd-whitelist")]
     bd_whitelist: Option<String>,
-
-    /// 不启动 SOCKS5（只要透明代理时省一个监听口）
-    #[arg(long)]
     no_socks5: bool,
-
-    /// 周期性打印统计（秒，0 = 关闭）
-    ///
-    /// 默认 30 s 而不是 0（关闭）：这一行汇总 SOCKS/TCP 计数与活跃会话数，
-    /// 是故障分诊的主要依据（socks_tcp=0 且 tproxy=0 说明钩子没劫持到流量）。
-    /// 30 s 的写入量对手机存储可以忽略（每行约 120 B，一天不到 350 KB）。
-    #[arg(long, default_value_t = 30)]
     stats_interval: u64,
+}
+
+const CLIENT_SPECS: &[OptSpec] = &[
+    OptSpec::value(Some('c'), "config"),
+    OptSpec::value(Some('g'), "gid"),
+    OptSpec::value(Some('t'), "tproxy-port"),
+    OptSpec::value(Some('p'), "pid-file"),
+    OptSpec::value(Some('s'), "server"),
+    OptSpec::value(None, "outbound-mode"),
+    OptSpec::value(None, "cgroup-path"),
+    OptSpec::value(None, "bd-whitelist"),
+    OptSpec::flag(None, "no-socks5"),
+    OptSpec::value(None, "stats-interval"),
+];
+
+const CLIENT_HELP: &str = "\
+Ultra-high-performance CuteBi Network Client (CLNC)
+
+用法: cns-client [OPTIONS]
+
+选项:
+  -c, --config <PATH>         JSON 配置文件路径 (默认 client.json)
+  -g, --gid <GID>             切换进程 GID 防止路由回环 (如 3004)
+  -t, --tproxy-port <PORT>    覆盖透明代理监听端口 (如 7750)
+  -p, --pid-file <PATH>       写入 PID 文件路径
+  -s, --server <HOST:PORT>    覆盖服务端地址
+      --outbound-mode <MODE>  覆盖出站模式: cns | cx | bd
+      --cgroup-path <PATH>    覆盖 eBPF cgroup v2 挂载路径
+      --bd-whitelist <HOST>   覆盖百度模式白名单域名
+      --no-socks5             不启动 SOCKS5 监听
+      --stats-interval <SEC>  周期统计打印间隔秒数，0 = 关闭 (默认 30)
+  -h, --help                  打印帮助
+  -V, --version               打印版本号";
+
+fn parse_client_args(argv: Vec<std::ffi::OsString>) -> anyhow::Result<Args> {
+    let rest = argv.get(1..).unwrap_or(&[]);
+    let opts = match parse_args(rest, CLIENT_SPECS) {
+        Ok(v) => v,
+        Err(e) => handle_exit(e, "cns-client", CLIENT_HELP),
+    };
+    let mut a =
+        Args { config: "client.json".to_string(), stats_interval: 30, ..Default::default() };
+
+    for opt in opts {
+        match opt {
+            ParsedOpt::Flag("no-socks5") => a.no_socks5 = true,
+            ParsedOpt::Value("config", v) => a.config = v,
+            ParsedOpt::Value("gid", v) => {
+                a.gid = Some(parse_u32_opt(&v, "gid").map_err(|e| anyhow::anyhow!("{e:?}"))?)
+            }
+            ParsedOpt::Value("tproxy-port", v) => {
+                a.tproxy_port =
+                    Some(parse_u16_opt(&v, "tproxy-port").map_err(|e| anyhow::anyhow!("{e:?}"))?)
+            }
+            ParsedOpt::Value("pid-file", v) => a.pid_file = Some(v),
+            ParsedOpt::Value("server", v) => a.server = Some(v),
+            ParsedOpt::Value("outbound-mode", v) => a.outbound_mode = Some(v),
+            ParsedOpt::Value("cgroup-path", v) => a.cgroup_path = Some(std::path::PathBuf::from(v)),
+            ParsedOpt::Value("bd-whitelist", v) => a.bd_whitelist = Some(v),
+            ParsedOpt::Value("stats-interval", v) => {
+                a.stats_interval =
+                    parse_u64_opt(&v, "stats-interval").map_err(|e| anyhow::anyhow!("{e:?}"))?
+            }
+            _ => {}
+        }
+    }
+    Ok(a)
 }
 
 /// 全局运行统计
@@ -88,7 +118,7 @@ struct Stats {
 /// 以客户端角色运行（由 `cns` 统一入口按文件名分派进来）。
 ///
 /// `argv` 含程序名（`argv[0]`），与 `std::env::args_os()` 同构 —— 统一入口
-/// 可能已经剥掉了一个子命令参数，所以不能直接让 clap 自己读环境。
+/// 可能已经剥掉了一个子命令参数，所以不能直接让 参数解析器 自己读环境。
 #[tokio::main]
 pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     // 默认 warn 级别，避免长时间运行把手机存储写满。
@@ -111,7 +141,7 @@ pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
         std::env::var("CNS_LOG_DETAIL").map(|v| v.trim() == "1").unwrap_or(false),
     );
 
-    let args = Args::parse_from(argv);
+    let args = parse_client_args(argv)?;
 
     if let Some(ref pid_path) = args.pid_file {
         let pid = std::process::id();
@@ -353,55 +383,38 @@ pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     // 就必须把 relay 拉起来；relay 起不来就立刻关掉 UDP 接管。
     if ebpf_mgr.udp_hijack_active() {
         let bridge_port = udp_relay_port;
-        // 走 httpUDP 隧道：开一条 mux，回包从 channel 出来
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        // DNS 走独立 TCP 会话：:53 交给服务端的 DnsTcpOverUdp，
-        // 用公网 DNS 查询（DNS 报文不含服务器身份，换掉语义不变）。
         let dns_cfg = if config.dns_upstream.trim().is_empty() {
             None
         } else {
             Some(DnsCfg {
                 upstream: config.dns_upstream.trim().to_string(),
-                // `config` 在此处已是 `Arc<ClientConfig>`，解一次即可。
                 config: (*config).clone(),
                 cipher: Arc::clone(&cipher),
             })
         };
-        match MuxTunnel::open(&config, &cipher, Some(tx.clone())).await {
-            Ok(tunnel) => match UdpBridge::bind(bridge_port, Arc::clone(&ebpf_mgr), tx, dns_cfg).await {
-                Ok(bridge) => {
-                    info!("UDP bridge listening on 0.0.0.0:{bridge_port} + [::]:{bridge_port}");
-                    let bridge = Arc::new(bridge);
-                    udp_stats = Some(bridge.stats());
+        match UdpBridge::bind(
+            bridge_port,
+            Arc::clone(&ebpf_mgr),
+            Arc::clone(&config),
+            Arc::clone(&cipher),
+            dns_cfg,
+        )
+        .await
+        {
+            Ok(bridge) => {
+                info!("UDP bridge listening on 0.0.0.0:{bridge_port} + [::]:{bridge_port}");
+                udp_stats = Some(bridge.stats());
 
-                    // 隧道回包 → 发给 App
-                    let b2 = Arc::clone(&bridge);
-                    let mut rx = rx;
-                    handles.push(tokio::spawn(async move {
-                        while let Some(pkt) = rx.recv().await {
-                            let _ = b2.deliver_from_tunnel(&pkt);
-                        }
-                    }));
-
-                    // 收包主循环
-                    let b3 = Arc::clone(&bridge);
-                    handles.push(tokio::spawn(async move {
-                        if let Err(e) = b3.run().await {
-                            warn!("UDP bridge exited: {e}");
-                        }
-                    }));
-
-                    let _ = tunnel;
-                }
-                Err(e) => {
-                    // 【关键】bridge 起不来必须立刻关掉 UDP 接管，
-                    // 否则 UDP 会被改写到没人听的端口 —— 比不挂更糟。
-                    warn!("UDP bridge 绑定失败：{e}；立即关闭 UDP 接管");
-                    ebpf_mgr.disable_udp_hijack();
-                }
-            },
+                let b_run = Arc::clone(&bridge);
+                handles.push(tokio::spawn(async move {
+                    if let Err(e) = b_run.run().await {
+                        warn!("UDP bridge exited: {e}");
+                    }
+                }));
+            }
             Err(e) => {
-                warn!("UDP bridge 隧道建立失败：{e}；关闭 UDP 接管");
+                // 起不来必须立刻关掉 UDP 接管，否则 UDP 会被改写到没人监听的端口
+                warn!("UDP bridge 启动失败：{e}；立即关闭 UDP 接管");
                 ebpf_mgr.disable_udp_hijack();
             }
         }
@@ -516,7 +529,8 @@ pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     // drain/删 pid 逻辑，还会让 KSU/Magisk 每 2 秒补一次 kill -9。
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         tokio::select! {
             res = tokio::signal::ctrl_c() => {
@@ -606,9 +620,7 @@ async fn handle_socks5(
         Ok(Socks5Command::Connect { target }) => {
             rt.stats.socks_tcp.fetch_add(1, Ordering::Relaxed);
             let logged = target.clone();
-            if let Err(e) =
-                proxy_tcp_session(stream, target, &rt).await
-            {
+            if let Err(e) = proxy_tcp_session(stream, target, &rt).await {
                 debug!("SOCKS5 CONNECT {logged} ended: {e}");
             }
         }
@@ -743,11 +755,9 @@ async fn run_tproxy_listener(
                             // ⑨ TCP 透明代理收到连接 = connect4/6 钩子确实劫持到了。
                             // 没有这一行时，「HTTP/HTTPS 全 000」无法区分是钩子没
                             // 劫持（连接根本没来）还是劫持了但出站失败。
-                            info_throttled(
-                                "tproxy-accept",
-                                1000,
-                                || format!("tproxy accept {peer_addr} -> {target_addr}"),
-                            );
+                            info_throttled("tproxy-accept", 1000, || {
+                                format!("tproxy accept {peer_addr} -> {target_addr}")
+                            });
                             session_rt.stats.tproxy_tcp.fetch_add(1, Ordering::Relaxed);
 
                             // 目标就是 eBPF 记下的原始目的地址。
@@ -761,15 +771,11 @@ async fn run_tproxy_listener(
                                 cns_core::net_addr::canonicalize_addr(target_addr).to_string();
 
                             let logged = target.clone();
-                            if let Err(e) =
-                                proxy_tcp_session(stream, target, &session_rt).await
-                            {
+                            if let Err(e) = proxy_tcp_session(stream, target, &session_rt).await {
                                 // 会话异常结束（隧道中途失败）属故障，简略模式保留。
-                                crate::logutil::warn_throttled(
-                                    "tproxy-ended",
-                                    1000,
-                                    || format!("tproxy {logged} ended: {e}"),
-                                );
+                                crate::logutil::warn_throttled("tproxy-ended", 1000, || {
+                                    format!("tproxy {logged} ended: {e}")
+                                });
                             }
                         }
                         Err(e) => {
@@ -779,11 +785,9 @@ async fn run_tproxy_listener(
                             //
                             // 用 warn：这是「钩子没挂上/判据失效」的**唯一**症状，
                             // 简略模式（log='0'）必须保留它，否则该故障彻底静默。
-                            crate::logutil::warn_throttled(
-                                "tproxy-no-origdst",
-                                1000,
-                                || format!("no original dst for {peer_addr}: {e}"),
-                            );
+                            crate::logutil::warn_throttled("tproxy-no-origdst", 1000, || {
+                                format!("no original dst for {peer_addr}: {e}")
+                            });
                         }
                     }
                 });
@@ -803,28 +807,16 @@ async fn run_tproxy_listener(
 /// tproxy 与 SOCKS5 两条入站都要做同样的判断，散在两处就会出现「一条改了
 /// 另一条忘了」。分流的唯一判据是 `outbound_mode`：`cx` / `bd` 的目标地址
 /// 写死在每连接的 HTTP 宏首包里，无法复用同一条隧道。
-async fn proxy_tcp_session<S>(
-    local_stream: S,
+async fn proxy_tcp_session(
+    local_stream: TcpStream,
     target: String,
     rt: &Runtime,
-) -> std::io::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
-{
+) -> std::io::Result<()> {
     if rt.config.outbound_mode.eq_ignore_ascii_case("cns") {
-        return rt
-            .tcp_mux
-            .proxy_tcp(local_stream, &target, rt.config.timeout(), &rt.pool)
-            .await;
+        return rt.tcp_mux.proxy_tcp(local_stream, &target, rt.config.timeout(), &rt.pool).await;
     }
-    CnsClientTunnel::handle_tcp_proxy(
-        local_stream,
-        target,
-        (*rt.config).clone(),
-        (*rt.cipher).clone(),
-        rt.pool.clone(),
-    )
-    .await
+    CnsClientTunnel::handle_tcp_stream_proxy(local_stream, target, &rt.config, &rt.cipher, &rt.pool)
+        .await
 }
 
 /// 每个入站会话共享的运行时上下文（避免 handler 参数爆炸）

@@ -10,7 +10,7 @@ use crate::tunnel::{handle_dns_tcp_over_udp, handle_http_dns, UdpTunnel};
 use cns_core::crypto::CuteBiCipher;
 use cns_core::protocol::{HandshakeParser, SessionType, MAX_HANDSHAKE_BYTES};
 use cns_core::transport::{
-    create_tcp_listener, expand_listen_spec, pump_bidirectional, read_until_header_end,
+    create_tcp_listener, expand_listen_spec, pump_tcp_bidirectional, read_until_header_end,
     tune_tcp_stream, ListenOptions,
 };
 use std::collections::HashMap;
@@ -313,7 +313,7 @@ async fn dispatch(
             )
             .await
             .map_err(|_| anyhow::anyhow!("dial {target_host} timed out"))??;
-            pump_bidirectional(stream, target, ctx.cipher.clone(), idle, &ctx.pool).await?;
+            pump_tcp_bidirectional(stream, target, ctx.cipher.clone(), idle, &ctx.pool).await?;
         }
         SessionType::TcpMux => {
             debug!("TCP mux tunnel [{peer_addr}]");

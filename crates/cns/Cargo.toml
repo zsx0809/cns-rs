@@ -8,7 +8,12 @@ license.workspace = true
 repository.workspace = true
 description = "CuteBi Network Suite: 单一二进制，按调用名分派客户端/服务端角色"
 
+[features]
+default = ["client", "server"]
+client = ["dep:cns-client"]
+server = ["dep:cns-server"]
+
 [dependencies]
-cns-client = { workspace = true }
-cns-server = { workspace = true }
+cns-client = { workspace = true, optional = true }
+cns-server = { workspace = true, optional = true }
 anyhow = { workspace = true }

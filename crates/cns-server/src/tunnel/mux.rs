@@ -58,11 +58,7 @@ pub struct MuxCtx {
 }
 
 /// 处理一条 mux 隧道，直到对端关闭。
-pub async fn handle_mux(
-    stream: TcpStream,
-    prefill: Vec<u8>,
-    ctx: MuxCtx,
-) -> anyhow::Result<()> {
+pub async fn handle_mux(stream: TcpStream, prefill: Vec<u8>, ctx: MuxCtx) -> anyhow::Result<()> {
     let session = MuxSessionHandle::server(stream, ctx.cipher.clone(), prefill);
 
     let ctx = Arc::new(ctx);
@@ -127,13 +123,7 @@ async fn run_stream(mut stream: MuxStream, ctx: &MuxCtx) -> anyhow::Result<()> {
 
     let dial = tokio::time::timeout(
         STREAM_CONNECT_TIMEOUT,
-        DirectOutbound::dial_tcp(
-            &target,
-            &ctx.guard,
-            &ctx.resolver,
-            &ctx.dial,
-            ctx.enable_tfo,
-        ),
+        DirectOutbound::dial_tcp(&target, &ctx.guard, &ctx.resolver, &ctx.dial, ctx.enable_tfo),
     )
     .await;
 
@@ -155,12 +145,18 @@ async fn run_stream(mut stream: MuxStream, ctx: &MuxCtx) -> anyhow::Result<()> {
 
     // 流本身已按帧做过多路复用，这里**不能再加密** —— 加密是隧道级的一次性
     // 操作，由 XorStream 独占完成。传空 cipher 走同一份 pump 实现。
-    cns_core::transport::pump_bidirectional(
-        stream,
-        target_stream,
+    let (sr, sw) = stream.into_split();
+    let (tr, tw) = target_stream.into_split();
+    cns_core::transport::pump_split(
+        sr,
+        sw,
+        tr,
+        tw,
         CuteBiCipher::empty(),
         ctx.idle,
         &ctx.pool,
+        Vec::new(),
+        Vec::new(),
     )
     .await?;
     Ok(())
