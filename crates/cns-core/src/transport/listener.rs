@@ -5,34 +5,6 @@ use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tracing::debug;
 
-static OUTBOUND_MARK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-
-/// 设置进程内所有出站隧道 TCP socket 的 `SO_MARK`（connect 前生效）。
-///
-/// 用于 Android 上与其它策略路由类 VPN/TUN 模块（如 `cnque` 的 `ip rule 9000 lookup 12345`）
-/// 共存时让隧道自身的出站包绕过对端 TUN 表（例如 `mark = 0x1234` 命中 `lookup rmnet_data2`）。
-/// `0` 表示不设置。
-pub fn set_outbound_mark(mark: u32) {
-    if mark != 0 {
-        let _ = OUTBOUND_MARK.set(mark);
-    }
-}
-
-#[inline]
-fn apply_outbound_mark(fd: std::os::fd::RawFd) {
-    if let Some(&mark) = OUTBOUND_MARK.get() {
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_MARK,
-                &mark as *const u32 as *const libc::c_void,
-                std::mem::size_of::<u32>() as libc::socklen_t,
-            );
-        }
-    }
-}
-
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::unix::io::AsRawFd;
 
@@ -334,8 +306,6 @@ pub async fn connect_tfo_mss(
         }
     }
 
-    #[cfg(unix)]
-    apply_outbound_mark(socket.as_raw_fd());
     let stream = socket.connect(addr).await?;
     tune_tcp_stream(&stream);
     Ok(stream)

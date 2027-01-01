@@ -10,7 +10,7 @@ use cns_core::cli::{
     handle_exit, parse_args, parse_u16_opt, parse_u32_opt, parse_u64_opt, OptSpec, ParsedOpt,
 };
 use cns_core::crypto::CuteBiCipher;
-use cns_core::transport::{create_tcp_listener, set_outbound_mark, tune_tcp_stream, BufferPool, ListenOptions};
+use cns_core::transport::{create_tcp_listener, tune_tcp_stream, BufferPool, ListenOptions};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -307,17 +307,6 @@ pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     }
 
     // ---- 2. 现在才切 GID（防回环白名单）----
-    let outbound_mark = std::env::var("CNS_OUTBOUND_MARK")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .or(config.outbound_mark);
-    if let Some(mark) = outbound_mark {
-        if mark != 0 {
-            set_outbound_mark(mark);
-            info!("outbound SO_MARK={mark:#x} enabled for tunnel connections");
-        }
-    }
-
     let target_gid = args.gid.or(config.gid);
     if let Some(gid) = target_gid {
         match apply_process_gid(gid) {

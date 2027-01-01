@@ -21,11 +21,6 @@ pub struct ClientConfig {
     #[serde(default)]
     pub gid: Option<u32>,
 
-    /// 出站隧道 socket 的 `SO_MARK`（十进制或 `0x...` 由 JSON 数字给出；0/None 不设置）。
-    /// 与带策略路由表的 TUN 模块共存时用于直连底层蜂窝/Wi-Fi 网卡（如 0x1234 = 305419896）。
-    #[serde(default)]
-    pub outbound_mark: Option<u32>,
-
     /// CNS 服务端地址
     #[serde(default = "default_cns_server")]
     pub cns_server: String,
@@ -144,7 +139,6 @@ impl Default for ClientConfig {
             socks5_listen: default_socks5_listen(),
             tproxy_listen: None,
             gid: None,
-            outbound_mark: None,
             cns_server: default_cns_server(),
             cns_password: String::new(),
             proxy_key: default_proxy_key(),
