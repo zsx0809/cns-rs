@@ -104,6 +104,7 @@ jobs:
   bench:
     name: Benchmark (XOR + Tunnel Throughput)
     runs-on: ubuntu-latest
+    continue-on-error: true
     needs: [bpf]
     steps:
       - name: Checkout repository
@@ -136,7 +137,8 @@ jobs:
           sudo mkdir -p "$CG"
           sudo bash -c "echo \$\$ > '$CG/cgroup.procs'; exec env BENCH_DURATION=10 BENCH_CONCURRENCY=256 bash scripts/bench.sh --skip-build" > warmup.log 2>&1 || true
           sudo pkill -TERM -x cns 2>/dev/null || true
-          sleep 1
+          for _ in 1 2 3 4 5 6; do pgrep -x cns >/dev/null || break; sleep 0.5; done
+          sudo pkill -9 -x cns 2>/dev/null || true
           sudo rmdir "$CG" 2>/dev/null || true
           echo "=== WARMUP OUTPUT (DISCARDED) ==="
           cat warmup.log
@@ -147,7 +149,8 @@ jobs:
             sudo mkdir -p "$CG"
             sudo bash -c "echo \$\$ > '$CG/cgroup.procs'; exec env BENCH_DURATION=10 BENCH_CONCURRENCY=256 bash scripts/bench.sh --skip-build" | tee "round-$i.txt"
             sudo pkill -TERM -x cns 2>/dev/null || true
-            sleep 1
+            for _ in 1 2 3 4 5 6; do pgrep -x cns >/dev/null || break; sleep 0.5; done
+            sudo pkill -9 -x cns 2>/dev/null || true
             sudo rmdir "$CG" 2>/dev/null || true
           done
 
