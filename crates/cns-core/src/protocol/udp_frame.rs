@@ -34,7 +34,7 @@ impl HttpUdpCodec {
 }
 
 impl HttpUdpCodec {
-    pub fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+    pub fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<UdpPacket>> {
         // 至少需要 2 字节来获取包长度
         if src.len() < 2 {
             return Ok(None);

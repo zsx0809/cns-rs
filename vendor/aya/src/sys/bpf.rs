@@ -1641,7 +1641,7 @@ pub(crate) fn retry_with_verifier_logs<T>(
             // 但绝不能在 EINVAL 下做 10 次 10 倍扩容（1MB->10MB->100MB->... 直接 OOM）。
             // 限制：仅前 3 次重试对 EINVAL 生效，ENOSPC 仍按内核语义扩容到 4MB 上限。
             && (io_error.raw_os_error() == Some(ENOSPC)
-                || (retries < 3 && io_error.raw_os_error() == Some(libc::EINVAL)))
+                || (retries < 3 && io_error.raw_os_error() == Some(EINVAL)))
         {
             let next_cap = if log_buf.capacity() == 0 {
                 MIN_LOG_BUF_SIZE
@@ -1667,7 +1667,7 @@ fn finish_verifier_log(log_buf: &mut Vec<u8>) -> VerifierLog {
     if let Some(pos) = log_buf.iter().position(|b| *b == 0) {
         log_buf.truncate(pos);
     }
-    let text = std::mem::take(log_buf);
+    let text = take(log_buf);
     VerifierLog::new(String::from_utf8_lossy(&text).into_owned())
 }
 
