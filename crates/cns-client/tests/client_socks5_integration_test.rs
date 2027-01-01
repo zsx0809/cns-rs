@@ -149,14 +149,7 @@ async fn large_payload_keeps_keystream_aligned_end_to_end() {
                 break;
             };
             let pool = cns_core::transport::BufferPool::new();
-            let _ = CnsClientTunnel::handle_tcp_proxy(
-                stream,
-                target,
-                &cfg,
-                &cipher,
-                &pool,
-            )
-            .await;
+            let _ = CnsClientTunnel::handle_tcp_proxy(stream, target, &cfg, &cipher, &pool).await;
         }
     });
 
@@ -238,13 +231,9 @@ async fn tcp_session_works_without_dns_relay() {
 
     let (app_side, mut app_peer) = tokio::io::duplex(8192);
     let pool = cns_core::transport::BufferPool::new();
-    let handle = tokio::spawn(CnsClientTunnel::handle_tcp_proxy(
-        app_side,
-        target.to_string(),
-        &cfg,
-        &cipher,
-        &pool,
-    ));
+    let handle = tokio::spawn(async move {
+        CnsClientTunnel::handle_tcp_proxy(app_side, target.to_string(), &cfg, &cipher, &pool).await
+    });
 
     let msg = b"no-dns-needed";
     app_peer.write_all(msg).await.unwrap();

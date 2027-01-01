@@ -142,7 +142,7 @@ fn main() {
         assert_eq!(buf_a, buf_c, "CuteBiCipher vs reference mismatch (key len {})", key.len());
         assert_eq!(buf_a, buf_b, "chunks64 vs reference mismatch (key len {})", key.len());
 
-        let mut measure = |label: &str, f: &mut dyn FnMut(&mut [u8], usize) -> usize| {
+        let measure = |label: &str, f: &mut dyn FnMut(&mut [u8], usize) -> usize| {
             let mut best_ms = f64::MAX;
             for _ in 0..3 {
                 let mut data = vec![0u8; CHUNK];

@@ -103,7 +103,6 @@ pub fn normalize_target_host(raw_target: &str) -> String {
 
 /// 握手解析器
 pub struct HandshakeParser {
-    proxy_key: String,
     udp_flag: String,
     cipher: CuteBiCipher,
     enable_dns_tcp_over_udp: bool,
@@ -130,7 +129,6 @@ impl HandshakeParser {
         let decoy_hosts = vec!["alipay.com".to_string(), "10010.com".to_string()];
         let decoy_suffixes = decoy_hosts.iter().map(|d| format!(".{d}")).collect();
         Self {
-            proxy_key: proxy_key.to_string(),
             udp_flag: udp_flag.to_string(),
             cipher,
             enable_dns_tcp_over_udp,

@@ -572,13 +572,16 @@ mod tests {
         let cfg = config_for(cns_addr);
         let pool = BufferPool::new();
         let cipher_owned = (*cipher).clone();
-        let h = tokio::spawn(CnsClientTunnel::handle_tcp_proxy(
-            local,
-            "203.0.113.7:443".to_string(),
-            &cfg,
-            &cipher_owned,
-            &pool,
-        ));
+        let h = tokio::spawn(async move {
+            CnsClientTunnel::handle_tcp_proxy(
+                local,
+                "203.0.113.7:443".to_string(),
+                &cfg,
+                &cipher_owned,
+                &pool,
+            )
+            .await
+        });
         // 立刻断开本地侧让会话结束
         drop(app);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h).await;

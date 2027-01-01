@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
 
 /// 单条缓存记录（**按族分开存**，见 `Resolver::lookup_grouped` 的注释）
 #[derive(Clone, Debug)]

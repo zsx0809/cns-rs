@@ -13,12 +13,10 @@
 
 use crate::crypto::CuteBiCipher;
 use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 单方向搬运缓冲大小
 pub const PUMP_BUFFER_SIZE: usize = 32 * 1024;
@@ -331,8 +329,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::timeout;
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
 
     fn cipher() -> CuteBiCipher {
         CuteBiCipher::new(b"pump-key-tstkey")
