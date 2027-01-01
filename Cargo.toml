@@ -43,7 +43,7 @@ tokio = { version = "1", default-features = false, features = [
     "io-util",
     "signal",
 ] }
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
 bytes = "1"
 # 成熟的流多路复用实现（HashiCorp yamux 规范）。
 # 自研 mux 的流控是有界 channel + 溢出 Rst，属于错误恢复而非背压；

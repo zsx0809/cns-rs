@@ -468,7 +468,12 @@ pub struct UdpBridge {
     ebpf: Arc<EbpfManager>,
     sessions: SessionTable,
     /// httpUDP 隧道句柄：上行直接 `udp_send_vec` 进隧道，同时持有它保活隧道 driver。
-    tunnel: MuxTunnel,
+    /// 当前活跃的 httpUDP 隧道（隧道死亡时由后台看门狗用同一下行队列重建）。
+    tunnel: std::sync::RwLock<MuxTunnel>,
+    down_tx: mpsc::UnboundedSender<UdpPacket>,
+    cfg: Arc<crate::config::ClientConfig>,
+    cipher: Arc<cns_core::crypto::CuteBiCipher>,
+    reconnect_notify: tokio::sync::Notify,
     stats: Arc<UdpBridgeStats>,
     /// DNS 查询走独立 TCP 会话所需的配置与密码器。
     dns: Option<DnsCfg>,
@@ -481,26 +486,81 @@ impl UdpBridge {
     pub async fn bind(
         bridge_port: u16,
         ebpf: Arc<EbpfManager>,
-        tunnel: MuxTunnel,
+        cfg: Arc<crate::config::ClientConfig>,
+        cipher: Arc<cns_core::crypto::CuteBiCipher>,
         dns: Option<DnsCfg>,
-    ) -> io::Result<Self> {
-        // v6 token 段需要一条 local 路由，否则内核不会把它当成「本机地址」。
+    ) -> io::Result<Arc<Self>> {
         ensure_token_v6_route();
 
         let up4 = AsyncFd::register(bind_upstream(bridge_port, false)?)?;
         let up6 = AsyncFd::register(bind_upstream(bridge_port, true)?)?;
 
-        Ok(Self {
+        // 下行 channel 由 UdpBridge 自己持有 tx：隧道重连时 clone 一份新 tx 给新 driver，
+        // 下行接收端 down_rx 永不因某一条隧道断开而关闭。
+        let (down_tx, mut down_rx) = mpsc::unbounded_channel::<UdpPacket>();
+        let tunnel = MuxTunnel::open(&cfg, &cipher, Some(down_tx.clone())).await?;
+
+        let bridge = Arc::new(Self {
             up4,
             up6,
             bridge_port,
             ebpf,
             sessions: SessionTable::default(),
-            tunnel,
+            tunnel: std::sync::RwLock::new(tunnel),
+            down_tx,
+            cfg,
+            cipher,
+            reconnect_notify: tokio::sync::Notify::new(),
             stats: Arc::new(UdpBridgeStats::default()),
             dns,
             dns_pool: Arc::new(DnsPool::new()),
-        })
+        });
+
+        // 下行回包分发任务（生命周期跟 bridge 绑定）
+        let b_down = Arc::clone(&bridge);
+        tokio::spawn(async move {
+            while let Some(pkt) = down_rx.recv().await {
+                let _ = b_down.deliver_from_tunnel(&pkt);
+            }
+        });
+
+        // 隧道自愈看门狗：死了立即重建（失败后 5s 退避，防断网期间疯狂重拨）
+        let b_wd = Arc::clone(&bridge);
+        tokio::spawn(async move {
+            loop {
+                // 已存活则等通知或 3s 周期巡检
+                let alive_now = b_wd.tunnel.read().map(|t| t.is_alive()).unwrap_or(false);
+                if alive_now {
+                    tokio::select! {
+                        _ = b_wd.reconnect_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                    continue;
+                }
+                warn!("httpUDP tunnel is dead, reconnecting...");
+                let open_fut = MuxTunnel::open(&b_wd.cfg, &b_wd.cipher, Some(b_wd.down_tx.clone()));
+                match timeout(Duration::from_secs(10), open_fut).await {
+                    Ok(Ok(t)) => {
+                        if let Ok(mut w) = b_wd.tunnel.write() {
+                            *w = t;
+                        }
+                        crate::logutil::warn_throttled("udp-tunnel-reconnected", 10_000, || {
+                            "httpUDP tunnel reconnected successfully".to_string()
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        debug!("httpUDP reconnect failed: {e}");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    Err(_) => {
+                        debug!("httpUDP reconnect timed out");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(bridge)
     }
 
     pub fn stats(&self) -> Arc<UdpBridgeStats> {
@@ -601,14 +661,21 @@ impl UdpBridge {
         }
 
         // 非 DNS：直接送进 httpUDP 隧道（句柄由 self.tunnel 持有保活，不再误投回 App）。
-        match self.tunnel.udp_send_vec(target, data.to_vec()) {
-            Ok(()) => {
+        let send_res = self.tunnel.read().ok().map(|t| t.udp_send_vec(target, data.to_vec()));
+        match send_res {
+            Some(Ok(())) => {
                 self.stats.to_tunnel.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
-            Err(e) => {
+            other => {
                 self.stats.send_failed.fetch_add(1, Ordering::Relaxed);
-                Err(io::Error::other(format!("隧道发送失败：{e}")))
+                // 触发看门狗立即重连
+                self.reconnect_notify.notify_one();
+                let msg = match other {
+                    Some(Err(e)) => format!("{e}"),
+                    _ => "tunnel lock poisoned".to_string(),
+                };
+                Err(io::Error::other(format!("隧道发送失败：{msg}")))
             }
         }
     }

@@ -5,10 +5,10 @@
 //! * **零互斥拆分**：TcpStream 用 `into_split()`（无锁 OwnedHalf）；泛型流用
 //!   `Arc<RefCell<T>>` 拆分（future 仍保持 Send 可 spawn，RefCell 只在单次同步 poll 内借用）
 //!   替代 `tokio::io::split` 每次 poll 都加锁的 `Arc<Mutex<T>>`。
-//! * **单定时器空闲检测**：每个方向只维护一个常驻 `Sleep`（pin 在栈上循环复用），
-//!   到期才对照共享 `ActivityTracker` 判断全连接是否空闲；不再每 5 秒醒来空转重建定时器。
+//! * **无空醒空闲检测**：Sleep 只在 Pending 时注册进 tokio 时间轮（有数据读写不碰时间轮），
+//!   到期再对照共享 `ActivityTracker` 判断全连接空闲，消除原实现每 5 秒强制醒来空转。
 //! * **半关闭**：一侧 EOF 后 shutdown 对向写端，另一方向继续传到 EOF 或 `idle_grace`。
-//! * **缓冲复用**：共享 `BufferPool`（默认无上限=池内最多保留指定条数，避免高并发常驻膨胀）。
+//! * **缓冲复用**：共享 `BufferPool`（池内缓存条数封顶，避免高并发常驻膨胀）。
 //! * **零拷贝 prefill**：`prefill` 按值移入直接原位解密后写出，不再 `to_vec()` 复制一份。
 
 use crate::crypto::CuteBiCipher;
@@ -57,48 +57,6 @@ impl BufferPool {
             }
         }
     }
-}
-
-/// 无锁拆分适配器：read half 与 write half 在同一条连接的 `join!` 中并发轮询，
-/// 同一时刻只在一个线程被 poll（tokio task 自身保证非并发 poll）；
-/// `RefCell` 借用只在单次同步 `poll_read`/`poll_write` 调用内短暂持有，绝不跨 await。
-struct BorrowedHalf<T> {
-    inner: std::sync::Arc<std::cell::RefCell<T>>,
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for BorrowedHalf<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner.borrow_mut()).poll_read(cx, buf)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for BorrowedHalf<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.inner.borrow_mut()).poll_write(cx, data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner.borrow_mut()).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.inner.borrow_mut()).poll_shutdown(cx)
-    }
-}
-
-fn borrow_split<T: AsyncRead + AsyncWrite + Unpin>(
-    stream: T,
-) -> (BorrowedHalf<T>, BorrowedHalf<T>) {
-    let rc = std::sync::Arc::new(std::cell::RefCell::new(stream));
-    (BorrowedHalf { inner: std::sync::Arc::clone(&rc) }, BorrowedHalf { inner: rc })
 }
 
 /// 双向传输活动跟踪器：记录最近一次双向任意一侧有数据流动的时刻（毫秒）。
@@ -227,7 +185,8 @@ where
     result
 }
 
-async fn pump_halves<AR, AW, BR, BW>(
+/// 用已拆分的 4 个读写半部运行双向泵（调用方可用零锁 `into_split()` 避免任何共享互斥锁）。
+pub async fn pump_split<AR, AW, BR, BW>(
     a_read: AR,
     mut a_write: AW,
     b_read: BR,
@@ -320,9 +279,9 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
-    let (a_read, a_write) = borrow_split(side_a);
-    let (b_read, b_write) = borrow_split(side_b);
-    pump_halves(a_read, a_write, b_read, b_write, cipher, idle, pool, prefill_to_b, prefill_to_a)
+    let (a_read, a_write) = tokio::io::split(side_a);
+    let (b_read, b_write) = tokio::io::split(side_b);
+    pump_split(a_read, a_write, b_read, b_write, cipher, idle, pool, prefill_to_b, prefill_to_a)
         .await
 }
 
@@ -350,7 +309,7 @@ pub async fn pump_tcp_bidirectional_with_prefill(
 ) -> io::Result<()> {
     let (a_read, a_write) = side_a.into_split();
     let (b_read, b_write) = side_b.into_split();
-    pump_halves(a_read, a_write, b_read, b_write, cipher, idle, pool, prefill_to_b, prefill_to_a)
+    pump_split(a_read, a_write, b_read, b_write, cipher, idle, pool, prefill_to_b, prefill_to_a)
         .await
 }
 

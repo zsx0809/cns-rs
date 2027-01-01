@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::serve::{bind_listeners, run_listener, ServerCtx};
-use cns_core::cli::{handle_exit, parse_args, CliExit, OptSpec, ParsedOpt};
+use cns_core::cli::{handle_exit, parse_args, OptSpec, ParsedOpt};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;

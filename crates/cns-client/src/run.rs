@@ -5,7 +5,7 @@ use crate::inbound::{
     Socks5Handshake, UdpAssociates, UdpBridge, UdpRelay,
 };
 use crate::logutil::info_throttled;
-use crate::outbound::{CnsClientTunnel, MuxPool, MuxTunnel};
+use crate::outbound::{CnsClientTunnel, MuxPool};
 use cns_core::cli::{
     handle_exit, parse_args, parse_u16_opt, parse_u32_opt, parse_u64_opt, OptSpec, ParsedOpt,
 };
@@ -383,55 +383,38 @@ pub async fn run(argv: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
     // 就必须把 relay 拉起来；relay 起不来就立刻关掉 UDP 接管。
     if ebpf_mgr.udp_hijack_active() {
         let bridge_port = udp_relay_port;
-        // down_tx 专用于「隧道下行回包」：MuxTunnel driver 收到服务端数据报后写入 down_tx，
-        // 下方任务从 down_rx 取出并投给 App。
-        // 上行出口由 UdpBridge 直接持有 MuxTunnel 句柄（既保活隧道 driver，又直发上行），
-        // 绝不能把 down_tx 同时塞给上行——旧实现因此把 App 的非 DNS UDP 原路反射回 App 自己。
-        let (down_tx, mut down_rx) = tokio::sync::mpsc::unbounded_channel();
         let dns_cfg = if config.dns_upstream.trim().is_empty() {
             None
         } else {
             Some(DnsCfg {
                 upstream: config.dns_upstream.trim().to_string(),
-                // `config` 在此处已是 `Arc<ClientConfig>`，解一次即可。
                 config: (*config).clone(),
                 cipher: Arc::clone(&cipher),
             })
         };
-        match MuxTunnel::open(&config, &cipher, Some(down_tx)).await {
-            Ok(tunnel) => {
-                match UdpBridge::bind(bridge_port, Arc::clone(&ebpf_mgr), tunnel, dns_cfg).await {
-                    Ok(bridge) => {
-                        info!("UDP bridge listening on 0.0.0.0:{bridge_port} + [::]:{bridge_port}");
-                        let bridge = Arc::new(bridge);
-                        udp_stats = Some(bridge.stats());
+        match UdpBridge::bind(
+            bridge_port,
+            Arc::clone(&ebpf_mgr),
+            Arc::clone(&config),
+            Arc::clone(&cipher),
+            dns_cfg,
+        )
+        .await
+        {
+            Ok(bridge) => {
+                info!("UDP bridge listening on 0.0.0.0:{bridge_port} + [::]:{bridge_port}");
+                udp_stats = Some(bridge.stats());
 
-                        // 隧道真实下行回包 → 发给 App
-                        let b2 = Arc::clone(&bridge);
-                        handles.push(tokio::spawn(async move {
-                            while let Some(pkt) = down_rx.recv().await {
-                                let _ = b2.deliver_from_tunnel(&pkt);
-                            }
-                        }));
-
-                        // 收包主循环
-                        let b3 = Arc::clone(&bridge);
-                        handles.push(tokio::spawn(async move {
-                            if let Err(e) = b3.run().await {
-                                warn!("UDP bridge exited: {e}");
-                            }
-                        }));
+                let b_run = Arc::clone(&bridge);
+                handles.push(tokio::spawn(async move {
+                    if let Err(e) = b_run.run().await {
+                        warn!("UDP bridge exited: {e}");
                     }
-                    Err(e) => {
-                        // 【关键】bridge 起不来必须立刻关掉 UDP 接管，
-                        // 否则 UDP 会被改写到没人听的端口 —— 比不挂更糟。
-                        warn!("UDP bridge 绑定失败：{e}；立即关闭 UDP 接管");
-                        ebpf_mgr.disable_udp_hijack();
-                    }
-                }
+                }));
             }
             Err(e) => {
-                warn!("UDP bridge 隧道建立失败：{e}；关闭 UDP 接管");
+                // 起不来必须立刻关掉 UDP 接管，否则 UDP 会被改写到没人监听的端口
+                warn!("UDP bridge 启动失败：{e}；立即关闭 UDP 接管");
                 ebpf_mgr.disable_udp_hijack();
             }
         }
@@ -824,14 +807,16 @@ async fn run_tproxy_listener(
 /// tproxy 与 SOCKS5 两条入站都要做同样的判断，散在两处就会出现「一条改了
 /// 另一条忘了」。分流的唯一判据是 `outbound_mode`：`cx` / `bd` 的目标地址
 /// 写死在每连接的 HTTP 宏首包里，无法复用同一条隧道。
-async fn proxy_tcp_session<S>(local_stream: S, target: String, rt: &Runtime) -> std::io::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
-{
+async fn proxy_tcp_session(
+    local_stream: TcpStream,
+    target: String,
+    rt: &Runtime,
+) -> std::io::Result<()> {
     if rt.config.outbound_mode.eq_ignore_ascii_case("cns") {
         return rt.tcp_mux.proxy_tcp(local_stream, &target, rt.config.timeout(), &rt.pool).await;
     }
-    CnsClientTunnel::handle_tcp_proxy(local_stream, target, &rt.config, &rt.cipher, &rt.pool).await
+    CnsClientTunnel::handle_tcp_stream_proxy(local_stream, target, &rt.config, &rt.cipher, &rt.pool)
+        .await
 }
 
 /// 每个入站会话共享的运行时上下文（避免 handler 参数爆炸）

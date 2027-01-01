@@ -6,10 +6,7 @@
 use crate::config::ClientConfig;
 use crate::logutil::info_throttled;
 use cns_core::crypto::CuteBiCipher;
-use cns_core::transport::{
-    connect_any_mss, pump_bidirectional_with_prefill, read_response_head, response_is_ok,
-    BufferPool,
-};
+use cns_core::transport::{connect_any_mss, read_response_head, response_is_ok, BufferPool};
 use std::io;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -117,22 +114,34 @@ impl CnsClientTunnel {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
-        // tun_mtu 非 0 时在 connect 之前钳 MSS —— MTU 黑洞（大文件传到固定字节数就卡死）
-        // 的用户态解法，与 README 承诺的字段对齐；默认 0 = 保持原行为。
-        // TCP 会话这条路以前**一条日志都没有** —— 于是「连接被 reset」
-        // 只能看到最外层一句 os error 104，完全无法区分是：
-        //   a) 拨号到服务端就失败（网络/端口不通）
-        //   b) 拨通了但握手被服务端拒
-        //   c) 握手成功、数据泵中途被打断
-        // 三者修法完全不同，所以拨号 / 握手 / 泵三个阶段各留一条。
-        //
-        // 日志合并原则：`dial` 与 `ready` 必须能对上同一个 target。
-        // 之前两者用不同 tag 各自限流，结果日志里出现
-        //   dial ... -> 43.163.180.168:443
-        //   ready 129.226.103.149:80
-        // 看起来像「拨号目标和实际建立的目标不一致」这种严重 bug，
-        // 实际上只是两条不同连接的日志被限流各自保留了一条 —— 白白浪费一轮排查。
-        // 现在只打一条，把「开始/结果」写在同一行里。
+        let (lr, lw) = tokio::io::split(local_stream);
+        Self::proxy_tcp_inner(lr, lw, target_host, config, cipher, pool).await
+    }
+
+    /// 生产 TCP 入站（SOCKS5 / TProxy 均为 TcpStream）专用：两端全部走零锁 `into_split()`。
+    pub async fn handle_tcp_stream_proxy(
+        local_stream: tokio::net::TcpStream,
+        target_host: String,
+        config: &ClientConfig,
+        cipher: &CuteBiCipher,
+        pool: &BufferPool,
+    ) -> io::Result<()> {
+        let (lr, lw) = local_stream.into_split();
+        Self::proxy_tcp_inner(lr, lw, target_host, config, cipher, pool).await
+    }
+
+    async fn proxy_tcp_inner<LR, LW>(
+        lr: LR,
+        lw: LW,
+        target_host: String,
+        config: &ClientConfig,
+        cipher: &CuteBiCipher,
+        pool: &BufferPool,
+    ) -> io::Result<()>
+    where
+        LR: AsyncRead + Unpin,
+        LW: AsyncWrite + Unpin,
+    {
         let started = Instant::now();
 
         let mut server_stream =
@@ -147,14 +156,10 @@ impl CnsClientTunnel {
                 },
             )?;
 
-        // 根据出站模式构造首包并确定 pump 的 cipher
         let (handshake_bytes, encrypts, error_prefix) =
-            build_handshake(&target_host, &config, &cipher);
+            build_handshake(&target_host, config, cipher);
         let effective_cipher = if encrypts { cipher.clone() } else { CuteBiCipher::empty() };
 
-        // 必须带超时：`enable_tfo=true`（默认）时 TCP_FASTOPEN_CONNECT 让 connect()
-        // 不产生 SYN，真正的建连发生在这一次 write 上。没有超时的话，一旦路由黑洞，
-        // 单个会话会卡到内核超时（实测可达 ~127 s），期间一直占着并发 permit。
         timeout(config.timeout(), server_stream.write_all(&handshake_bytes)).await.map_err(
             |_| {
                 warn!(
@@ -165,7 +170,6 @@ impl CnsClientTunnel {
             },
         )??;
 
-        // 严格流式读取响应头
         let (head, sticky) = read_response_head(
             &mut server_stream,
             config.timeout(),
@@ -194,9 +198,12 @@ impl CnsClientTunnel {
         });
 
         let pump_started = Instant::now();
-        let result = pump_bidirectional_with_prefill(
-            local_stream,
-            server_stream,
+        let (sr, sw) = server_stream.into_split();
+        let result = cns_core::transport::pump_split(
+            lr,
+            lw,
+            sr,
+            sw,
             effective_cipher,
             config.timeout(),
             pool,
@@ -205,8 +212,6 @@ impl CnsClientTunnel {
         )
         .await;
 
-        // 泵阶段结束（正常关闭或出错）。区分两者很重要：
-        // 正常关闭 = 应用主动断开；出错 = 隧道中途被打断（reset/timeout）。
         match &result {
             Ok(()) => {
                 info_throttled("tcp-pump-ok", 2000, || {
@@ -217,9 +222,6 @@ impl CnsClientTunnel {
                 });
             }
             Err(e) => {
-                // 用 warn 而不是 info：隧道中途被打断是**故障**，简略模式
-                // （`config.ini` 的 `log='0'`）会吞掉所有 info 明细，
-                // 唯独不该吞掉「这条连接为什么断了」。
                 crate::logutil::warn_throttled("tcp-pump-err", 1000, || {
                     format!(
                         "TCP tunnel {target_host} pump FAILED after {:?}: {e}",
