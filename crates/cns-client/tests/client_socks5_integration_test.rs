@@ -152,9 +152,9 @@ async fn large_payload_keeps_keystream_aligned_end_to_end() {
             let _ = CnsClientTunnel::handle_tcp_proxy(
                 stream,
                 target,
-                cfg.clone(),
-                cipher.clone(),
-                pool,
+                &cfg,
+                &cipher,
+                &pool,
             )
             .await;
         }

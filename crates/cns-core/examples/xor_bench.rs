@@ -118,7 +118,6 @@ fn main() {
         }
 
         let cipher = CuteBiCipher::new(key);
-        let plen = table.len();
         for _ in 0..64 {
             let _ = crypt_legacy(&table, &mut buf_a, 3);
             let _ = crypt_chunks64(&table, &mut buf_b, 3);
@@ -142,9 +141,8 @@ fn main() {
         }
         assert_eq!(buf_a, buf_c, "CuteBiCipher vs reference mismatch (key len {})", key.len());
         assert_eq!(buf_a, buf_b, "chunks64 vs reference mismatch (key len {})", key.len());
-        let _ = plen;
 
-        let mut measure = |label: &str, mut f: &mut dyn FnMut(&mut [u8], usize) -> usize| {
+        let mut measure = |label: &str, f: &mut dyn FnMut(&mut [u8], usize) -> usize| {
             let mut best_ms = f64::MAX;
             for _ in 0..3 {
                 let mut data = vec![0u8; CHUNK];
