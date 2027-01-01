@@ -331,6 +331,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
     use tokio::net::{TcpListener, TcpStream};
 
     fn cipher() -> CuteBiCipher {
