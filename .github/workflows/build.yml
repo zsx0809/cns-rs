@@ -234,6 +234,7 @@ jobs:
           cd dist
           sha256sum cns-x86_64 > cns-x86_64.sha256
           sha256sum cns-aarch64 > cns-aarch64.sha256
+          sha256sum cns-client-aarch64 > cns-client-aarch64.sha256
           sha256sum cns-x86_64 cns-aarch64 cns-client-aarch64 > sha256sums.txt
           ls -l
           cat sha256sums.txt
